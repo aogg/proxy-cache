@@ -49,6 +49,10 @@ func newStreamSemanticsServer(t *testing.T, logBuf *bytes.Buffer, upstreamURL st
 	cfg.Cache.Enabled = true
 	prefetchOff := false
 	cfg.DockerPrefetchEnabled = &prefetchOff
+	// 显式关闭真分片（默认开启）：本文件只测流式失败/commit 语义，
+	// 避免数据规模/门槛变化后被分片模式接管而语义漂移。
+	chunkOff := false
+	cfg.ChunkedDownloadEnabled = &chunkOff
 	tpl := upstreamURL + "/$http.server.header.full_url_no_server"
 	cfg.DomainRules = []config.DomainRule{{
 		Name:        "stream-semantics",

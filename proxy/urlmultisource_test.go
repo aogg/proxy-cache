@@ -49,6 +49,9 @@ func urlMultiEff(mutate func(o *config.Options)) config.Options {
 		SlowDownloadMaxBehind:    1 << 20,
 		SlowDownloadURLTargets:   true,
 		SlowDownloadURLMinSize:   1024, // 测试数据 1MB，门槛调到 1KB 才允许补源
+		// 显式关闭真分片（默认开启）：本文件只测完整 URL 多源链路，
+		// 避免数据规模/门槛变化后被分片模式互斥接管而语义漂移。
+		ChunkedDownloadEnabled: false,
 	}
 	if mutate != nil {
 		mutate(&o)

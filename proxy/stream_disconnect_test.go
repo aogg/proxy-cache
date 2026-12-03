@@ -201,6 +201,10 @@ func newDisconnectFixture(t *testing.T, resumeEnabled *bool) *disconnectFixture 
 	}
 	prefetchOff := false
 	cfg.DockerPrefetchEnabled = &prefetchOff
+	// 显式关闭真分片（默认开启）：本文件只测流式断开/续传语义，
+	// 避免数据规模/门槛变化后被分片模式接管而语义漂移。
+	chunkOff := false
+	cfg.ChunkedDownloadEnabled = &chunkOff
 	templates := []config.URLRedirectItem{{Template: upstream.URL + "/$http.server.header.full_url_no_server"}}
 	cfg.DomainRules = []config.DomainRule{{
 		Name:        "stream-disconnect",

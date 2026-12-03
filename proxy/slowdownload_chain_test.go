@@ -90,6 +90,9 @@ func slowEff(items []config.URLRedirectItem, ruleType string, mutate func(o *con
 		SlowDownloadWindow:       200 * time.Millisecond,
 		SlowDownloadMinRemaining: 1024, // 剩余门槛极小：窗口满时必然满足
 		SlowDownloadMaxBehind:    1 << 20,
+		// 显式关闭真分片（默认开启）：本文件只测「慢速升级多源」链路，
+		// 避免数据规模/门槛变化后被分片模式互斥接管而语义漂移。
+		ChunkedDownloadEnabled: false,
 	}
 	if mutate != nil {
 		mutate(&o)

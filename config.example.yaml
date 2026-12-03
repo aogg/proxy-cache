@@ -336,7 +336,7 @@ fallback-direct: true
 #   真分片   = 在**同一个胜出候选 URL 内**把剩余区间切成 K 段、K 条 Range 连接各拉一段，
 #            服务端按绝对偏移严格有序合并输出（上游按连接限速时聚合带宽可以叠加）。
 # 实测（本机到 GitHub 的 20MiB 窗口）：4 路 1.48 倍、8 路 1.56 倍、16 路 0.99 倍且有 3/16
-# TLS 建连失败 —— 所以默认关闭、并发上限钉在 8。
+# TLS 建连失败 —— 所以默认开启（可按全局或规则级显式 false 关闭）、并发上限钉在 8。
 #
 # 生效条件（全部满足才启用；缺一即退回旧行为，不会报错）：
 #   ① GET；② 客户端未带 Range（带 Range 的请求只允许返回请求区间，分片会越过区间）；
@@ -365,7 +365,8 @@ fallback-direct: true
 #     * 下限 2 路、上限 chunked-download-max-concurrency；到上限后保持。
 #   关闭自适应 = 固定 chunked-download-concurrency 路（不增不减）。
 #
-# chunked-download-enabled        真分片下载开关（默认 false 关闭；显式 true 开启）
+# chunked-download-enabled        真分片下载开关（默认 true 开启；显式 false 关闭，全局或
+#                                 规则级均可）
 # chunked-download-concurrency    初始分片并发路数（默认 4，取值 [2, 8]，越界启动报错；
 #                                 显式 0 = 沿用默认 4）
 # chunked-download-max-concurrency 自适应并发上限（默认 8，取值 [2, 8]，且不得小于初始路数）
@@ -383,7 +384,9 @@ fallback-direct: true
 #     window_speed(窗口速率)/gain(吞吐增益)/failures(失败次数)/lanes(结算后路数) 与 reason：
 #     window_baseline / add_lane / gain_ok / gain_below_threshold / gain_frozen /
 #     failure_backoff / failure_backoff_floor / cooldown / frozen / lanes_at_max。
-#chunked-download-enabled: false
+# 关闭方式：全局 chunked-download-enabled: false，或在需要的规则内写同名键 false
+#（只关个别规则）。关闭后全部路径恢复「单流 / 既有慢速升级与多源补充」旧行为。
+#chunked-download-enabled: true
 #chunked-download-concurrency: 4
 #chunked-download-max-concurrency: 8
 #chunked-download-min-size: 64MB
@@ -617,7 +620,7 @@ domain-rules:
     # slow-download-url-min-size: 32MB        # 该规则的体积门槛（0 = 不设门槛）
     # ---- 真分片下载覆盖（同一候选 URL 内 Range 分片并发 + 自适应并发；含义见顶部全局说明） ----
     # ⚠ 与上面两组「多源加速」互斥：分片接管时慢速升级与时间驱动补充一律不启用。
-    # chunked-download-enabled: true          # 该规则是否启用真分片下载（默认 false 关闭）
+    # chunked-download-enabled: false         # 该规则是否启用真分片下载（未配置沿用全局，默认开启；false 关闭）
     # chunked-download-concurrency: 4         # 该规则初始分片并发路数（[2,8]，0 = 沿用默认 4）
     # chunked-download-max-concurrency: 8     # 该规则自适应并发上限（[2,8]，且 >= 初始路数）
     # chunked-download-min-size: 64MB         # 该规则的体积门槛（0 = 不设门槛）

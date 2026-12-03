@@ -318,6 +318,10 @@ func newBlobConcFixture(t *testing.T, mutate func(*config.Config)) *blobConcFixt
 	cfg.Cache.Path = cacheDir
 	prefetchOff := false
 	cfg.DockerPrefetchEnabled = &prefetchOff
+	// 显式关闭真分片（默认开启）：本文件只测时间驱动多源补充链路，
+	// 避免数据规模/门槛变化后被分片模式互斥接管而语义漂移。
+	chunkOff := false
+	cfg.ChunkedDownloadEnabled = &chunkOff
 	templates := []config.URLRedirectItem{
 		{Template: slowSrv.URL + "/$1"},
 		{Template: fastSrv.URL + "/$1"},

@@ -115,9 +115,10 @@ func newTestEnv(t *testing.T, mutate func(cfg *config.Config, rule *config.Domai
 		HTTPTimeout: ptrDuration(60 * time.Second),
 		// 进度日志关闭：减少时间相关噪音，断言更确定
 		Log: config.LogConfig{ProgressInterval: ptrDuration(0)},
-		// 默认关掉两类后台特性，需要时在 mutate 里显式打开（避免异步噪音）
+		// 默认关掉后台特性，需要时在 mutate 里显式打开（避免异步噪音/链路被接管）
 		DockerPrefetchEnabled:    ptrBool(false),
 		DockerMultiSourceEnabled: ptrBool(false),
+		ChunkedDownloadEnabled:   ptrBool(false),
 		// 宽限终止收紧到 300ms：断开续传相关用例快速收敛
 		DockerResumeClientGoneGrace: ptrDuration(300 * time.Millisecond),
 	}

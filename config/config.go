@@ -174,11 +174,12 @@ const (
 // 只增加容错不增加吞吐）；真分片是「同一候选 URL 内把剩余区间切成 K 段、K 条连接
 // 各拉一段、按偏移严格有序合并输出」——上游按连接限速时，聚合带宽可以叠加。
 const (
-	// DefaultChunkedDownloadEnabled 真分片下载开关缺省值：false（默认关闭）。
-	// 为什么默认关：分片并发会显著放大上游请求数与带宽（K 条连接同时拉同一对象），
-	// 且本机实测链路容量约 1.05MiB/s 已被 4～8 条连接吃满（再多只增加 TLS 失败），
-	// 只有在「上游按单连接限速」的环境里才有数倍收益。上线按「先观察再开」推进。
-	DefaultChunkedDownloadEnabled = false
+	// DefaultChunkedDownloadEnabled 真分片下载开关缺省值：true（默认开启；显式 false 关闭）。
+	// 为什么默认开：只有「上游按单连接限速」的环境里才有数倍收益；代价是放大上游请求数
+	// 与带宽（K 条连接同时拉同一对象），但启用门槛严格（GET + 无客户端 Range + 总长已知
+	// 且 ≥ min-size + 上游声明支持 Range + 已有胜出候选），且自适应在连续两个窗口增益
+	// <10% 后即冻结加路，不满足门槛时静默退回旧行为，所以默认开启、需要时显式关闭。
+	DefaultChunkedDownloadEnabled = true
 	// DefaultChunkedDownloadConcurrency 初始分片并发路数缺省值：4。
 	// 依据：本机实测 4 路 1.48 倍、8 路 1.56 倍（边际收益 5%），16 路开始出现 TLS
 	// 建连失败（3/16）。Validate 限定取值范围 [2, 8]。
@@ -888,9 +889,10 @@ type Config struct {
 	// `Accept-Ranges: bytes`）+ 已有胜出候选。启用后本流由分片调度器接管，
 	// 与 slow-download-* / blob-concurrency-interval 的两套多源逻辑**互斥**（绝不并发
 	// 拉同一段字节，日志 reason=chunked_mode_takeover 说明由分片模式接管）。
-	// 为什么默认关：分片并发会放大上游请求数与带宽，只有「上游按单连接限速」的环境才有
-	// 数倍收益（本机实测链路 4/8 路只到 1.48/1.56 倍，16 路开始 TLS 失败）。
-	// nil（未配置）= 关闭（DefaultChunkedDownloadEnabled）；显式 true = 开启。
+	// 默认开启（DefaultChunkedDownloadEnabled）：分片并发会放大上游请求数与带宽，但只有
+	// 满足全部门槛时才接管（不满足即静默退回旧行为），且自适应增益不足会冻结加路；
+	// 需要恢复旧行为时显式 false（全局或规则级）即可关闭。
+	// nil（未配置）= 开启（DefaultChunkedDownloadEnabled）；显式 false = 关闭。
 	ChunkedDownloadEnabled *bool `yaml:"chunked-download-enabled"`
 	// ChunkedDownloadConcurrency 初始分片并发路数：默认 4（DefaultChunkedDownloadConcurrency），
 	// 取值范围 [2, 8]（越界为配置错误，Validate 拒绝）；显式 0 = 沿用默认 4。
@@ -1095,7 +1097,7 @@ type Options struct {
 	SlowDownloadURLTargets bool
 	// SlowDownloadURLMinSize 完整 URL 目标多源加速的最小对象体积（0 = 不设门槛）。
 	SlowDownloadURLMinSize int64
-	// ChunkedDownloadEnabled 该请求是否启用真分片下载（规则显式 ?? 全局）：
+	// ChunkedDownloadEnabled 该请求是否启用真分片下载（规则显式 ?? 全局；缺省开启）：
 	// false = 完全维持旧行为（单流，或既有慢速升级/时间驱动多源补充）。
 	// 启用后本流由分片调度器接管，两套多源逻辑一律不启用（互斥，见 proxy 包
 	// chunkfetch.go 的 resolveChunkedDownload 与 stream.go 的门控）。
@@ -1856,7 +1858,7 @@ func (c *Config) GlobalBlobConcurrencyInterval() time.Duration {
 }
 
 // GlobalChunkedDownloadEnabled 返回全局「真分片下载」开关生效值：
-// nil（未配置）= 关闭（DefaultChunkedDownloadEnabled）；显式 true = 开启。
+// nil（未配置）= 开启（DefaultChunkedDownloadEnabled）；显式 false = 关闭。
 // 方法内做 nil 防御，供未经过 Validate 的构造场景兜底。
 func (c *Config) GlobalChunkedDownloadEnabled() bool {
 	if c.ChunkedDownloadEnabled == nil {

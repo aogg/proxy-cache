@@ -145,7 +145,7 @@ func validateChunkRange(status int, header http.Header, wantStart, wantEnd, want
 
 // 真分片下载「未启用 / 进入 / 接管」的原因枚举（日志 reason 字段；新增值已写进 README）。
 const (
-	// chunkReasonDisabled 开关关闭（chunked-download-enabled: false，默认值）。
+	// chunkReasonDisabled 开关关闭（显式 chunked-download-enabled: false；默认开启）。
 	chunkReasonDisabled = "chunked_disabled"
 	// chunkReasonNotGet 非 GET 请求（HEAD 无 body，分片无意义）。
 	chunkReasonNotGet = "not_get"

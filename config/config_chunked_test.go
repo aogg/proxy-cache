@@ -1,7 +1,7 @@
 package config
 
 // config_chunked_test.go —— 真分片下载配置（chunked-download-*）的缺省值、校验与覆盖解析：
-//   - 缺省值：关闭 / 4 路 / 上限 8 / 64MB / 自适应开；
+//   - 缺省值：开启（可显式 false 关闭）/ 4 路 / 上限 8 / 64MB / 自适应开；
 //   - 校验：并发路数必须落在 [2,8]（越界启动报错而非静默钳制）、上限不得小于初始路数、
 //     体积门槛不得为负；规则级同款校验；
 //   - 解析：全局值进入 Options；规则级覆盖全局；「规则初始路数 8 + 全局上限 4」这类
@@ -19,8 +19,14 @@ import (
 // TestChunkedDownloadDefaults 验证五项配置的缺省生效值（未配置时的语义）。
 func TestChunkedDownloadDefaults(t *testing.T) {
 	c := Default()
-	if c.GlobalChunkedDownloadEnabled() {
-		t.Error("chunked-download-enabled 缺省应为 false（关闭）")
+	if !c.GlobalChunkedDownloadEnabled() {
+		t.Error("chunked-download-enabled 缺省应为 true（默认开启）")
+	}
+	// 显式 false 必须能关闭（默认开启不改变「可一键关闭」的语义）
+	disabled := Default()
+	disabled.ChunkedDownloadEnabled = boolPtr(false)
+	if disabled.GlobalChunkedDownloadEnabled() {
+		t.Error("显式 chunked-download-enabled: false 应关闭真分片下载")
 	}
 	if got := c.GlobalChunkedDownloadConcurrency(); got != DefaultChunkedDownloadConcurrency {
 		t.Errorf("chunked-download-concurrency 缺省 = %d, want %d", got, DefaultChunkedDownloadConcurrency)
