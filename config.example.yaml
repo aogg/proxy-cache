@@ -318,6 +318,67 @@ fallback-direct: true
 #slow-download-url-min-size: 32MB
 
 # ----------------------------------------------------------------------------
+# 真分片下载（chunked-download-*，全局与 domain-rules 规则级都可配、规则覆盖全局）
+#
+# 与上一节「多源加速」的本质区别：
+#   多源加速 = 多个候选源从**同一偏移**赛跑、谁快用谁（带宽被平分，只增加容错、不增加吞吐）；
+#   真分片   = 在**同一个胜出候选 URL 内**把剩余区间切成 K 段、K 条 Range 连接各拉一段，
+#            服务端按绝对偏移严格有序合并输出（上游按连接限速时聚合带宽可以叠加）。
+# 实测（本机到 GitHub 的 20MiB 窗口）：4 路 1.48 倍、8 路 1.56 倍、16 路 0.99 倍且有 3/16
+# TLS 建连失败 —— 所以默认关闭、并发上限钉在 8。
+#
+# 生效条件（全部满足才启用；缺一即退回旧行为，不会报错）：
+#   ① GET；② 客户端未带 Range（带 Range 的请求只允许返回请求区间，分片会越过区间）；
+#   ③ 总长已知（Content-Length / Content-Range，docker blob 可用 manifest 的 layer size
+#      兜底）且 ≥ chunked-download-min-size；④ 上游声明支持 Range（206 或
+#      `Accept-Ranges: bytes`）；⑤ 已有胜出候选（候选竞速之后才判定）。
+#
+# 互斥（硬性）：本流由分片调度器接管时，慢速升级（slow-download-speed）与时间驱动多源
+# 补充（blob-concurrency-interval）**一律不启用**——绝不允许两套并发同时拉同一段字节。
+# 接管日志带 reason(原因)=chunked_mode_takeover；分片开始/完成日志带
+# chunks(分片数)/concurrency(初始路数)/max_concurrency(并发上限)/adaptive(自适应开关)。
+#
+# 失败与降级（已发字节绝不回退、不重复）：
+#   - 任一分片收到 200（上游忽略 Range）→ 立即放弃分片模式，回退「胜者单流」继续：
+#     胜者既有连接还活着就直接把它读到对象末尾，否则用胜者 URL 发一条 Range 单流接着读；
+#     回退后仍被忽略（上游彻底不支持 Range）→ 终止本次响应，已发字节保留；
+#   - 分片真实失败按 3 次尝试 + 线性退避（300ms×n，封顶 3s）重试；重试耗尽 = 该段构成
+#     空洞、无法安全补完 → 终止本次响应（docker blob 的半截前缀保留语义不变，进度不回退）；
+#   - 客户端断开 → 立即关闭全部分片上游连接（断开即停，不再继续读上游填缓存）。
+#
+# 自适应并发（chunked-download-adaptive: true）：
+#   每 2s 一个统计窗口，比较「加一路后的聚合吞吐增益」——
+#     * 增益 < 10% 连续两个窗口 → 不再加路（冻结，本次下载不再增加并发）；
+#     * 窗口内出现失败（网络错误 / TLS / 区间声明不合规）→ 回退一路并进入 2 个窗口冷却
+#       （迟滞，防止「减了立刻又加」的震荡）；
+#     * 下限 2 路、上限 chunked-download-max-concurrency；到上限后保持。
+#   关闭自适应 = 固定 chunked-download-concurrency 路（不增不减）。
+#
+# chunked-download-enabled        真分片下载开关（默认 false 关闭；显式 true 开启）
+# chunked-download-concurrency    初始分片并发路数（默认 4，取值 [2, 8]，越界启动报错；
+#                                 显式 0 = 沿用默认 4）
+# chunked-download-max-concurrency 自适应并发上限（默认 8，取值 [2, 8]，且不得小于初始路数）
+# chunked-download-min-size       启用分片的最小对象体积（默认 64MB；0 = 不设门槛）：
+#                                 分片要多付 K-1 次 TLS 建连（实测约 3.5s/次）与 K-1 次
+#                                 Range 请求，小文件切片的收益为负
+# chunked-download-adaptive       自适应并发开关（默认 true；false = 固定初始路数）
+#
+# 观测与排障：
+#   - 未启用的原因（debug 级留痕）：chunked_disabled / not_get / client_range_request /
+#     content_length_unknown / chunked_too_small / upstream_no_range / no_winner_candidate /
+#     already_complete / remaining_too_small；
+#   - 进度日志「流式透传进度」的 sources 字段在分片模式下 = 当前活跃分片路数；
+#   - 自适应每次结算输出「真分片下载自适应并发决策」，带 window_bytes(窗口字节)/
+#     window_speed(窗口速率)/gain(吞吐增益)/failures(失败次数)/lanes(结算后路数) 与 reason：
+#     window_baseline / add_lane / gain_ok / gain_below_threshold / gain_frozen /
+#     failure_backoff / failure_backoff_floor / cooldown / frozen / lanes_at_max。
+#chunked-download-enabled: false
+#chunked-download-concurrency: 4
+#chunked-download-max-concurrency: 8
+#chunked-download-min-size: 64MB
+#chunked-download-adaptive: true
+
+# ----------------------------------------------------------------------------
 # docker 镜像 layer 异步预取（manifest 驱动，全局配置，无规则级覆盖）
 # ----------------------------------------------------------------------------
 # 识别出「GET /v2/<name>/manifests/<ref> 路径目标回源成功（HTTP 200 已写入缓存）且
@@ -542,6 +603,13 @@ domain-rules:
     # ---- 大体积完整 URL 目标多源加速覆盖（不要求 type: docker；含义见顶部全局说明） ----
     # slow-download-url-targets: true         # 该规则是否对完整 URL 大文件补源（false = 旧的整包缓冲回放）
     # slow-download-url-min-size: 32MB        # 该规则的体积门槛（0 = 不设门槛）
+    # ---- 真分片下载覆盖（同一候选 URL 内 Range 分片并发 + 自适应并发；含义见顶部全局说明） ----
+    # ⚠ 与上面两组「多源加速」互斥：分片接管时慢速升级与时间驱动补充一律不启用。
+    # chunked-download-enabled: true          # 该规则是否启用真分片下载（默认 false 关闭）
+    # chunked-download-concurrency: 4         # 该规则初始分片并发路数（[2,8]，0 = 沿用默认 4）
+    # chunked-download-max-concurrency: 8     # 该规则自适应并发上限（[2,8]，且 >= 初始路数）
+    # chunked-download-min-size: 64MB         # 该规则的体积门槛（0 = 不设门槛）
+    # chunked-download-adaptive: true         # 该规则是否启用自适应并发（false = 固定初始路数）
     # url-redirect:                          # 该规则专用候选列表（设为 [] 表示该规则直连回源）
     #   - template: https://gh-proxy.com/$1
     #   - template: $1                        # 原始 URL 也参与候选（$1 = 原始目标 URL，配合候选级 http-proxy 可走代理回源）

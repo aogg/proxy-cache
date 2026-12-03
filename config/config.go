@@ -161,6 +161,35 @@ const (
 	DefaultSlowDownloadURLMinSize = 32 << 20
 )
 
+// 真分片下载（同一候选 URL 内 Range 分片并发，实现见 proxy 包 chunkfetch.go /
+// chunkmerge.go）的缺省值。
+//
+// 与「多源加速」的区别：多源是「多个候选源从同一偏移赛跑、谁快用谁」（带宽被平分，
+// 只增加容错不增加吞吐）；真分片是「同一候选 URL 内把剩余区间切成 K 段、K 条连接
+// 各拉一段、按偏移严格有序合并输出」——上游按连接限速时，聚合带宽可以叠加。
+const (
+	// DefaultChunkedDownloadEnabled 真分片下载开关缺省值：false（默认关闭）。
+	// 为什么默认关：分片并发会显著放大上游请求数与带宽（K 条连接同时拉同一对象），
+	// 且本机实测链路容量约 1.05MiB/s 已被 4～8 条连接吃满（再多只增加 TLS 失败），
+	// 只有在「上游按单连接限速」的环境里才有数倍收益。上线按「先观察再开」推进。
+	DefaultChunkedDownloadEnabled = false
+	// DefaultChunkedDownloadConcurrency 初始分片并发路数缺省值：4。
+	// 依据：本机实测 4 路 1.48 倍、8 路 1.56 倍（边际收益 5%），16 路开始出现 TLS
+	// 建连失败（3/16）。Validate 限定取值范围 [2, 8]。
+	DefaultChunkedDownloadConcurrency = 4
+	// DefaultChunkedDownloadMaxConcurrency 自适应并发上限缺省值：8。
+	// 8 路已达实测链路饱和；再高只增加建连成本与失败率（16 路实测 0.99 倍且有失败）。
+	DefaultChunkedDownloadMaxConcurrency = 8
+	// DefaultChunkedDownloadMinSize 启用分片下载的最小对象体积缺省值：64MB。
+	// 分片要额外付 K-1 次 TLS 建连（现场实测约 3.5s/次）与 K-1 次 Range 请求；
+	// 小文件切片的收益为负（YunX 也是小于 5MB 不分片，这里按大文件场景取 64MB）。
+	DefaultChunkedDownloadMinSize = 64 << 20
+	// DefaultChunkedDownloadAdaptive 自适应并发缺省值：true（开启）。
+	// 按 2s 滑动窗口比较「加一路后的聚合吞吐增益」与失败率：连续两个窗口增益低于 10%
+	// 就不再加路，出现失败/TLS 错误回退一路（下限 2、上限 max-concurrency）。
+	DefaultChunkedDownloadAdaptive = true
+)
+
 // url-redirect 模板占位符（变量名，不含 $ / ${} 包裹形式；每个变量均支持 $name 与 ${name} 写法）。
 // 占位符名统一定义在本包：模板校验（validateRedirectItems）与 proxy 包的模板展开
 // （ExpandCandidates）共用同一套常量，避免两处维护漂移。
@@ -606,6 +635,25 @@ type DomainRule struct {
 	// SlowDownloadURLMinSize 该规则的完整 URL 目标多源加速最小体积（语义同全局
 	// slow-download-url-min-size）。nil（未配置）沿用全局；0 合法（不设体积门槛）。
 	SlowDownloadURLMinSize *Bytes `yaml:"slow-download-url-min-size"`
+	// ChunkedDownloadEnabled 该规则的真分片下载开关（语义同全局 chunked-download-enabled）：
+	// nil（未配置）沿用全局；显式 true/false 覆盖。启用后本流由分片调度器接管，
+	// 与慢速升级 / 时间驱动多源补充互斥（见 proxy 包 chunkfetch.go 的接管日志）。
+	ChunkedDownloadEnabled *bool `yaml:"chunked-download-enabled"`
+	// ChunkedDownloadConcurrency 该规则的初始分片并发路数（语义同全局
+	// chunked-download-concurrency）。nil（未配置）沿用全局；显式 0 = 沿用全局默认；
+	// 取值范围 [2, 8]，越界为配置错误（Validate 拒绝）。
+	ChunkedDownloadConcurrency *int `yaml:"chunked-download-concurrency"`
+	// ChunkedDownloadMaxConcurrency 该规则的自适应并发上限（语义同全局
+	// chunked-download-max-concurrency）。nil（未配置）沿用全局；显式 0 = 沿用全局默认；
+	// 取值范围 [2, 8]，且不得小于本规则的 chunked-download-concurrency。
+	ChunkedDownloadMaxConcurrency *int `yaml:"chunked-download-max-concurrency"`
+	// ChunkedDownloadMinSize 该规则启用分片下载的最小对象体积（语义同全局
+	// chunked-download-min-size）。nil（未配置）沿用全局；0 = 不设体积门槛；
+	// 负数为配置错误（Validate 拒绝）。
+	ChunkedDownloadMinSize *Bytes `yaml:"chunked-download-min-size"`
+	// ChunkedDownloadAdaptive 该规则是否启用自适应并发（语义同全局
+	// chunked-download-adaptive）。nil（未配置）沿用全局；显式 false = 固定并发路数。
+	ChunkedDownloadAdaptive *bool `yaml:"chunked-download-adaptive"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
 	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
@@ -818,6 +866,37 @@ type Config struct {
 	// nil（未配置）= 5m（DefaultBlobConcurrencyInterval）；显式 0 = 关闭时间驱动补充
 	//（此时仅判速触发仍可生效）；负数为配置错误（Validate 拒绝）。
 	BlobConcurrencyInterval *Duration `yaml:"blob-concurrency-interval"`
+	// ChunkedDownloadEnabled 真分片下载开关（实现见 proxy 包 chunkfetch.go / chunkmerge.go）：
+	// 在**同一个胜出候选 URL 内**把剩余区间切成 K 段、K 条 Range 连接并发拉取，服务端按
+	// 绝对偏移严格有序合并输出（无空洞、无重复）。适用前提（全部满足才启用）：GET +
+	// 总长已知且 ≥ chunked-download-min-size + 上游声明支持 Range（206 或
+	// `Accept-Ranges: bytes`）+ 已有胜出候选。启用后本流由分片调度器接管，
+	// 与 slow-download-* / blob-concurrency-interval 的两套多源逻辑**互斥**（绝不并发
+	// 拉同一段字节，日志 reason=chunked_mode_takeover 说明由分片模式接管）。
+	// 为什么默认关：分片并发会放大上游请求数与带宽，只有「上游按单连接限速」的环境才有
+	// 数倍收益（本机实测链路 4/8 路只到 1.48/1.56 倍，16 路开始 TLS 失败）。
+	// nil（未配置）= 关闭（DefaultChunkedDownloadEnabled）；显式 true = 开启。
+	ChunkedDownloadEnabled *bool `yaml:"chunked-download-enabled"`
+	// ChunkedDownloadConcurrency 初始分片并发路数：默认 4（DefaultChunkedDownloadConcurrency），
+	// 取值范围 [2, 8]（越界为配置错误，Validate 拒绝）；显式 0 = 沿用默认 4。
+	// 依据本机实测：4 路 1.48 倍、8 路 1.56 倍（边际收益 5%），16 路出现 3/16 TLS 建连失败。
+	ChunkedDownloadConcurrency *int `yaml:"chunked-download-concurrency"`
+	// ChunkedDownloadMaxConcurrency 自适应并发的上限：默认 8（DefaultChunkedDownloadMaxConcurrency），
+	// 取值范围 [2, 8]，且不得小于 chunked-download-concurrency。
+	// 自适应关闭时该值只在「初始路数超过上限」时生效（初始路数被钳到上限）。
+	ChunkedDownloadMaxConcurrency *int `yaml:"chunked-download-max-concurrency"`
+	// ChunkedDownloadMinSize 启用分片下载的最小对象体积（字节）：默认 64MB
+	//（DefaultChunkedDownloadMinSize）；显式 0 = 不设体积门槛；负数为配置错误。
+	// 依据：分片要额外付 K-1 次 TLS 建连（现场实测约 3.5s/次）与 K-1 次 Range 请求，
+	// 小文件切片的收益为负。体积只取上游响应声明（Content-Length / Content-Range 总长
+	// 或 manifest layer size 兜底），绝不为判体积额外预读。
+	ChunkedDownloadMinSize *Bytes `yaml:"chunked-download-min-size"`
+	// ChunkedDownloadAdaptive 自适应并发开关：默认 true（DefaultChunkedDownloadAdaptive）。
+	// 算法（见 proxy 包 chunkfetch.go 的 chunkAdaptive）：按 2s 滑动窗口比较「加一路后的
+	// 聚合吞吐增益」——连续两个窗口增益低于 10% 则不再加路（冻结）；窗口内出现失败/TLS
+	// 错误回退一路并进入冷却（有迟滞防震荡）。下限 2 路、上限 max-concurrency。
+	// 显式 false = 固定 chunked-download-concurrency 路（不增不减）。
+	ChunkedDownloadAdaptive *bool `yaml:"chunked-download-adaptive"`
 	// DockerPrefetchEnabled docker 镜像 layer 异步预取开关（manifest 驱动，实现见 proxy
 	// 包 prefetch.go）：识别出「路径目标 GET /v2/<name>/manifests/<ref> 回源成功（HTTP 200
 	// 已写入缓存）且响应为单平台 image manifest」后，异步预取该镜像其余 layer blob 写入
@@ -1001,6 +1080,19 @@ type Options struct {
 	SlowDownloadURLTargets bool
 	// SlowDownloadURLMinSize 完整 URL 目标多源加速的最小对象体积（0 = 不设门槛）。
 	SlowDownloadURLMinSize int64
+	// ChunkedDownloadEnabled 该请求是否启用真分片下载（规则显式 ?? 全局）：
+	// false = 完全维持旧行为（单流，或既有慢速升级/时间驱动多源补充）。
+	// 启用后本流由分片调度器接管，两套多源逻辑一律不启用（互斥，见 proxy 包
+	// chunkfetch.go 的 resolveChunkedDownload 与 stream.go 的门控）。
+	ChunkedDownloadEnabled bool
+	// ChunkedDownloadConcurrency 初始分片并发路数（已钳制到 [2, ChunkedDownloadMaxConcurrency]）。
+	ChunkedDownloadConcurrency int
+	// ChunkedDownloadMaxConcurrency 自适应并发的上限（[2, 8]；>= ChunkedDownloadConcurrency）。
+	ChunkedDownloadMaxConcurrency int
+	// ChunkedDownloadMinSize 启用分片下载的最小对象体积（0 = 不设门槛）。
+	ChunkedDownloadMinSize int64
+	// ChunkedDownloadAdaptive 是否启用自适应并发（false = 固定 ChunkedDownloadConcurrency 路）。
+	ChunkedDownloadAdaptive bool
 }
 
 // CandidateInsecureSkipVerify 返回候选对象的「忽略 TLS 证书校验」最终生效值——
@@ -1249,6 +1341,12 @@ func (c *Config) Validate() error {
 	if c.SlowDownloadURLMinSize != nil && *c.SlowDownloadURLMinSize < 0 {
 		return fmt.Errorf("slow-download-url-min-size 不能为负数（0 = 不设体积门槛），当前为 %s", *c.SlowDownloadURLMinSize)
 	}
+	// 真分片下载四键：并发路数范围 [2,8]（越界为配置错误而非静默钳制——分片并发直接
+	// 决定上游连接数与带宽放大，配错必须让运维立刻看见）；0 = 沿用默认；体积门槛负数为
+	// 配置错误（0 = 不设门槛）；并发不得超过并发上限
+	if err := validateChunkedDownload("", c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency, c.ChunkedDownloadMinSize); err != nil {
+		return err
+	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
 	// docker-prefetch-enabled: false 而非并发数，两者语义分离避免歧义）
 	if c.DockerPrefetchConcurrency != nil && *c.DockerPrefetchConcurrency <= 0 {
@@ -1411,6 +1509,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("domain-rules[%d] (%s) 的 slow-download-url-min-size 不能为负数（0 = 不设体积门槛），当前为 %s",
 				i, r.Label(), *r.SlowDownloadURLMinSize)
 		}
+		// 规则级真分片下载四键：与全局同款校验（并发范围 [2,8]、0 = 沿用默认、
+		// 体积门槛负数报错、并发不得超过上限）
+		if err := validateChunkedDownload(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
+			r.ChunkedDownloadConcurrency, r.ChunkedDownloadMaxConcurrency, r.ChunkedDownloadMinSize); err != nil {
+			return err
+		}
 	}
 	// //////////////////  域名规则校验  end  ////////////////////////////////////////////////
 
@@ -1507,6 +1611,51 @@ func validateBlobConcurrencyInterval(where string, d *Duration) error {
 	}
 	if d.D() > 0 && d.D() < time.Second {
 		*d = Duration(time.Second) // 钳制最小 1s
+	}
+	return nil
+}
+
+// validateChunkedDownload 校验真分片下载的三项数值配置（全局与规则级共用）：
+//   - 并发路数（chunked-download-concurrency）：nil = 未配置（沿用全局/默认）；
+//     0 = 沿用默认值（合法，语义见 GlobalChunkedDownloadConcurrency）；非 0 时必须在
+//     [2, 8] 区间内——低于 2 的分片没有并发意义（等于单流），高于 8 在实测链路上只会
+//     增加 TLS 建连失败（16 路实测 3/16 失败、聚合速率反而下降），配错快速失败而不是
+//     静默钳制，避免运维以为开了 16 路。
+//   - 并发上限（chunked-download-max-concurrency）：同款区间校验；显式值不得小于同层级
+//     的并发路数（上限比初始路数还小是配置矛盾，直接拒绝）。
+//   - 体积门槛（chunked-download-min-size）：负数为配置错误；0 合法（不设门槛）。
+//
+// where 非空时（规则级）作为错误前缀，便于定位是第几条 domain-rule。
+func validateChunkedDownload(where string, concurrency, maxConcurrency *int, minSize *Bytes) error {
+	key := func(k string) string {
+		if where != "" {
+			return where + " " + k
+		}
+		return k
+	}
+	validateLanes := func(k string, v *int) error {
+		if v == nil || *v == 0 {
+			return nil // nil = 未配置；0 = 沿用默认
+		}
+		if *v < 2 || *v > 8 {
+			return fmt.Errorf("%s 的取值范围是 [2, 8]（低于 2 没有并发意义；高于 8 在实测链路只会增加 TLS 建连失败、聚合速率反而下降），当前为 %d",
+				key(k), *v)
+		}
+		return nil
+	}
+	if err := validateLanes("chunked-download-concurrency", concurrency); err != nil {
+		return err
+	}
+	if err := validateLanes("chunked-download-max-concurrency", maxConcurrency); err != nil {
+		return err
+	}
+	if concurrency != nil && maxConcurrency != nil && *concurrency > 0 && *maxConcurrency > 0 &&
+		*concurrency > *maxConcurrency {
+		return fmt.Errorf("%s 不得大于 %s（初始路数 %d > 上限 %d：上限比初始路数还小是配置矛盾）",
+			key("chunked-download-concurrency"), key("chunked-download-max-concurrency"), *concurrency, *maxConcurrency)
+	}
+	if minSize != nil && *minSize < 0 {
+		return fmt.Errorf("%s 不能为负数（0 = 不设体积门槛），当前为 %s", key("chunked-download-min-size"), *minSize)
 	}
 	return nil
 }
@@ -1689,6 +1838,92 @@ func (c *Config) GlobalBlobConcurrencyInterval() time.Duration {
 		return DefaultBlobConcurrencyInterval
 	}
 	return c.BlobConcurrencyInterval.D()
+}
+
+// GlobalChunkedDownloadEnabled 返回全局「真分片下载」开关生效值：
+// nil（未配置）= 关闭（DefaultChunkedDownloadEnabled）；显式 true = 开启。
+// 方法内做 nil 防御，供未经过 Validate 的构造场景兜底。
+func (c *Config) GlobalChunkedDownloadEnabled() bool {
+	if c.ChunkedDownloadEnabled == nil {
+		return DefaultChunkedDownloadEnabled
+	}
+	return *c.ChunkedDownloadEnabled
+}
+
+// resolveChunkedLanes 把「初始分片并发路数 / 自适应并发上限」解析为生效值并做安全钳制：
+//   - nil 或 0（未配置 / 沿用默认）= 缺省 4 路 / 上限 8；
+//   - 上限先钳制到 [2, 8]（实测 16 路会出现 TLS 建连失败，不允许配置失控）；
+//   - 初始路数再钳制到 [2, 上限]（规则级初始路数 8 + 全局上限 4 这类组合必须收敛，
+//     否则自适应会从「超过上限」的路数开始，永远无法减到合法区间）。
+//
+// Validate 已把显式越界值判为配置错误；这里的钳制兜底「规则级与全局不一致」「单测直接
+// 拼 Options 绕过 Validate」两类场景。
+func resolveChunkedLanes(concurrency, maxConcurrency *int) (lanes, maxLanes int) {
+	maxLanes = DefaultChunkedDownloadMaxConcurrency
+	if maxConcurrency != nil && *maxConcurrency > 0 {
+		maxLanes = *maxConcurrency
+	}
+	if maxLanes < 2 {
+		maxLanes = 2
+	} else if maxLanes > 8 {
+		maxLanes = 8
+	}
+	lanes = DefaultChunkedDownloadConcurrency
+	if concurrency != nil && *concurrency > 0 {
+		lanes = *concurrency
+	}
+	if lanes > maxLanes {
+		lanes = maxLanes
+	}
+	if lanes < 2 {
+		lanes = 2
+	}
+	return lanes, maxLanes
+}
+
+// chunkedLaneOverride 单个分片并发数值的三级优先级取值：规则值（非 nil 且 >0）??
+// 全局值（非 nil 且 >0）?? nil（交给 resolveChunkedLanes 用缺省值）。
+// 显式 0 与 nil 同义（"沿用默认"），与各字段注释一致。
+func chunkedLaneOverride(rule, global *int) *int {
+	if rule != nil && *rule > 0 {
+		return rule
+	}
+	if global != nil && *global > 0 {
+		return global
+	}
+	return nil
+}
+
+// GlobalChunkedDownloadConcurrency 返回全局初始分片并发路数生效值（已钳制到
+// [2, GlobalChunkedDownloadMaxConcurrency]）：nil / 0 = 缺省 4。
+func (c *Config) GlobalChunkedDownloadConcurrency() int {
+	lanes, _ := resolveChunkedLanes(c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency)
+	return lanes
+}
+
+// GlobalChunkedDownloadMaxConcurrency 返回全局自适应并发上限生效值（已钳制到 [2, 8]）：
+// nil / 0 = 缺省 8（DefaultChunkedDownloadMaxConcurrency）。
+func (c *Config) GlobalChunkedDownloadMaxConcurrency() int {
+	_, maxLanes := resolveChunkedLanes(c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency)
+	return maxLanes
+}
+
+// GlobalChunkedDownloadMinSize 返回全局启用分片下载的最小对象体积生效值：
+// nil（未配置）= 缺省 64MB（DefaultChunkedDownloadMinSize）；显式 0 = 不设门槛。
+func (c *Config) GlobalChunkedDownloadMinSize() int64 {
+	if c.ChunkedDownloadMinSize == nil {
+		return DefaultChunkedDownloadMinSize
+	}
+	return c.ChunkedDownloadMinSize.Int64()
+}
+
+// GlobalChunkedDownloadAdaptive 返回全局自适应并发开关生效值：
+// nil（未配置）= 开启（DefaultChunkedDownloadAdaptive）；显式 false = 固定并发。
+func (c *Config) GlobalChunkedDownloadAdaptive() bool {
+	if c.ChunkedDownloadAdaptive == nil {
+		return DefaultChunkedDownloadAdaptive
+	}
+	return *c.ChunkedDownloadAdaptive
 }
 
 // GlobalDockerPrefetchEnabled 返回 docker 镜像 layer 异步预取开关生效值：
@@ -1890,6 +2125,14 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		SlowDownloadURLTargets:     c.GlobalSlowDownloadURLTargets(),
 		SlowDownloadURLMinSize:     c.GlobalSlowDownloadURLMinSize(),
 
+		// 真分片下载（同一候选 URL 内 Range 分片并发）的全局生效值：并发路数与上限
+		// 由 resolveChunkedLanes 统一钳制（缺省 4 / 上限 8）
+		ChunkedDownloadEnabled:        c.GlobalChunkedDownloadEnabled(),
+		ChunkedDownloadConcurrency:    c.GlobalChunkedDownloadConcurrency(),
+		ChunkedDownloadMaxConcurrency: c.GlobalChunkedDownloadMaxConcurrency(),
+		ChunkedDownloadMinSize:        c.GlobalChunkedDownloadMinSize(),
+		ChunkedDownloadAdaptive:       c.GlobalChunkedDownloadAdaptive(),
+
 		// 全局是否显式配置过探测预算：false 时 docker blob 目标可套用更大的 blob 缺省
 		//（见 Options.CandidateProbeTimeoutFor）
 		URLRedirectProbeTimeoutExplicit: c.URLRedirectProbeTimeout != nil,
@@ -2017,6 +2260,20 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		if r.SlowDownloadURLMinSize != nil {
 			o.SlowDownloadURLMinSize = r.SlowDownloadURLMinSize.Int64()
 		}
+		// 真分片下载覆盖（规则没配沿用全局；规则级并发数值与全局值一起重新钳制，
+		// 避免「规则初始路数 8 + 全局上限 4」这类组合留下越界状态）
+		if r.ChunkedDownloadEnabled != nil {
+			o.ChunkedDownloadEnabled = *r.ChunkedDownloadEnabled
+		}
+		if r.ChunkedDownloadMinSize != nil {
+			o.ChunkedDownloadMinSize = r.ChunkedDownloadMinSize.Int64()
+		}
+		if r.ChunkedDownloadAdaptive != nil {
+			o.ChunkedDownloadAdaptive = *r.ChunkedDownloadAdaptive
+		}
+		o.ChunkedDownloadConcurrency, o.ChunkedDownloadMaxConcurrency = resolveChunkedLanes(
+			chunkedLaneOverride(r.ChunkedDownloadConcurrency, c.ChunkedDownloadConcurrency),
+			chunkedLaneOverride(r.ChunkedDownloadMaxConcurrency, c.ChunkedDownloadMaxConcurrency))
 		// 候选速度记忆 + 熔断覆盖（规则没配沿用全局）
 		if r.URLRedirectSpeedAware != nil {
 			o.URLRedirectSpeedAware = *r.URLRedirectSpeedAware

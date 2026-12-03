@@ -185,6 +185,17 @@ var logKeyZh = map[string]string{
 	"consecutive_failures": "连续失败数",
 	"cooldown":             "冷却时长",
 	"until":                "冷却截止",
+
+	// 真分片下载（chunked-download-*，同一候选 URL 内 Range 分片并发 + 自适应并发）
+	"lanes":           "并发路数",
+	"max_concurrency": "并发上限",
+	"adaptive":        "自适应开关",
+	"chunks":          "分片数",
+	"gain":            "吞吐增益",
+	"failures":        "失败次数",
+	"attempts":        "尝试次数",
+	"window_bytes":    "窗口字节",
+	"winner_stream":   "胜者单流",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

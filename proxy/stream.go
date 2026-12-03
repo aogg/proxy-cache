@@ -175,6 +175,21 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	prog := s.progressRegister(dockerLogSourceClient, labels.image, labels.digest, r.Method, r.URL.Path, 0, contentLength)
 	defer prog.unregister()
 
+	// 单层 blob 的 manifest 总长兜底（上游 200 无 Content-Length 时用 manifest 记录的
+	// layer size：digest → size 的进程内索引，见 blob_size_index.go）。
+	blobManifestTotal := int64(0)
+	if labels.digest != "" {
+		if v, ok := s.manifestBlobSize(labels.digest); ok {
+			blobManifestTotal = v
+		}
+	}
+	// 单源阶段的升级目标区间：胜者响应 + manifest 兜底解析一次即可（响应头不变），
+	// 之后每次判定只按「已写字节数」推进 offset。总长不可知（escalatable=false）时
+	// knownTotal=0，判定按 reason=content_length_unknown 留痕。多源门控与真分片门控
+	// 共用这份解析结果（两者都只读已在手的响应头，绝不额外发请求或预读 body）。
+	winnerStartAt, knownTotalAt, rangeEndAt, totalSourceAt, escalatable :=
+		slowEscalationTargetWithFallback(res.status, res.header, blobManifestTotal)
+
 	// //////////////////  多源加速门控（docker 通道 + 完整 URL 通道）  start  //////////////////////
 	// multi 判定本次流能否补源，以及补源的来源类型（docker / url，日志 source_type）。
 	//   - docker 通道（旧语义不变）：命中规则 type=docker 即允许，单层 blob 的不变性由
@@ -184,6 +199,34 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	//    （判定与理由枚举见 urlmultisource.go 的 resolveMultiSource）。
 	// 门槛全部基于「已经在手的响应头」，绝不为判定额外发请求或预读 body。
 	multi := resolveMultiSource(r, target, res, eff, len(candidates))
+
+	// //////////////////  真分片下载门控（P2-1，与多源加速互斥）  start  /////////////////////////
+	// chunkGate 判定本流能否由「同一胜出候选 URL 内的 Range 分片并发」接管：GET + 客户端
+	// 无 Range + 总长已知且 ≥ chunked-download-min-size + 上游声明支持 Range + 已有胜出
+	// 候选（门槛与理由枚举见 chunkfetch.go 的 resolveChunkedDownload）。
+	// **互斥**：接管时把 multi 强制置为不启用——慢速升级与时间驱动多源补充两套逻辑一律
+	// 不跑（后续 slowEnabled / timeSupplementOn 都由 multi.enabled 派生，自然为 false），
+	// 绝不允许两套并发同时拉同一段字节；日志 reason=chunked_mode_takeover 说明由分片接管。
+	chunkGate := resolveChunkedDownload(r, res, eff, winnerStartAt, knownTotalAt, 0, escalatable)
+	if chunkGate.enabled {
+		multi = multiSourcePlan{sourceType: multi.sourceType, reason: multiSourceReasonChunkedTakeover}
+		s.log.Info("真分片下载接管本流（慢速升级与时间驱动多源补充一律不启用）",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+				"reason", multiSourceReasonChunkedTakeover,
+				"total", knownTotalAt, "total_source", totalSourceAt,
+				"concurrency", eff.ChunkedDownloadConcurrency,
+				"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
+				"adaptive", eff.ChunkedDownloadAdaptive,
+				"min_size", eff.ChunkedDownloadMinSize,
+				"candidates", len(candidates))...)
+	} else if chunkGate.reason != chunkReasonDisabled {
+		// 开关开着但没接管：Debug 留痕原因（小文件 / 非 Range 是常态，Info 会刷屏）
+		s.log.Debug("未启用真分片下载",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+				"reason", chunkGate.reason, "total", chunkGate.total,
+				"min_size", eff.ChunkedDownloadMinSize, "status", res.status)...)
+	}
+	// //////////////////  真分片下载门控  end  //////////////////////////////////////////////////
 	// 判速触发与时间驱动补充共用 multi.enabled；判速另有三个阈值可显式关闭
 	//（speed<=0 / window<=0 / max-behind<=0）。
 	// 判速触发是「即时触发」，允许多次补充（后续补充由下方的时间驱动判定或合并阶段判定完成）。
@@ -204,27 +247,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 
 	// 时间驱动的单层 blob 多源并发补充（blob-concurrency-interval，见 slowdownload.go）：
 	// 每满间隔且该层尚未完成就「只做加法」地补充尚未加入的候选源（客户端全程无感）。
-	// **仅 blob 目标**（/v2/<name>/blobs/<digest>，labels.digest 非空）启用——manifest 等
-	// 小目标既没有「单层」语义，也不需要并发补源。
-	// 总长兜底：上游 200 无 Content-Length（现场 1.32GiB 单层故障）时用 manifest 记录的
-	// layer size（digest → size 进程内索引，见 blob_size_index.go）。
-	blobManifestTotal := int64(0)
-	if labels.digest != "" {
-		if v, ok := s.manifestBlobSize(labels.digest); ok {
-			blobManifestTotal = v
-		}
-	}
-	// 时间驱动补充的启用条件：多源通道已启用 + 间隔 > 0 + （docker 通道要求单层 blob
-	// 目标——manifest 等小目标没有「单层」语义；完整 URL 通道由 resolveMultiSource 的
-	// 尺寸/Range 门槛把关，不再额外要求 digest）。
+	// 启用条件：多源通道已启用 + 间隔 > 0 + （docker 通道要求单层 blob 目标——manifest 等
+	// 小目标没有「单层」语义；完整 URL 通道由 resolveMultiSource 的尺寸/Range 门槛把关，
+	// 不再额外要求 digest）。真分片接管时 multi.enabled=false，本项自然不启用（互斥）。
 	timeSupplementOn := multi.enabled && eff.BlobConcurrencyInterval > 0 &&
 		(multi.sourceType == multiSourceURL || labels.digest != "")
 	blobTrack := newBlobConcurrencyTrack(timeSupplementOn, committedAt, eff.BlobConcurrencyInterval)
-	// 单源阶段的升级目标区间：胜者响应 + manifest 兜底解析一次即可（响应头不变），
-	// 之后每次判定只按「已写字节数」推进 offset。总长不可知（escalatable=false）时
-	// knownTotal=0，判定按 reason=content_length_unknown 留痕。
-	winnerStartAt, knownTotalAt, rangeEndAt, totalSourceAt, escalatable :=
-		slowEscalationTargetWithFallback(res.status, res.header, blobManifestTotal)
 	// 面板元信息：通道（规则/候选级代理已合并进 eff.HTTPProxy，空 = 直连）、总长来源、
 	// 请求关联 id；候选尝试记录器同步挂上（面板「轮询」段从这里取）。
 	if prog != nil {
@@ -323,6 +351,13 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	// 字节的耗时主要花在建连/重定向/token dance 上，混进来会系统性低估真实吞吐。
 	// 速度感知关闭 / 评分 TTL<=0 时返回 nil，observe 对 nil 安全（零开销）。
 	var sampler *speedSampler
+	// chunkRunRef 真分片下载运行态（nil = 未接管 / 已结束）：写响应体失败时据此逐路关闭
+	// 全部分片上游连接（断开即停），与多源合并的 slowMerger.abortAll 同一语义。
+	var chunkRunRef *chunkDownloadRun
+	// chunkDone 真分片下载是否已完整交付：为真时跳过下方的单源读循环与多源合并循环
+	// （胜者连接可能只被用掉了第 0 片，其余字节由其它分片交付，绝不能再把胜者的剩余
+	// body 重复读一遍）。
+	chunkDone := false
 	// writeOut 写一块给客户端与累积缓冲（accum 语义不变）：客户端写失败（docker 已断开）
 	// 置 clientOK=false 并标记 clientErr——断开即停，读循环检测到 clientErr 立即终止上游
 	// 读取（单源循环与多源合并共用；多源场景同时逐路关闭全部上游源，见 abortAll）
@@ -339,6 +374,11 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 					// 多源合并中的断开：逐路关闭全部上游源（含尚未定局的 pending 续传源），
 					// 合并循环随后自然退出，绝不再读上游
 					slowMerger.abortAll("客户端已断开，终止全部上游源")
+				}
+				if chunkRunRef != nil {
+					// 真分片下载中的断开：逐路关闭全部分片上游连接（含暂停在背压等待里的
+					// 那几路），合并循环随即返回断开错误——绝不再读上游填缓存
+					chunkRunRef.abortAll("客户端已断开，终止全部分片请求")
 				}
 				// 与 serveEntry 既有日志文案同源（broken pipe 可辨认）；断开终止事件由
 				// clientGoneAbort 统一留痕（含已接收字节数与半截保留状态）
@@ -402,7 +442,73 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		lastProgressBytes = total
 	}
 
-	if res.body != nil {
+	// //////////////////  真分片下载执行（P2-1 + P2-2）  start  //////////////////////////////////
+	// 门控已在上面完成（chunkGate）；这里在首块写出之后执行，因此分片计划从
+	// 「胜者起点 + 已写字节数」开始，覆盖剩余区间 [start, knownTotal-1]：
+	//   - 第 0 片直接接管胜者既有连接（立刻出数，绝不等 K 路都连上）；
+	//   - 其余片并发发 Range 请求（复用 startUpstream：请求头白名单/token dance/看门狗）；
+	//   - 合并循环按绝对偏移严格有序写给客户端 + accum（chunkmerge.go）。
+	if chunkGate.enabled && !chunkDone && clientErr == nil {
+		chunkStart := winnerStartAt + int64(total)
+		// 防御：首块已覆盖到对象总长（上游把整个 body 塞进探测首块，或声明总长异常）时不进
+		// 分片模式，交给下面的单源读循环按旧语义收尾——绝不在这里直接判完成而丢掉尾部字节
+		if chunkStart <= knownTotalAt-1 {
+			// 候选速度采样器在分片模式下一律不采样：聚合吞吐是 K 条连接之和，喂给
+			// 「按单连接速率排序候选」的速度记忆会系统性高估该候选（见 candidatespeed.go）
+			sampler = nil
+			run := newChunkDownloadRun(s, r, s.winnerCandidate(candidates, res.url), eff, labels,
+				dockerLogSourceClient, target, res, chunkStart, knownTotalAt-1, knownTotalAt,
+				eff.ChunkedDownloadConcurrency, eff.ChunkedDownloadMaxConcurrency, eff.ChunkedDownloadAdaptive)
+			chunkedRanges := len(run.tasks)
+			s.log.Info("真分片下载开始（同一候选 URL 内 Range 分片并发，按偏移有序合并）",
+				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+					"reason", multiSourceReasonChunkedTakeover,
+					"total", knownTotalAt, "offset", chunkStart,
+					"chunks", chunkedRanges,
+					"concurrency", eff.ChunkedDownloadConcurrency,
+					"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
+					"adaptive", eff.ChunkedDownloadAdaptive,
+					"bytes", total)...)
+			chunkRunRef = run
+			cerr := run.merge(writeOut, func() bool { return clientErr != nil },
+				func(now time.Time, live int) {
+					// 与单源读循环同一节拍：到 progress-interval 输出一条进度（sources=当前
+					// 活跃分片路数，便于判断自适应是否真的加上了）
+					if progressInterval > 0 && !s.panelActive() && now.Sub(lastProgressAt) >= progressInterval {
+						emitProgress(now, "sources", live)
+					}
+				})
+			chunkRunRef = nil
+			switch {
+			case cerr == nil:
+				// 剩余区间全部按序交付：跳过单源读循环/多源合并循环，直接走既有收尾
+				//（accum 已含完整对象，写缓存前的 sha256/长度强校验照常执行）
+				chunkDone = true
+				s.log.Info("真分片下载完成（已按偏移有序交付全部剩余字节）",
+					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+						"total", knownTotalAt, "bytes", total,
+						"cost", time.Since(committedAt).Round(time.Millisecond).String())...)
+			case errors.Is(cerr, errClientDisconnected):
+				// 客户端断开：统一走断开终止出口（半截保留 + Warn 留痕，绝不再写客户端）
+				return nil, true, clientGoneAbort()
+			default:
+				// 分片重试耗尽 / 回退后仍被忽略 Range：按「commit 后失败」既有语义终止
+				//（已发字节不回退，blob 半截保留走同一条件，半截数据绝不入库）
+				res.Close()
+				s.captureStreamPartialFrom(sink, r, target, accum)
+				if prog != nil {
+					prog.finish("失败")
+				}
+				s.log.Error("真分片下载失败，终止本次响应且不写缓存（已发字节不回退，半截数据绝不入库）",
+					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+						"status", res.status, "bytes", total, "err", cerr)...)
+				return nil, true, fmt.Errorf("真分片下载失败（%s）: %w", source, cerr)
+			}
+		}
+	}
+	// //////////////////  真分片下载执行（P2-1 + P2-2）  end  ////////////////////////////////////
+
+	if !chunkDone && res.body != nil {
 		// 上游读经 progressReader 记入看门狗：read-timeout（无新增数据）语义与旧版一致，
 		// 慢速但持续传输的大 blob 不会被误砍；客户端写阻塞（接收慢）时读循环随之放缓，
 		// 窗口内只要上游仍有新数据到达就不会触发 read-timeout
@@ -517,7 +623,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	}
 
 	// //////////////////  慢速升级后的有序合并循环  start  ///////////////////////////////////////
-	if slowMerger != nil {
+	if !chunkDone && slowMerger != nil {
 		// 有序合并：胜者（首位，天然从当前 total 继续）+ 全部续传源按绝对偏移严格有序
 		// 写给客户端与 accum；落后源按 max-behind 剪枝收敛带宽放大；游标推进到已知总长
 		// 走既有 EOF 收尾，全部源耗尽未到总长按「commit 后读上游失败」语义终止。

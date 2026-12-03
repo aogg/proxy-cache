@@ -478,6 +478,78 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 - **关闭方式**：`slow-download-speed: 0`（或 `<=0`）关闭判速触发、`blob-concurrency-interval: 0` 关闭时间驱动补充——两者都关即完全恢复旧「单路下载」行为；也可按规则级覆盖只对个别 docker 规则开启/关闭。
 - **完整 URL 通道**（`slow-download-url-targets`）另有自己的开关与体积门槛，关闭即恢复「web 整包缓冲回放」；它复用同一个合并器与同一套剪枝/对账（没有第二套实现），但续传响应要多过一道「声明总长必须一致」的校验（`validateURLResumeRange`），不一致的源会被剪枝并在 Warn 级留痕。
 
+## 真分片下载（同一候选 URL 内 Range 分片并发 + 自适应并发）
+
+> 配置键：`chunked-download-enabled` / `chunked-download-concurrency` /
+> `chunked-download-max-concurrency` / `chunked-download-min-size` /
+> `chunked-download-adaptive`（全局与 `domain-rules` 规则级都可配、规则覆盖全局）。
+> 实现：`proxy/chunkfetch.go`（调度/分片请求/自适应）+ `proxy/chunkmerge.go`（有序合并与背压）。
+
+**与上一节「多源加速」的本质区别**：
+
+| 能力 | 数据面 | 解决什么 | 上限 |
+| --- | --- | --- | --- |
+| 多源加速（`slow-download-*` / `blob-concurrency-interval`） | 多个候选源**从同一偏移**赛跑，谁快用谁，落后剪枝 | 选对源（14 倍镜像差异）+ 容错 | 带宽被 N 路平分，**只增加容错、不增加吞吐** |
+| 真分片（本节） | **同一胜出候选 URL 内**把剩余区间切 K 段，K 条 Range 连接各拉一段，按偏移严格有序合并 | 上游按**单连接限速**时叠加带宽 | 本机实测 4 路 1.48 倍、8 路 1.56 倍；16 路 0.99 倍且有 3/16 TLS 失败 |
+
+**默认关闭**（`chunked-download-enabled: false`）：分片并发会显著放大上游请求数与带宽，只有在「上游按单连接限速」的环境里才有数倍收益；本机实测链路容量约 1.05MiB/s 已被 4～8 条连接吃满。
+
+### 生效条件（全部满足才接管；缺一即退回旧行为，不报错）
+
+1. 请求方法为 `GET`，且**客户端未带 Range**（带 Range 的请求只允许返回它要的区间，分片会写到区间之外）；
+2. 对象**总长已知**（`Content-Length` / `Content-Range`；docker blob 可用 manifest 的 layer size 兜底）且 **≥ `chunked-download-min-size`**（默认 `64MB`，`0` = 不设门槛）；
+3. 胜出候选的响应是**从对象起点开始的完整 200**，且上游声明支持 Range（206 或 `Accept-Ranges: bytes`）；
+4. 已有胜出候选（判定发生在候选竞速之后），且剩余字节 ≥ 1MB。
+
+### 与多源加速互斥（硬性）
+
+本流由分片调度器接管时，**慢速升级与时间驱动多源补充一律不启用**——绝不允许两套并发同时拉同一段字节。接管日志：
+
+```text
+真分片下载接管本流（慢速升级与时间驱动多源补充一律不启用） reason(chunked_mode_takeover) ...
+```
+
+### 分片状态机
+
+- **切分**：把剩余区间 `[游标, 总长-1]` 均分为 `chunked-download-max-concurrency` 片（前 n-1 片等长、末片吸收不整除的尾巴），各片首尾相接、互不重叠、正好铺满；
+- **第 0 片**直接接管**胜者既有连接**（立刻出数：绝不等 K 路都连上，也省掉一次 TLS 建连）；其余片并发发 `Range: bytes={片起点}-{片终点}`（复用候选探测同一套 `startUpstream`：请求头白名单、候选级代理/TLS、docker token dance、read/http-timeout 看门狗）；
+- **有序合并**：游标只从「持有下一期望偏移」的片取数据，乱序到达的片只在自己的缓冲里等；每片缓冲上限 **1MB**（写满即暂停读该路上游，TCP 窗口随之收敛），内存上界 = 路数 × 1MB，**绝不整段进内存**；
+- **自适应加路/减路**（`chunked-download-adaptive: true`，默认）：
+  - 每 **2s** 一个窗口，先跑一个基准窗口拿吞吐基线；
+  - 基线有效、未冻结、未处冷却、未到上限 → 窗口末加一路，**下一个窗口**比较「加路后的聚合吞吐增益」；
+  - 增益 **< 10%** 连续**两个**窗口 → **冻结**（本次下载不再加路）；增益达标 → 清零继续加；
+  - 窗口内出现失败（网络错误 / TLS / 区间声明不合规）→ **回退一路**（不低于 2 路）并进入 **2 个窗口冷却**（迟滞，防「减了立刻又加」震荡）；
+  - 下限 2、上限 `chunked-download-max-concurrency`；关闭自适应 = 固定 `chunked-download-concurrency` 路（不增不减）；
+- **完成判定**：游标推进到 `总长-1` 才算完成；未覆盖到 `knownTotal` **绝不判完成、绝不写缓存**（写缓存仍走既有 `finalize` 与 sha256/长度强校验）。
+
+### 失败与降级（已发字节绝不回退、不重复）
+
+- **任一分片收到 200（上游忽略 Range）** → 立即放弃分片模式、回退「胜者单流」把剩余字节续完：胜者既有连接还活着就直接把它的终点延到对象末尾接着读（零新连接、零重放）；胜者连接已关闭则用胜者 URL 发一条 `Range: bytes={游标}-` 单流继续（这就是「回退到胜者单流」）。回退后**仍**被忽略（上游彻底不支持 Range）→ 终止本次响应（已发字节保留）；
+- **分片真实失败** → 每片最多 **3 次尝试**、线性退避 `300ms×n`（封顶 3s）；重试都从已收字节继续（buffer 里的字节仍有效）。重试耗尽 = 该段构成空洞、无法安全补完 → 终止本次响应，按既有「commit 后失败」语义处理（docker blob 半截前缀保留、进度不回退；不写缓存）；
+- **客户端断开** → 立即关闭**全部**分片上游连接（断开即停，绝不再继续读上游填缓存），按既有断开语义收尾。
+
+### 日志与排障
+
+- 接管：`真分片下载接管本流…`，带 `total(总长)` / `concurrency(初始路数)` / `max_concurrency(并发上限)` / `adaptive(自适应)` / `min_size(体积门槛)`；
+- 开始/完成：`真分片下载开始（同一候选 URL 内 Range 分片并发，按偏移有序合并）`（带 `chunks(分片数)` / `offset(起点)`）、`真分片下载完成（已按偏移有序交付全部剩余字节）`；
+- 进度：`流式透传进度` 的 `sources(源数量)` 在分片模式下 = 当前活跃分片路数；
+- 自适应：`真分片下载自适应并发决策`，带 `lanes(并发路数)` / `window_bytes(窗口字节)` / `window_speed(窗口速率)` / `gain(吞吐增益)` / `failures(失败次数)` 与 `reason(原因)`：`window_baseline` / `add_lane` / `gain_ok` / `gain_below_threshold` / `gain_frozen` / `failure_backoff` / `failure_backoff_floor` / `cooldown` / `frozen` / `lanes_at_max`；
+- 回退：`分片请求未按 Range 返回（上游忽略 Range），放弃分片模式并回退胜者单流` → `分片模式已回退胜者单流（已发字节不回退、不重复）`；
+- 剪枝/失败：`分片重试耗尽，终止本流…`（Error 级）；
+- 未启用（debug 级留痕，`log.level: debug` 可见）：`未启用真分片下载`，`reason` 枚举 = `chunked_disabled` / `not_get` / `client_range_request` / `content_length_unknown` / `chunked_too_small` / `upstream_no_range` / `no_winner_candidate` / `already_complete` / `remaining_too_small`。
+
+### 与缓存 / 半截续传的交互
+
+- **缓存**：分片模式下 `accum`（响应体累积缓冲，超 8MB 落盘）与写缓存条件完全不变——只有完整交付后才 `finalize` 写缓存，sha256 / 总长强校验照常执行；
+- **docker blob 半截续传**：失败/断开时已按序交付的前缀就是半截文件内容（`.part-<缓存key>`，进度不回退），下次无 Range 的完整 GET 照旧从断点无感续传；分片模式**不会**在续传执行方启用（续传执行方有自己的多源路径，未接入分片）；
+- **候选速度记忆**：分片模式**不**采样——聚合吞吐是 K 条连接之和，喂给「按单连接速率排序候选」的速度记忆会系统性高估该候选。
+
+### 风险、回滚与调参建议
+
+- **上游谎报 Content-Range / 内容不一致**：每条分片响应必须 206，且 `Content-Range` 的**起点/终点/对象总长**与请求完全一致（`validateChunkRange`，复用并加严 `validateResumeResponse`）；不一致的片按失败重试、耗尽即终止，越界字节绝不进入客户端流与缓存；分片全部打**同一个候选 URL**，天然不存在跨镜像内容不一致；
+- **头阻塞**：当前片的上游极慢时，游标停在该片、后面各片最多各存 1MB——这是有序输出的固有代价（把后面的字节提前写出去就是写错位置）。收敛手段：分片计划（片越大越少受边界影响）、速度记忆选快源、以及「增益不足即不再加路」的自适应；
+- **回滚**：`chunked-download-enabled: false`（全局或规则级）即刻恢复旧行为；`0` 或负数的非法区间值会在启动时直接报错（并发路数必须落在 `[2,8]`，上限不得小于初始路数）。
+
 ## 单飞（singleflight）与等待上限
 
 同一缓存 key 的并发未命中通过 singleflight 只回源一次，其余请求等待共享结果。大 blob 的流式回源可能持续几分钟，等待方最多等待 **10s**（内置常量）：超限的等待方自行走候选回源并同样参与写缓存——`cache.Set` 的临时文件 + rename 原子替换保证并发写缓存互不污染，读取方要么看到旧条目、要么看到完整新条目。完整 URL 目标（web）默认保持无限期等待；但启用 `slow-download-url-targets` 后，满足粗筛的 web GET 会走同一条流式回源管线（见「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」），其等待上限与 docker 路径目标一致为 10s（超限者自行回源，不会因等待而 502）。
