@@ -70,8 +70,14 @@ const DefaultDockerPrefetchConcurrency = 4
 // 读完填缓存」又拉了 3m44s 才写完）。显式 <=0 = 关闭宽限终止（完全恢复旧语义）。
 const DefaultDockerResumeClientGoneGrace = 2 * time.Second
 
-// 慢速升级多源并发续传（slow-download escalation，仅 type=docker 规则的 GET 路径目标
-// 流式回源生效）的缺省值。
+// 慢速升级多源并发续传（slow-download escalation）的缺省值。
+// 作用范围分两条通道，**共用同一组参数**：
+//   - docker 通道：仅 type=docker 规则的 GET 路径目标（单层 blob）流式回源生效；
+//   - 完整 URL 通道（SlowDownloadURLTargets）：完整 URL 大文件（非 docker 规则）同样读取
+//     SlowDownloadSpeed / Window / MinRemaining / MaxBehind 与 BlobConcurrencyInterval——
+//     因此 slow-download-speed <= 0 会**连带关闭**完整 URL 通道的判速补源。
+//
+// 两条通道共用同一套合并器、加源与剪枝逻辑（没有第二套实现）。
 const (
 	// DefaultSlowDownloadSpeed 判慢阈值缺省值：1MB/s。生效窗口平均送出速率低于它判
 	// 「过慢」；显式 <=0（或 0）= 关闭整个特性。
@@ -604,13 +610,16 @@ type DomainRule struct {
 	// 负数为配置错误（Validate 拒绝）。
 	URLRedirectHedgeDelay *Duration `yaml:"url-redirect-hedge-delay"`
 	// SlowDownloadSpeed 该规则慢速升级多源并发续传的判慢阈值（B/s，语义同全局
-	// slow-download-speed）。nil（未配置）沿用全局；<=0 = 关闭整个特性；
-	// 负数为配置错误（Validate 拒绝）。**仅 type: docker 规则生效**。
-	// ⚠ 坑：本规则**没写 `type: docker`**（留空 = 不过滤请求类型）时，slow-download-speed /
-	// -window / -min-remaining / -max-behind 这四个参数与全局对应项**静默不生效**（请求照样
-	// 命中规则、缓存与候选照常工作，只是慢速升级多源并发续传不启用，日志里不会有任何报错
+	// slow-download-speed）。nil（未配置）沿用全局；<=0 = 关闭整个特性（含该规则下的
+	// 完整 URL 通道判速补源）；负数为配置错误（Validate 拒绝）。
+	// **docker 通道**：仅 type: docker 规则生效。⚠ 坑：本规则**没写 `type: docker`**
+	//（留空 = 不过滤请求类型）时，slow-download-speed / -window / -min-remaining /
+	// -max-behind 这四个参数与全局对应项在 docker 通道**静默不生效**（请求照样命中规则、
+	// 缓存与候选照常工作，只是 docker 的慢速升级多源并发续传不启用，日志里不会有任何报错
 	// ——线上就因此白配了一轮）。原因见 Options.RuleType 与 proxy 包 stream.go 的 slowEnabled
 	// 门控。想用这四个参数，务必给规则显式写 `type: docker`。
+	// **完整 URL 通道**（SlowDownloadURLTargets）：不要求 type: docker，但这四个参数
+	// 同样被读取（见 proxy/urlmultisource.go 的 resolveMultiSource）。
 	SlowDownloadSpeed *Bytes `yaml:"slow-download-speed"`
 	// SlowDownloadWindow 该规则判速滑动窗口时长（语义同全局 slow-download-window）。
 	// nil（未配置）沿用全局；启用时（生效 speed>0）小于 1s 被 Validate 钳制为 1s。
@@ -787,6 +796,9 @@ type Config struct {
 	URLRedirectHedgeDelay *Duration `yaml:"url-redirect-hedge-delay"`
 	// URLRedirectSpeedAware 候选速度感知开关（实现见 proxy 包 candidatespeed.go）：
 	// 开启时 selectCandidate 的放行顺序改为「按实测下载速率从高到低」，慢源自动降级；
+	// 无评分候选（冷启动 / 样本不足 / 过 TTL）按「乐观先验」与当前最高分同档、靠
+	// round-robin 轮换位置轮流优先——保证它们能被放行并攒够样本，避免「先凑够样本的源
+	// 永久霸占第一位」；全部候选都有评分后自然收敛为按实测速率排序；
 	// 评分输入只来自真实传输（commit 后主路径流式阶段的首窗口速率），绝不为测速额外预读
 	// ——探测阶段多读 256KB 会把首字节推后数秒（65KB/s 的慢源要 4s），比排序收益更贵，
 	// 且那段字节对胜者以外的候选只能丢弃。
@@ -812,12 +824,15 @@ type Config struct {
 	// （重新给该源一轮机会，一次失败不会立刻再次熔断）。nil（未配置）= 10m
 	//（DefaultURLRedirectBreakerCooldown）；<=0 = 关闭熔断；负数为配置错误。
 	URLRedirectBreakerCooldown *Duration `yaml:"url-redirect-breaker-cooldown"`
-	// SlowDownloadSpeed 全局慢速升级多源并发续传的判慢阈值（B/s）：**仅 type: docker 规则
-	// 的流式回源生效**（规则没写 type: docker 时，规则级/全局的 slow-download-* 都不会启用，
-	// 详见 DomainRule.SlowDownloadSpeed 的「⚠ 坑」说明）。流式回源的滑动窗口
-	// 平均送出速率低于它判「过慢」，对（候选数>1 的）docker 类流式下载向全部其余候选并发
-	// 发起 Range 续传并有序合并。默认 1MB/s；显式 <=0 = 关闭整个特性；负数为配置错误
-	//（Validate 拒绝）。仅 type=docker 规则生效。
+	// SlowDownloadSpeed 全局慢速升级多源并发续传的判慢阈值（B/s）：流式回源的滑动窗口
+	// 平均送出速率低于它判「过慢」，对（候选数>1 的）下载向全部其余候选并发发起 Range
+	// 续传并有序合并。默认 1MB/s；显式 <=0 = 关闭整个特性；负数为配置错误（Validate 拒绝）。
+	// 作用范围（两条通道共用本参数）：
+	//   - docker 通道：**仅 type: docker 规则的流式回源生效**（规则没写 type: docker 时，
+	//     规则级/全局的 slow-download-* 都不会启用，详见 DomainRule.SlowDownloadSpeed 的
+	//     「⚠ 坑」说明）；
+	//   - 完整 URL 通道（SlowDownloadURLTargets）：非 docker 规则的完整 URL 目标同样读取
+	//     本参数——因此 <=0 会**连带关闭 web 补源**，只想关 docker 通道请按规则级覆盖。
 	SlowDownloadSpeed *Bytes `yaml:"slow-download-speed"`
 	// SlowDownloadWindow 全局判速滑动窗口时长：窗口满时按窗口平均送出速率判慢；
 	// 默认 10s，启用时（生效 speed>0）小于 1s 被 Validate 钳制为 1s。

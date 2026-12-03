@@ -85,27 +85,126 @@ func TestCandidateSpeedKey(t *testing.T) {
 	}
 }
 
-// TestSpeedOrderByScore 验证「有评分按速率从高到低」：
-// fast(2MB/s) → slow(100KB/s) → cold(无评分)。
+// TestSpeedOrderByScore 验证「有评分按速率从高到低」，同时验证冷启动候选的**乐观探索**：
+// cold 无评分的分数取本轮最高实测分（2MB/s）→ 与 fast 同档、按轮换位置紧随其后，
+// 排在「有评分但更慢」的 slow 之前（否则冷候选永远拿不到样本，见审查问题 2）。
 func TestSpeedOrderByScore(t *testing.T) {
 	st, clk, s := newSpeedTestStore(t)
 	eff := speedEff(nil)
 	cands := speedCandidates()
-	seedScore(st, clk, eff, cands[1].url, 2<<20, 3)
-	seedScore(st, clk, eff, cands[0].url, 100<<10, 3)
+	seedScore(st, clk, eff, cands[1].url, 2<<20, 3)   // fast
+	seedScore(st, clk, eff, cands[0].url, 100<<10, 3) // slow
 
 	order, desc := s.speedOrder(cands, eff, 0)
-	want := []int{1, 0, 2}
+	// start=0：fast(rot=1) 与 cold(rot=2) 同为乐观最高档 → fast 先、cold 次；slow 最后
+	want := []int{1, 2, 0}
 	if len(order) != len(want) {
 		t.Fatalf("order = %v, want %v", order, want)
 	}
 	for i := range want {
 		if order[i] != want[i] {
-			t.Fatalf("order = %v, want %v（快源在前、慢源次之、冷启动最后）", order, want)
+			t.Fatalf("order = %v, want %v（快源在前、冷启动按乐观先验紧随其后、慢源最后）", order, want)
 		}
 	}
 	if !strings.Contains(desc, "score=") || !strings.Contains(desc, "cold") {
 		t.Errorf("排序说明应含各候选的评分/冷启动状态，实际: %q", desc)
+	}
+	if !strings.Contains(desc, "乐观探索") {
+		t.Errorf("冷启动候选的说明应标注乐观探索，实际: %q", desc)
+	}
+}
+
+// TestSpeedOrderUnscoredBeatsScoredSlow 覆盖审查问题 2：无评分候选必须能与「已评分但很慢」
+// 的候选竞争，绝不能因为分组「有评分绝对优先」而被永久压在后面（那会让它永远攒不到样本）。
+func TestSpeedOrderUnscoredBeatsScoredSlow(t *testing.T) {
+	st, clk, s := newSpeedTestStore(t)
+	eff := speedEff(nil)
+	cands := speedCandidates()                        // 0=slow 1=fast 2=cold
+	seedScore(st, clk, eff, cands[1].url, 929<<10, 3) // 快源有评分
+	seedScore(st, clk, eff, cands[0].url, 65<<10, 3)  // 慢源有评分
+
+	for start := 0; start < len(cands); start++ {
+		order, _ := s.speedOrder(cands, eff, start)
+		posCold, posSlow := -1, -1
+		for i, idx := range order {
+			switch idx {
+			case 2:
+				posCold = i
+			case 0:
+				posSlow = i
+			}
+		}
+		if posCold < 0 || posSlow < 0 {
+			t.Fatalf("候选不应被删除（熔断/冷启动都仍在顺序里），order=%v", order)
+		}
+		if posCold > posSlow {
+			t.Fatalf("start=%d：无评分候选（乐观探索）应排在已评分慢源之前，order=%v", start, order)
+		}
+	}
+}
+
+// TestSpeedOrderColdCandidatesAllGetSampledInRounds 覆盖审查问题 2 的「冷启动公平性」：
+// 模拟真实链路（只有首个放行的候选会胜出并被采样）。已有快源评分 + 两个无评分候选，
+// 在有限轮次内两个冷候选都必须攒够 min-samples；之后顺序自然收敛为按实测速率。
+func TestSpeedOrderColdCandidatesAllGetSampledInRounds(t *testing.T) {
+	st, clk, s := newSpeedTestStore(t)
+	eff := speedEff(nil) // min-samples = 3
+	cands := []candidate{
+		{url: "https://fast.example.com/a"}, // 0：已有评分，且是实测最快
+		{url: "https://c2.example.com/a"},   // 1：冷启动
+		{url: "https://c3.example.com/a"},   // 2：冷启动
+	}
+	seedScore(st, clk, eff, cands[0].url, 2<<20, eff.URLRedirectSpeedMinSamples)
+
+	minSamples := eff.URLRedirectSpeedMinSamples
+	sampled := make([]int, len(cands))
+	start := 0
+	rounds := 0
+	for ; rounds < 60 && (sampled[1] < minSamples || sampled[2] < minSamples); rounds++ {
+		order, _ := s.speedOrder(cands, eff, start)
+		first := order[0] // 首个放行的候选（竞速下通常就是胜出并被采样的那个）
+		rate := float64(1 << 20)
+		if first == 0 {
+			rate = 2 << 20
+		}
+		st.addSample(candidateSpeedKey(cands[first].url), rate, eff, clk.now())
+		sampled[first]++
+		clk.advance(time.Second)
+		start = (start + 1) % len(cands)
+	}
+	if sampled[1] < minSamples || sampled[2] < minSamples {
+		t.Fatalf("冷启动候选未能在有限轮次内攒够样本（轮次=%d, sampled=%v）：乐观探索失效", rounds, sampled)
+	}
+	if rounds > 2*len(cands)*minSamples {
+		t.Errorf("采样轮次 %d 偏多（期望 <= %d）：轮换公平性不足", rounds, 2*len(cands)*minSamples)
+	}
+	// 全部有评分后：收敛为按实测速率（fast 恒排第一，与 start 无关）
+	for start := 0; start < len(cands); start++ {
+		order, _ := s.speedOrder(cands, eff, start)
+		if order[0] != 0 {
+			t.Fatalf("start=%d：全部候选都有评分后应按实测速率排序（fast 第一），order=%v", start, order)
+		}
+	}
+}
+
+// TestSpeedOrderBreakerAlwaysLast 覆盖审查问题 2 的最后一条：熔断候选永远排最后（即使
+// 其余候选都无评分、且它自己的历史评分最高），但仍留在顺序里可被尝试。
+func TestSpeedOrderBreakerAlwaysLast(t *testing.T) {
+	st, clk, s := newSpeedTestStore(t)
+	eff := speedEff(nil)
+	cands := speedCandidates()
+	seedScore(st, clk, eff, cands[0].url, 9<<20, 3) // 熔断候选历史评分最高
+	for i := 0; i < eff.URLRedirectBreakerFailures; i++ {
+		st.recordFailure(candidateSpeedKey(cands[0].url), eff, clk.now())
+	}
+	for start := 0; start < len(cands); start++ {
+		order, desc := s.speedOrder(cands, eff, start)
+		if len(order) != len(cands) {
+			t.Fatalf("熔断候选不能从顺序里删除，order=%v", order)
+		}
+		if order[len(order)-1] != 0 {
+			t.Fatalf("start=%d：熔断候选必须排最后，order=%v desc=%q", start, order, desc)
+		}
 	}
 }
 
@@ -114,7 +213,8 @@ func TestSpeedOrderByScore(t *testing.T) {
 func TestSpeedOrderTieUsesRoundRobin(t *testing.T) {
 	st, clk, s := newSpeedTestStore(t)
 	eff := speedEff(nil)
-	cands := speedCandidates()
+	// 只用两个候选：第三个（无评分）会按乐观先验加入同分竞争，干扰「同分轮换」的断言
+	cands := speedCandidates()[:2]
 	seedScore(st, clk, eff, cands[0].url, 1<<20, 3)
 	// 两个候选同速率：先给 cands[1] 补同样速率（EWMA 会不同，因此改用直接写同值样本后
 	// 再校正：用相同速率的 3 个样本让两者 EWMA 都精确等于该速率）

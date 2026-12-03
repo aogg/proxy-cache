@@ -255,8 +255,10 @@ func recordUnreleasedPolls(ctx context.Context, candidates []candidate, start, r
 // fallback-direct / 路径目标无直连回退的既有错误语义）。
 //
 // 放行顺序 = 全局 rr 计数器的轮换起点 叠加「候选实测速度评分 + 熔断状态」（见
-// candidatespeed.go 与下方 speedOrder）：有评分的健康候选按实测速率从高到低，同分按
-// round-robin 轮换，无评分（冷启动）保持 round-robin，熔断冷却中的排最后。
+// candidatespeed.go 的 speedOrder）：有评分的健康候选按实测速率从高到低；无评分
+// （冷启动 / 样本不足 / 过 TTL）的候选按「乐观先验」与当前最高分同档、靠轮换位置
+// 轮流优先，保证它们能被放行并攒够样本（否则先凑够样本的源会永久霸占第一位）；
+// 同分按 round-robin 轮换；熔断冷却中的排最后。
 // url-redirect-speed-aware=false 时退化为纯 round-robin（与旧版逐字节一致）。
 // 请求方法沿用入站方法（GET/HEAD），Range 透传与否由成功判据（probePassed）处理。
 //
@@ -292,8 +294,10 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 	pathTarget := isPathTarget(target)
 
 	// //////////////////  轮询展开明细日志  start  ////////////////////////////////////////////////
-	// 与旧版一致：按「本轮实际尝试顺序」输出每个候选的模板与展开后 URL，并给出本轮
-	// round-robin 起始下标（0 基，指向候选对象列表下标）。Info 级保证默认日志级别下可见。
+	// 与旧版一致：按「本轮实际尝试顺序」输出每个候选的模板与展开后 URL。
+	// start_index 是**全局 round-robin 轮换起点**（0 基，指向候选对象列表下标），不是本轮
+	// 实际第一个放行的候选：开启速度感知时放行顺序由 speedOrder 重排（见下方「候选选源
+	// 顺序」日志 / candidates 列表的第一项才是本轮首个放行的候选），关闭时两者相同。
 	details := make([]string, 0, n)
 	for slot := range candidates {
 		idx := order[slot] // 该候选在候选对象列表中的原始下标
@@ -491,8 +495,17 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 				"attempt", attempt, "attempt_total", itemTotalAttempts,
 				"index", idx, "template", tpl, "candidate", cand.url, "status", res.status,
 				"bytes", len(res.first), "cost", cost.String())
-			// 熔断状态机：任何成功立即清零连续失败计数并解除熔断（不用等冷却到期）
-			s.noteCandidateSuccess(cand.url, eff)
+			// 熔断状态机：探测通过**不再当场记成功**——「头快身断」的源（TTFB 快、下
+			// 几十 KB 就断）旧版每次都被记成功并把连续失败计数清零，永远降不了级
+			//（审查问题 4）。成功要等内容真的交付完（见 probeNeedsDeliveryConfirm）：
+			//   - 有活体 body：由调用方在排干完成（缓冲路径）或流式干净 EOF 时经
+			//     res.settleDelivered 结算，commit 后上游读失败经 res.settleFailed 结算；
+			//   - HEAD / 304 / 探测期已到 EOF（无 body 可读）：探测通过即成功，当场结算。
+			if probeNeedsDeliveryConfirm(r.Method, res) {
+				res.pendingSuccess, res.pendingSrv, res.pendingEff = true, s, eff
+			} else {
+				s.noteCandidateSuccess(cand.url, eff)
+			}
 			pollN := record(logging.PollEntry{OK: true, Host: hostOf(cand.url),
 				Status: strconv.Itoa(res.status), Cost: cost.String(),
 				Result: logging.PollResultSelected,

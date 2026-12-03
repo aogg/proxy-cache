@@ -449,6 +449,9 @@ func resumeRangeHeader(offset, end int64) string {
 // 一套、字节另一套」的失配源混入合并）：206 声明 Content-Length 时其值必须等于
 // Content-Range 声明区间的长度（end-start+1，RFC 7233 对单区间 206 的要求）——不符即
 // 该源的起点/区间声明不可信，丢弃该源。
+//
+// 注意：本函数只核对「起点」与「长度自洽」；「声明终点不得超出请求终点」由
+// validateResumeRangeEnd 单独校验（docker 与完整 URL 两条通道共用，见该函数注释）。
 func validateResumeResponse(status int, header http.Header, offset int64) error {
 	if status != http.StatusPartialContent {
 		return fmt.Errorf("续传响应状态码 %d ≠ 206（上游可能不支持 Range）", status)
@@ -466,6 +469,27 @@ func validateResumeResponse(status int, header http.Header, offset int64) error 
 			return fmt.Errorf("续传响应 Content-Length %d ≠ Content-Range 区间长度 %d（bytes %d-%d），声明不可信",
 				clv, end-start+1, start, end)
 		}
+	}
+	return nil
+}
+
+// validateResumeRangeEnd 续传响应的「声明终点不得超出请求终点」校验（**docker 与完整 URL
+// 两条通道共用同一道校验**，恢复旧版语义）：闭区间续传（bytes=offset-end）时，合规服务端
+// 只会收窄或相等，声明终点超出所请求区间 = 该源的区间语义不可信，必须剪枝（否则「超出
+// 区间」的声明会让合并游标越过请求终点，或与已知总长自相矛盾）。
+//
+// wantEnd < 0 表示开区间（bytes=offset-），不校验终点。responseHeader 缺 Content-Range /
+// 不可解析时返回 nil（该项校验无从谈起，可解析性已由 validateResumeResponse 把关）。
+func validateResumeRangeEnd(header http.Header, wantEnd int64) error {
+	if wantEnd < 0 {
+		return nil
+	}
+	_, end, _, ok := parseContentRange(header.Get("Content-Range"))
+	if !ok {
+		return nil // 可解析性由 validateResumeResponse 负责
+	}
+	if end > wantEnd {
+		return fmt.Errorf("续传响应 Content-Range 终点 %d 超出请求终点 %d（区间声明不可信）", end, wantEnd)
 	}
 	return nil
 }
@@ -1164,16 +1188,22 @@ func (s *Server) settleSlowResume(r *http.Request, src *slowSource, m *slowMerge
 				"sources", m.sourceCount(), "alive_sources", m.aliveCount())...)
 		return
 	}
-	// 续传响应合规校验：docker blob 走既有 validateResumeResponse；大体积完整 URL 目标
-	// 走加严的 validateURLResumeRange（额外核对「声明终点不超请求终点」与「声明总长等于
-	// 本次目标总长」——完整 URL 目标没有 digest 寻址，各镜像站可能同步到不同版本，
-	// 总长不同即内容不同，拼进来必然是坏数据）。任一不符立即剪枝该源，绝不把它的字节
-	// 拼进客户端流（更不会回退已发字节）。
+	// 续传响应合规校验：先走两条通道共用的既有校验（必须 206 / Content-Range 起点匹配 /
+	// Content-Length 与区间长度自洽 / **声明终点不得超出请求终点**），docker blob 到此为止；
+	// 大体积完整 URL 目标再走加严的 validateURLResumeRange（额外核对「声明总长等于本次
+	// 目标总长」——完整 URL 目标没有 digest 寻址，各镜像站可能同步到不同版本，总长不同即
+	// 内容不同，拼进来必然是坏数据）。任一不符立即剪枝该源，绝不把它的字节拼进客户端流
+	//（更不会回退已发字节）。
 	var verr error
 	if m.urlTarget {
 		verr = validateURLResumeRange(res.status, res.header, offset, end, m.knownTotal)
 	} else {
 		verr = validateResumeResponse(res.status, res.header, offset)
+		if verr == nil {
+			// 「声明终点不得超出请求终点」：docker 通道恢复旧版语义（该校验在改造中曾被
+			// 挪进 url 通道，导致 docker 少一道，见审查问题 6）
+			verr = validateResumeRangeEnd(res.header, end)
+		}
 	}
 	if verr != nil {
 		res.Close()

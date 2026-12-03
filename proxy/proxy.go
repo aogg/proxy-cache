@@ -478,7 +478,10 @@ func targetKind(fullURL bool) string {
 // 路径目标请求（fullURL=false，docker registry 回源）的回源为流式透传：
 // 候选竞速选定后立即 commit（WriteHeader + 透传响应头）再边读上游边写客户端，
 // 保证首字节时间只有「选定候选」的耗时，不被上游完整下载拖到超过 docker 客户端
-// 约 30s 的响应头超时（详见 stream.go）。完整 URL 目标（web）保持整包缓冲回放不变。
+// 约 30s 的响应头超时（详见 stream.go）。完整 URL 目标（web）默认仍是整包缓冲回放，
+// 只有满足大文件多源加速粗筛时才改走同一条流式管线（见下方 urlStream）；
+// 走流式后候选全败且未 commit 时，仍复用 fallback-direct 直连回退（见
+// fetchViaCandidatesStreaming），不会因为「已经进了流式管线」就丢掉直连兜底。
 //
 // 客户端 Range 分流（docker blob，详见 client_range.go）：起点 0 等价完整 GET（剥离 Range
 // 后走缓存/半截续传/预取搭车，响应侧改写成 206）；起点 >0 时缓存 HIT 直接本地切片回 206、
@@ -495,6 +498,11 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// 在 commit 之后的读循环里。因此这里只做「是否改走流式」的粗筛（开关 / 方法 / 目标
 	// 类型 / 候选数），真正的尺寸与 Range 门槛仍由 resolveMultiSource 在拿到响应头后判定
 	// ——粗筛不满足时完整 URL 目标维持旧行为（整包缓冲回放），逐字节不变。
+	// 改走流式后的失败语义（与缓冲路径对齐，审查问题 3）：
+	//   - 候选全败且**尚未 commit**：完整 URL 目标按 fallback-direct 直连回退（复用
+	//     candidatesExhaustedFallback 的语义），没有直连回退才 502；
+	//   - 「上游明确 4xx 透传」仍只用于路径目标（docker registry 语义），完整 URL（web）
+	//     目标保持既有 502 语义（见 streamingError / flight 出口的判定）。
 	urlStream := fullURL && r.Method == http.MethodGet && r.Header.Get("Range") == "" &&
 		eff.SlowDownloadURLTargets && eff.RuleType != config.RuleTypeDocker &&
 		len(eff.URLRedirect) >= 2
@@ -591,14 +599,15 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient)
 	}
 	// streamingError 流式回源错误的一致出口：commit 前失败 502（候选全败且最后失败为
-	// 上游明确 4xx 时透传上游状态码与响应，见 upstream_status.go）；commit 后失败响应已
-	// 固化（头已写出），只能终止连接，绝不能再 writeError 污染响应
+	// 上游明确 4xx **且目标是路径目标**时透传上游状态码与响应，见 upstream_status.go）；
+	// commit 后失败响应已固化（头已写出），终止连接并让客户端感知截断，绝不能再 writeError
+	// 污染响应。
 	streamingError := func(err error, committed bool) {
 		if err != nil && !committed {
-			if use, ok := asUpstreamStatusError(err); ok {
-				// 候选全败且最后失败为上游明确 4xx（如镜像站对 referrers 端点回 404）：
-				// 透传上游状态码 + 响应头 + body（探测量级），docker 客户端对这类 registry
-				// 语义错误自带容错，透传后 pull 可正常完成；网络/超时类失败仍走 502
+			// 上游明确 4xx 透传只允许用于路径目标（docker registry 语义：docker 客户端对
+			// referrers 404 等自带 fallback）。完整 URL（web）目标必须保持既有 502 语义：
+			// 把镜像站的 4xx 透传给浏览器会把「镜像不可用」伪装成「目标资源不存在」。
+			if use, ok := asUpstreamStatusError(err); ok && isPathTarget(target) {
 				s.writeUpstreamStatus(w, r, use)
 				return
 			}
@@ -628,6 +637,9 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 			}
 			s.log.Warn("流式回源失败（响应头已写出，终止本次响应）",
 				labels.attrs(dockerLogSourceClient, "target", truncate(r.URL.Path, 300), "err", err)...)
+			// 上游中途失败且响应未声明长度：必须中止连接让客户端感知截断
+			//（返回时 Go 会补 chunked 终结块，客户端会看到「语法完整但长度不对」的响应）
+			abortCommittedTruncation(err)
 		}
 	}
 
@@ -788,7 +800,10 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 			// partial sink：blob 流式下载中断/失败时保留半截前缀（partial_resume.go）
 			ent, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
 			if ferr != nil && committed {
-				return nil, fmt.Errorf("%w: %v", errStreamingCommitted, ferr)
+				// 用 %w 串联两级标记：errStreamingCommitted（响应已固化，绝不能 502）
+				// 与 ferr 自带的 errStreamingTruncated（未声明长度时需中止连接，见
+				// abortCommittedTruncation）——等待方据此判断是否自救、执行方据此决定中止
+				return nil, fmt.Errorf("%w: %w", errStreamingCommitted, ferr)
 			}
 			return ent, ferr
 		}
@@ -808,13 +823,27 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
 		streamingError(ferr, committed)
 	case errors.Is(err, errStreamingCommitted):
-		// 本调用是流式执行方且 commit 后失败：底层原因已留痕（读上游失败=Error、客户端
-		// 断开=Warn 运维事件），响应头已写出，终止本次响应即可，绝不能再 writeError
-		//（断开场景客户端连接已断，同样无从写起）
+		if executed {
+			// 本调用是流式执行方且 commit 后失败：底层原因已留痕（读上游失败=Error、客户端
+			// 断开=Warn 运维事件），响应头已写出，终止本次响应即可，绝不能再 writeError
+			//（断开场景客户端连接已断，同样无从写起）。上游中途失败且未声明 Content-Length
+			// 时必须中止连接，否则 Go 补的 chunked 终结块会让客户端误判为完整响应（审查问题 5）
+			abortCommittedTruncation(err)
+			return
+		}
+		// 本调用是等待方：执行方已在它的连接上 commit，本连接**一个字节都还没写出**。
+		// 绝不能静默 return——net/http 会给等待方补一个 200 + 0 字节的空响应（审查问题 1）。
+		// 按与「等待超时」相同的自救路径处理：不注册单飞、自行流式回源并同样参与写缓存
+		s.log.Warn("单飞执行方 commit 后失败，等待方自行走候选回源（本调用未写出任何字节）",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
+				"target", truncate(target, 300), "err", err)...)
+		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+		streamingError(ferr, committed)
 	case err != nil:
-		// 流式执行方/等待方共享到候选全败错误：最后失败为上游明确 4xx 时透传（仅流式
-		// 路径目标，docker registry 语义；完整 URL（web）目标保持既有 502 行为不变）
-		if streaming {
+		// 流式执行方/等待方共享到候选全败错误：最后失败为上游明确 4xx 时透传，但**只对
+		// 路径目标**（docker registry 语义）；完整 URL（web）目标保持既有 502 语义不变
+		//（把镜像站的 4xx 透给浏览器会把「镜像不可用」伪装成「目标资源不存在」）
+		if streaming && !fullURL {
 			if use, ok := asUpstreamStatusError(err); ok {
 				s.writeUpstreamStatus(w, r, use)
 				return
@@ -835,6 +864,21 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		s.serveEntry(w, r, e, "MISS", eff, start)
 	}
 	// //////////////////  未命中：单飞回源并写缓存  end  ////////////////////////////////////////////////
+}
+
+// abortCommittedTruncation 已 commit 的响应在上游失败后中止连接，让客户端能感知截断：
+// 上游未声明 Content-Length 时 Go 按 chunked 编码流式回写，handler 正常 return 会补上一个
+// 终结块，客户端看到的是「语法完整、长度不对」的响应（完整 URL（web）目标没有 digest 兜底，
+// 旧行为是让客户端以传输错误重试）；panic(http.ErrAbortHandler) 由 net/http 兜住并直接
+// 关闭连接，客户端读到 unexpected EOF。有 Content-Length 时客户端本身就会按声明长度校验
+// 到短 body，维持现状断连即可，不额外中止。
+//
+// err 必须带 errStreamingTruncated 标记（由 wrapTruncatedCommit 在响应未声明长度时加上）。
+// 调用点必须在所有收尾动作（日志、半截保留、看门狗/连接释放）之后。
+func abortCommittedTruncation(err error) {
+	if errors.Is(err, errStreamingTruncated) {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // blobDigestMatches blob 内容寻址校验的默认实现：sha256(body) 与 digest（"sha256:<hex>"
@@ -1084,10 +1128,14 @@ func (s *Server) handleHead(w http.ResponseWriter, r *http.Request, target strin
 	e, err := s.fetchViaCandidates(r, target, eff)
 	if err != nil {
 		// 候选全败且最后失败为上游明确 4xx：透传上游状态码与响应（docker 对 HEAD 探测的
-		// registry 语义错误同样能理解，如 blob 不存在 404）；网络/超时类失败仍 502
-		if use, ok := asUpstreamStatusError(err); ok {
-			s.writeUpstreamStatus(w, r, use)
-			return
+		// registry 语义错误同样能理解，如 blob 不存在 404）；但只对**路径目标**生效——
+		// 完整 URL（web）目标保持既有 502 语义（4xx 透传是 docker registry 的语义，不是
+		// 浏览器可理解的错误）；网络/超时类失败仍 502
+		if isPathTarget(target) {
+			if use, ok := asUpstreamStatusError(err); ok {
+				s.writeUpstreamStatus(w, r, use)
+				return
+			}
 		}
 		s.writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -1165,8 +1213,15 @@ func (s *Server) fetchViaCandidates(r *http.Request, target string, eff config.O
 	// 胜出候选排干为完整 Entry（缓存条目/回放语义与旧版一致）
 	e, derr := s.drainProbe(res, eff.CachePath)
 	if derr != nil {
+		// 排干失败 = 这次候选没把内容交付完（头快身断 / 上游中途断流）：记候选失败，
+		// 连续失败达到阈值即进入熔断冷却（审查问题 4）。取消发生在探测阶段，不会到这里，
+		// 因此与「被取消不计失败」口径不冲突。
+		res.settleFailed()
 		return nil, derr
 	}
+	// 完整读完 body 才记成功（连续失败清零、解除熔断）；HEAD/304 等无 body 语义已在
+	// 探测通过时当场结算（settleDelivered 对非 pending 结果空转）
+	res.settleDelivered()
 	e.Source = res.url
 	return e, nil
 }

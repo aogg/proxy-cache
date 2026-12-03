@@ -855,6 +855,9 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 					s.keepPrefetchPartial(disk, key, tmp.Name(), ent.writtenOf(), labels)
 				}
 				// 读上游失败：广播 failed（半截数据绝不入库），Error 留痕
+				// 候选成败结算：预取这一路没把 body 交完 = 该源失败（与客户端主路径同一
+				// 口径，避免「头快身断」的源靠预取被记成功而永不降级）
+				res.settleFailed()
 				s.log.Error("预取流式回源读上游失败（已广播搭车订阅者终止/降级，半截数据不入库）",
 					dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "digest", digest,
 						"candidate", truncate(res.url, 300),
@@ -864,6 +867,10 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		}
 	}
 	res.Close()
+
+	// 候选成败结算：body 已完整读完（干净 EOF）→ 记该源成功（连续失败清零、解除熔断；
+	// 「头快身断」的源走不到这里，见上方读失败分支的 settleFailed）
+	res.settleDelivered()
 
 	// EOF：临时文件就是完整 body，作为流式 body 来源构造 Entry（不再 os.ReadFile 整份读回
 	// 内存——1.32GiB 级 layer 的旧版读回本身就是一次内存峰值），复用既有缓存写入语义

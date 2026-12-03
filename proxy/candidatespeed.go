@@ -16,8 +16,9 @@
 // 因此本文件的评分输入**全部来自真实传输**，一分额外预读都没有：
 //   - 正式样本：commit 之后主路径流式阶段的「首窗口」速率（读到 256KB 或满 1s 先到者
 //     结算，见 speedSampler）——这些字节本来就要写给客户端，取速率是零成本；
-//   - 冷启动：没有足够样本的候选保持现有 round-robin 顺序（不猜、不惩罚），
-//     样本数达到 min-samples 前不参与评分排序。
+//   - 冷启动：没有足够样本的候选按「乐观先验」与当前最高分同档，靠 round-robin 轮换
+//     位置轮流优先（不猜慢、不惩罚、也不永久排最后），保证它们能在有限请求内攒够样本；
+//     全部候选都有评分后顺序自然收敛为「按实测速率从高到低」（见 speedOrder 注释）。
 // 样本只取「首窗口」，天然是单源速率：慢速升级至少要等满 slow-download-window（默认 10s）、
 // 时间驱动补充至少等满 blob-concurrency-interval（默认 5m），都远晚于 1s 采样窗口，
 // 因此多源合并后的聚合速率不会被误记成某一个源的速度。
@@ -276,15 +277,26 @@ func (st *candidateSpeedStore) recordSuccess(key string, now time.Time) (recover
 
 // speedOrder 计算本轮候选的放行顺序（返回「原始下标」序列）以及可读的排序依据说明。
 //
-// 排序规则（与需求一一对应）：
-//  1. 健康且有评分的候选：按评分从高到低；评分相同按现有 round-robin 轮换位置排；
-//  2. 健康但无评分的候选（冷启动 / 样本不足 / 已过 TTL）：按 round-robin 轮换位置排
-//     ——冷启动行为与旧版完全一致；
-//  3. 熔断冷却中的候选：排到最后（仍会被放行尝试，只是优先级最低）。
+// 排序规则（乐观探索，见下方「为什么不能把无评分候选排在最后」）：
+//  1. 健康但尚无评分的候选（冷启动 / 样本不足 / 已过 TTL）按**乐观先验**处理：参与排序
+//     的分数取本轮健康候选中的最高实测分（全都没分时为 0），于是它们与当前最快的候选
+//     同档，靠 round-robin 轮换位置轮流排到第一位——它们在有限请求内必然被放行并攒够样本；
+//  2. 健康且有评分的候选：按实测评分从高到低；
+//  3. 同分（含同为乐观先验的多个候选）按 round-robin 轮换位置排（rot 小的在前），
+//     因此「全都没分」时顺序与旧版 (start+i)%n 逐字节一致；
+//  4. 熔断冷却中的候选：排到最后（仍会被放行尝试——路径目标没有直连回退，不能删候选）。
+//
+// 为什么不能把无评分候选排在已评分候选之后（审查问题 2 的根因）：样本只来自**胜出**
+// 候选（落选的在 commit 前就被取消，永远不会被采样）。若分组把「有评分」绝对优先，
+// 一旦某个源先凑够 min-samples 就永久占据第一位并持续刷新评分，其余候选再也拿不到
+// 样本——速度评分退化成「先到先得」，慢源也可能因先凑够样本而长期霸占第一位，
+// 旧版 round-robin 的负载分散同时消失。乐观先验让「还没有证据」与「当前最快」同档，
+// 用轮换位置分摊探索成本；等所有候选都攒够样本后，乐观先验自然不再生效，
+// 顺序收敛为「按实测速率从高到低」。
 //
 // start 为本次请求的 round-robin 起始下标（第 1 个请求从 0 开始，之后逐次 +1）。
 // url-redirect-speed-aware=false 时返回纯轮换顺序且说明为空（调用方据此跳过排序日志，
-// 行为与旧版逐字节一致）。
+// 行为与旧版逐字节一致）；它同时是「乐观探索 + 熔断」的唯一关闭开关。
 func (s *Server) speedOrder(candidates []candidate, eff config.Options, start int) (order []int, desc string) {
 	n := len(candidates)
 	order = make([]int, n)
@@ -299,46 +311,74 @@ func (s *Server) speedOrder(candidates []candidate, eff config.Options, start in
 		return order, ""
 	}
 	now := s.speed.nowTime()
-	// rank 是排序用的临时结构：group 0 有评分 > 1 无评分 > 2 熔断中
+	// //////////////////  取状态快照 + 本轮最高实测分（乐观先验基准）  start  //////////////
+	states := make([]candidateState, n)
+	maxScore := 0.0
+	for i := 0; i < n; i++ {
+		st := s.speed.stateAt(candidateSpeedKey(candidates[i].url), now, eff)
+		states[i] = st
+		if !st.breaker && st.hasScore && st.score > maxScore {
+			maxScore = st.score // 熔断中的评分不参与「本轮最快」的基准（不拿被熔断的源当先验）
+		}
+	}
+	// //////////////////  取状态快照 + 本轮最高实测分（乐观先验基准）  end  ////////////////
+	// rank 是排序用的临时结构
 	type rank struct {
 		// idx 候选在原始列表中的下标。
 		idx int
-		// rot 该候选在本轮 round-robin 中的位置（0 = 本轮最先被轮到的候选）：
-		// 同分 / 无评分时按它排序，因此冷启动顺序与旧版「(start+i)%n」逐项一致。
+		// rot 该候选在本轮 round-robin 中的位置（0 = 本轮最先被轮到的候选）。
 		rot int
-		// group 排序分组（0 有评分 / 1 无评分 / 2 熔断中）。
-		group int
-		// state 该候选的评分与熔断状态快照。
+		// breaker 是否处于熔断冷却中（排最后）。
+		breaker bool
+		// score 参与排序的分数（B/s）：有评分 = 实测值；无评分 = 本轮最高分的乐观先验。
+		score float64
+		// optimistic 本次分数是否为乐观先验（日志说明用）。
+		optimistic bool
+		// state 该候选的评分与熔断状态快照（渲染说明用）。
 		state candidateState
 	}
 	ranks := make([]rank, n)
 	for i := 0; i < n; i++ {
-		st := s.speed.stateAt(candidateSpeedKey(candidates[i].url), now, eff)
-		group := 1
-		switch {
-		case st.breaker:
-			group = 2
-		case st.hasScore:
-			group = 0
+		st := states[i]
+		rk := rank{idx: i, rot: (i - start + n) % n, breaker: st.breaker, state: st}
+		if st.hasScore {
+			rk.score = st.score
+		} else {
+			// 乐观先验：把「还没有测速证据」视为当前最快档，与最高分候选靠轮换位置
+			// 轮流优先，保证它会被放行并攒到样本（见函数注释）
+			rk.score, rk.optimistic = maxScore, true
 		}
-		ranks[i] = rank{idx: i, rot: (i - start + n) % n, group: group, state: st}
+		ranks[i] = rk
 	}
 	sort.SliceStable(ranks, func(a, b int) bool {
-		if ranks[a].group != ranks[b].group {
-			return ranks[a].group < ranks[b].group
+		ra, rb := ranks[a], ranks[b]
+		if ra.breaker != rb.breaker {
+			return !ra.breaker // 熔断中的一律排最后
 		}
-		// 同属「有评分」组：评分高的先（评分相同回落到轮换位置）
-		if ranks[a].group == 0 && ranks[a].state.score != ranks[b].state.score {
-			return ranks[a].state.score > ranks[b].state.score
+		if ra.breaker {
+			// 两个都在熔断冷却中：按轮换位置（冷却结束自动恢复，不按旧评分排序）
+			return ra.rot < rb.rot
 		}
-		return ranks[a].rot < ranks[b].rot
+		if ra.score != rb.score {
+			return ra.score > rb.score // 分数高的先
+		}
+		return ra.rot < rb.rot // 同分 / 同为乐观先验：按阶段轮换
 	})
 	parts := make([]string, 0, n)
 	for i, rk := range ranks {
 		order[i] = rk.idx
-		parts = append(parts, fmt.Sprintf("%d:%s", rk.idx, candidateStateDesc(rk.state, now)))
+		parts = append(parts, fmt.Sprintf("%d:%s", rk.idx, candidateOrderDesc(rk.state, rk.optimistic, now)))
 	}
 	return order, strings.Join(parts, " ")
+}
+
+// candidateOrderDesc 渲染排序说明里的单个候选：无评分的健康候选标注「乐观探索」
+// （按本轮最高分同档被放行，直到攒够样本），其余复用 candidateStateDesc。
+func candidateOrderDesc(st candidateState, optimistic bool, now time.Time) string {
+	if optimistic && !st.breaker {
+		return candidateStateDesc(st, now) + "(乐观探索:按本轮最高分同档)"
+	}
+	return candidateStateDesc(st, now)
 }
 
 // candidateStateDesc 把候选状态渲染成日志里的一行可读摘要（选源顺序日志用）：
@@ -434,6 +474,16 @@ func (s *Server) newSpeedSampler(res *probeResult, base int64, eff config.Option
 		base:      base,
 		startedAt: s.speed.nowTime(),
 	}
+}
+
+// discard 放弃本次采样（不记样本）。调用点：本流升级为多源并发 / 由真分片接管之后——
+// 那时的累计字节是 K 条连接的聚合吞吐，记到「胜出候选」名下会系统性高估它的单连接
+// 速率（见文件头的采样取舍说明）。在升级发生时就结算掉，保证只把「纯单源」窗口记成样本。
+func (p *speedSampler) discard() {
+	if p == nil || p.done {
+		return
+	}
+	p.done = true
 }
 
 // observe 用「当前累计已写字节数」推进采样：读到 256KB 或满 1s（先到者）即结算一个样本

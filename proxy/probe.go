@@ -51,8 +51,80 @@ type probeResult struct {
 	// wd 本次尝试的 read-timeout 看门狗（活体 body 读取仍需经它记进度）。
 	wd *progressWatchdog
 
+	// //////////////////  候选成败结算（熔断/速度状态机的唯一入口）  start  ////////////////
+	// outcomeSettle 保证一次胜出结果的成功/失败只结算一次：流式路径有多个出口
+	//（干净 EOF / 读上游失败 / 客户端断开），任何两个出口都不会重复计数。
+	outcomeSettle sync.Once
+	// pendingSuccess 探测通过但成功尚待「body 完整交付」确认（见 probeNeedsDeliveryConfirm）：
+	// 为真时成功由调用方在排干完成 / 干净 EOF 时经 settleDelivered 记入；否则探测通过即
+	// 已在 candidates.go 当场结算（HEAD / 304 / 探测期已到 EOF 等无 body 语义的尝试）。
+	pendingSuccess bool
+	// pendingSrv 结算成功/失败时要写入的 Server（速度记忆与熔断状态机所有者）。
+	pendingSrv *Server
+	// pendingEff 结算时使用的生效配置（评分 TTL / 熔断阈值等取本次请求的生效值）。
+	pendingEff config.Options
+	// //////////////////  候选成败结算（熔断/速度状态机的唯一入口）  end  //////////////////
+
 	onCloseFns []func()
 	closeOnce  sync.Once
+}
+
+// probeNeedsDeliveryConfirm 探测通过后是否还需要「body 完整交付」才能把该候选记成功：
+//   - HEAD 请求 / 304 无实体：没有任何 body 可读，探测通过即成功；
+//   - 探测期已到 EOF（res.body == nil）：内容已完整读到（小响应）；
+//   - 其余（有活体 body）：必须等排干完成（缓冲路径）或干净 EOF（流式路径）。
+//
+// 现场动机（审查问题 4）：TTFB 快、下几十 KB 就断的源，旧版在探测通过时就
+// noteCandidateSuccess——每次都被记成功并把连续失败计数清零，永不进入熔断降级；
+// 只有「内容真的交付完」才算成功，才能让「头快身断」的源按失败累计。
+func probeNeedsDeliveryConfirm(method string, res *probeResult) bool {
+	if res == nil {
+		return false
+	}
+	if method == http.MethodHead || res.status == http.StatusNotModified {
+		return false
+	}
+	return res.body != nil
+}
+
+// settleDelivered body 已完整交付（缓冲路径排干完成 / 流式干净 EOF）→ 记候选成功
+// （连续失败清零、立即解除熔断）。非 pending 结果（HEAD/304 等）空转。
+func (p *probeResult) settleDelivered() {
+	if p == nil {
+		return
+	}
+	p.outcomeSettle.Do(func() {
+		srv, eff, pending := p.pendingSrv, p.pendingEff, p.pendingSuccess
+		p.pendingSuccess = false
+		if pending && srv != nil {
+			srv.noteCandidateSuccess(p.url, eff)
+		}
+	})
+}
+
+// settleFailed 交付失败（commit 后上游读失败 / 排干失败）→ 记候选失败（连续失败达到
+// 阈值即打开熔断）。客户端主动断开与被取消（其他候选胜出 / 扫描预算到期）绝不走本出口
+// （那不是源的错，见 settleAbandoned）。
+func (p *probeResult) settleFailed() {
+	if p == nil {
+		return
+	}
+	p.outcomeSettle.Do(func() {
+		srv, eff, pending := p.pendingSrv, p.pendingEff, p.pendingSuccess
+		p.pendingSuccess = false
+		if pending && srv != nil {
+			srv.noteCandidateFailure(p.url, eff)
+		}
+	})
+}
+
+// settleAbandoned 未交付就放弃（客户端断开 / 本次流被取消）：既不计成功也不计失败，
+// 只把 pending 标记消化掉（保持「被取消不计失败」的既有口径）。
+func (p *probeResult) settleAbandoned() {
+	if p == nil {
+		return
+	}
+	p.outcomeSettle.Do(func() { p.pendingSuccess = false })
 }
 
 // onClose 追加资源释放回调（Close 时按注册的逆序执行，幂等）。

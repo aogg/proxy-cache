@@ -21,7 +21,14 @@
 //
 // 连续性保证：一旦 commit（写出响应头）就绝不再切换候选或改变状态码——所有候选
 // 切换/重试/竞速都发生在 selectCandidate 内部（commit 之前），commit 前的任何失败
-// 都不会给客户端输出哪怕一个字节（失败时由调用方 writeError 502）。
+// 都不会给客户端输出哪怕一个字节（失败时由调用方 writeError 502；完整 URL 目标在
+// fallback-direct 开启时改为直连原始 URL 回放，见下方候选全败分支）。
+//
+// commit 后失败的可感知性：上游中途断流时，若响应未声明 Content-Length（Go 按 chunked
+// 编码回写），handler 正常 return 会让 Go 补终结块，客户端看到「语法完整、长度不对」的
+// 响应；因此这类失败返回的错误会带上 errStreamingTruncated 标记，由调用方
+// panic(http.ErrAbortHandler) 中止连接（见 proxy.abortCommittedTruncation）。声明了
+// Content-Length 的响应由客户端自身按声明长度校验，维持现状断连。
 //
 // 目的：docker 客户端等响应头约 30s 就超时断开（net/http: timeout awaiting response
 // headers）。旧版「整包读进内存构造 Entry 再 WriteHeader」让首字节时间 = 候选轮询
@@ -53,6 +60,26 @@ const streamChunkSize = 32 * 1024
 // 响应头已写出、状态码已固化，调用方绝不能再 writeError（只会污染响应与日志）；
 // 底层失败原因已在流式回源内部留痕（Error 级），调用方看到本标记直接终止即可。
 var errStreamingCommitted = errors.New("流式回源失败（响应头已写出，终止本次响应）")
+
+// errStreamingTruncated commit 后上游失败且响应**未声明 Content-Length**（chunked）的
+// 附加标记（errors.Is 判定，随 errStreamingCommitted 一起上浮）：
+// 此时 handler 正常 return 会让 Go 补一个 chunked 终结块，客户端看到的是「语法完整、
+// 长度不对」的响应——完整 URL（web）目标没有 digest 兜底，必须终止连接让客户端以传输
+// 错误感知截断（见 proxy.abortCommittedTruncation 的 panic(http.ErrAbortHandler)）。
+// 声明了 Content-Length 的响应不需要它：客户端会按声明长度校验到短 body。
+var errStreamingTruncated = errors.New("流式回源响应被截断（未声明内容长度，需中止连接）")
+
+// wrapTruncatedCommit 给「commit 后上游失败」的错误加上截断标记（仅未声明 Content-Length
+// 时需要中止连接；已声明长度时返回原错误，调用方按现状断连）。
+func wrapTruncatedCommit(err error, header http.Header) error {
+	if err == nil {
+		return nil
+	}
+	if header.Get("Content-Length") != "" {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errStreamingTruncated, err)
+}
 
 // errClientDisconnected 客户端断开（写响应体失败）终止上游读取的标记错误（errors.Is 判定）：
 // 客户端连接已断开时不再「继续读完上游只填缓存」，立即终止上游读取与多源合并流，blob
@@ -140,11 +167,40 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	}
 	res, serr := s.selectCandidate(r, candidates, eff, target)
 	if serr != nil {
+		// //////////////////  候选全败且尚未 commit：失败语义分目标类型  start  ////////////////
+		// 完整 URL（web）目标：复用候选缓冲路径的 fallback-direct 直连回退（此时未向客户端
+		// 写过任何字节，直连结果可安全整包缓冲回放）。旧版完整 URL 目标从不进流式管线，
+		// fallback-direct 只在 candidatesExhaustedFallback 里实现；改走流式后（大文件多源
+		// 加速）这里必须补上同一条回退，否则「镜像全败」会直接 502，而配置了
+		// fallback-direct 的用户本可以直连成功（审查问题 3）。
+		if isFullURLTarget(target) && eff.FallbackDirect {
+			s.log.Warn("url-redirect 全部候选失败，回退直连原始 URL（完整 URL 流式路径，commit 前可安全直连回放）",
+				append(labels.attrs(dockerLogSourceClient, "target", truncate(target, 300),
+					"last_error", serr), "rule", eff.Rule)...)
+			ent, derr := s.fetchDirect(r, target, eff)
+			if derr != nil {
+				return nil, false, fmt.Errorf("全部候选失败且直连失败: %w（最后候选错误: %v）", derr, serr)
+			}
+			if finalize != nil {
+				finalize(ent) // 与缓冲路径一致：直连结果照常写缓存（条件由 finalize 内部判定）
+			}
+			s.serveEntry(w, r, ent, cacheStatus, eff, start)
+			return ent, true, nil
+		}
+		if isFullURLTarget(target) {
+			// 完整 URL 目标没有可用的直连回退：保持候选缓冲路径的既有 502 语义
+			//（错误文案与 candidatesExhaustedFallback 的 fallback-direct 关闭分支一致）
+			s.log.Warn("url-redirect 全部候选失败（fallback-direct 已关闭，完整 URL 目标无直连回退）",
+				append(labels.attrs(dockerLogSourceClient, "target", truncate(target, 300),
+					"last_error", serr), "rule", eff.Rule)...)
+			return nil, false, fmt.Errorf("全部 url-redirect 候选失败（fallback-direct 已关闭）: %w", serr)
+		}
 		// 路径目标没有完整原始 URL 可直连：fallback-direct 不适用，候选全败直接报错
 		//（错误语义与旧版 fetchViaCandidates 的路径目标分支一致）
 		s.log.Warn("url-redirect 全部候选失败，路径目标无直连回退（fallback-direct 不适用）",
 			labels.attrs(dockerLogSourceClient, "target", truncate(target, 300), "last_error", serr)...)
 		return nil, false, fmt.Errorf("全部 url-redirect 候选失败，路径目标无直连回退（无完整原始 URL 可直连）: %w", serr)
+		// //////////////////  候选全败且尚未 commit：失败语义分目标类型  end  //////////////////
 	}
 	// //////////////////  竞速选定候选（commit 前，可自由切换）  end  ///////////////////////////
 
@@ -235,9 +291,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	slowWindowAt := committedAt // 判速滑动窗口起点（自 commit 起算）
 	slowWindowBytes := 0        // 窗口起点时已传字节数
 	var slowMerger *slowMerger  // 升级后的有序合并器（nil = 仍在单源阶段）
-	if multi.sourceType == multiSourceURL && !multi.enabled {
+	if multi.sourceType == multiSourceURL && !multi.enabled && !isPathTarget(target) {
 		// 完整 URL 目标未启用多源的原因留痕：小文件/非 Range 是常态，用 Debug 级避免
-		// 每个 web 请求都刷一条 Info（排障时把日志级别调到 debug 即可看到判定依据）
+		// 每个 web 请求都刷一条 Info（排障时把日志级别调到 debug 即可看到判定依据）。
+		// ⚠ 只在「完整 URL 目标」上输出：非 docker 规则的路径目标会得到
+		// reason=not_full_url，那条日志与「大文件多源加速」无关，输出它会变成噪音
+		//（审查问题 7）。
 		s.log.Debug("未启用大文件（完整 URL 目标）多源加速",
 			"rule", eff.Rule, "target", truncate(target, 300), "candidate", truncate(source, 300),
 			"reason", multi.reason, "candidates", len(candidates),
@@ -336,6 +395,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	//（半截保留成功时 savePartialPart 已复用既有「blob 半截前缀已保留」日志）。
 	clientGoneAbort := func() error {
 		res.Close() // 幂等：多源合并场景的源已由 abortAll 逐路关闭，此处兜底胜者自身
+		// 候选成败结算：客户端主动断开不算该源的失败（也不是它的成功），保持
+		// 「被取消 / 客户端断开不计失败」的既有口径（见 probeResult.settleAbandoned）
+		res.settleAbandoned()
 		kept := s.captureStreamPartialFrom(sink, r, target, accum)
 		if prog != nil {
 			prog.finish("客户端断开")
@@ -495,6 +557,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				// 分片重试耗尽 / 回退后仍被忽略 Range：按「commit 后失败」既有语义终止
 				//（已发字节不回退，blob 半截保留走同一条件，半截数据绝不入库）
 				res.Close()
+				// 候选成败结算：上游交付失败记该源一次失败（头快身断的源必须能降级）
+				res.settleFailed()
 				s.captureStreamPartialFrom(sink, r, target, accum)
 				if prog != nil {
 					prog.finish("失败")
@@ -502,7 +566,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				s.log.Error("真分片下载失败，终止本次响应且不写缓存（已发字节不回退，半截数据绝不入库）",
 					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 						"status", res.status, "bytes", total, "err", cerr)...)
-				return nil, true, fmt.Errorf("真分片下载失败（%s）: %w", source, cerr)
+				// 未声明长度时标记「需中止连接」：调用方据此 panic(http.ErrAbortHandler)
+				// 让客户端感知截断（见 errStreamingTruncated 注释）
+				return nil, true, wrapTruncatedCommit(fmt.Errorf("真分片下载失败（%s）: %w", source, cerr), res.header)
 			}
 		}
 	}
@@ -567,6 +633,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 							prog.attachMerger(slowMerger) // 面板：分块段/代理侧进度取自合并器
 						}
 						slowMerger.verify = staleVerify // 重复区间对账（时间触发通道同一套）
+						// 升级为 K 路并发后，累计字节是聚合吞吐：把本次候选速度采样直接
+						// 结算掉，绝不把聚合速率记到胜者名下（见 speedSampler.discard）
+						sampler.discard()
 						// 回填时间驱动判定的输入（合并阶段：res 连接已移交合并器，只做增量加源）
 						blobConc.merger = slowMerger
 						blobConc.knownTotal, blobConc.totalSource, blobConc.end = knownTotalAt, totalSourceAt, rangeEndAt
@@ -598,6 +667,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 						if prog != nil {
 							prog.attachMerger(slowMerger) // 面板：分块段/代理侧进度取自合并器
 						}
+						// 同上：进入多源并发阶段后不再采样单源速率
+						sampler.discard()
 						blobConc.res = nil // 胜者连接已移交合并器：后续判定只做增量加源
 						break
 					}
@@ -610,6 +681,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				// commit 后上游读取失败：blob 半截保留（仅 blob + 开关开启 + 无 Range 的
 				// 缓存可读主路径；进度不回退，见 partial_resume.go）、终止本次响应、不写缓存
 				res.Close()
+				// 候选成败结算：这次候选没把 body 交完 = 该源失败（「头快身断」必须降级）
+				res.settleFailed()
 				s.captureStreamPartialFrom(sink, r, target, accum)
 				if prog != nil {
 					prog.finish("失败")
@@ -617,7 +690,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				s.log.Error("流式回源读上游失败，终止本次响应且不写缓存（半截数据绝不入库）",
 					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 						"status", res.status, "bytes", total, "err", rerr)...)
-				return nil, true, fmt.Errorf("流式回源读上游失败（%s）: %w", source, rerr)
+				// 未声明长度时标记「需中止连接」：调用方据此 panic(http.ErrAbortHandler)
+				// 让客户端感知截断（见 errStreamingTruncated 注释）
+				return nil, true, wrapTruncatedCommit(fmt.Errorf("流式回源读上游失败（%s）: %w", source, rerr), res.header)
 			}
 		}
 	}
@@ -656,6 +731,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		} else if merr != nil {
 			// 多源合并失败（非断开，既有语义不变）：blob 半截保留（同上——accum 即按序
 			// 合并出的已送前缀）、终止本次响应、不写缓存
+			// 候选成败结算：胜者候选这一路没把内容交完 = 该源失败（与单源读失败同一口径）
+			res.settleFailed()
 			s.captureStreamPartialFrom(sink, r, target, accum)
 			if prog != nil {
 				prog.finish("失败")
@@ -663,12 +740,17 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			s.log.Error("流式回源读上游失败，终止本次响应且不写缓存（半截数据绝不入库）",
 				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 					"status", res.status, "bytes", total, "err", merr)...)
-			return nil, true, fmt.Errorf("流式回源读上游失败（%s）: %w", source, merr)
+			// 未声明长度时标记「需中止连接」：调用方据此 panic(http.ErrAbortHandler)
+			// 让客户端感知截断（见 errStreamingTruncated 注释）
+			return nil, true, wrapTruncatedCommit(fmt.Errorf("流式回源读上游失败（%s）: %w", source, merr), res.header)
 		}
 	}
 	// //////////////////  慢速升级后的有序合并循环  end  /////////////////////////////////////////
 
 	res.Close() // 幂等：升级路径的源（含胜者）已由合并器统一关闭
+	// 候选成败结算：body 已按序完整交付（干净 EOF / 游标到已知总长）→ 记该源成功
+	//（连续失败清零、立即解除熔断；「头快身断」的源走不到这里，见 settleFailed）
+	res.settleDelivered()
 	// //////////////////  边读上游边写客户端与累积缓冲  end  /////////////////////////////////////
 
 	entry = &cache.Entry{

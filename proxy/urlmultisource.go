@@ -14,16 +14,20 @@
 //   - 尺寸：多开一路源要付一次 TLS 建连（现场实测约 3.5s）与一次 Range 探测，几十 KB
 //     的小文件拼接收益为负；
 //   - Range：docker blob 按 digest 寻址、内容不可变，任意候选同 digest 内容一致；完整
-//     URL 目标没有内容地址校验，只能靠「同一目标 URL 的镜像候选 + 声明总长一致 + 206
-//     区间严格校验 + 写缓存前的 sha256/长度强校验」兜底。上游不声明支持 Range 时补源
-//     只会拿到 200 全量响应（拼接必然错位），因此直接不启用。
+//     URL 目标没有内容地址校验（⚠ 写缓存前的 sha256 强校验只对 docker blob 生效，
+//     完整 URL 通道没有 sha256 兜底），只能靠「同一目标 URL 的镜像候选 + 206 与
+//     Content-Range 起点/终点/总长严格一致 + 有序拼接 + 有序游标推进到 knownTotal」保证
+//     同一次请求内的内容一致。上游不声明支持 Range 时补源只会拿到 200 全量响应（拼接
+//     必然错位），因此直接不启用。
 //
 // 安全边界（实现见 slowdownload.go 的 settleSlowResume / validateURLResumeRange）：
 //   - 只对「本次请求展开出的镜像候选」补源——它们都是同一目标 URL 的镜像形式；
 //   - 每个续传响应必须 206，且 Content-Range 的起点等于请求偏移、终点不超出请求区间、
 //     对象总长等于本次已知总长（声明总长不同 = 镜像内容不一致，立即剪枝该源）；
 //   - 不一致即剪枝该源，绝不回退已发给客户端的字节（合并游标只前进）；
-//   - 写缓存前仍走既有 sha256/长度强校验（finalizeFetchEntry）。
+//   - 跨镜像**没有**摘要兜底：同一目标 URL 的不同镜像若内容版本不同但总长恰好相同，
+//     本通道拦不住（详见 README 的「内容一致性保证」说明；如需强保证应改用按 digest
+//     寻址的 docker blob 通道）。
 
 package proxy
 
@@ -162,8 +166,8 @@ func responseRangeCapable(status int, header http.Header) bool {
 // validateURLResumeRange 完整 URL 目标的续传响应校验（在 validateResumeResponse 之上加严）：
 //  1. 复用既有校验：必须 206、Content-Range 可解析、起点等于请求偏移、Content-Length
 //     与区间长度一致；
-//  2. 新增：声明终点不得超出请求终点（wantEnd >= 0 时）——闭区间续传的上游若擅自拉长，
-//     其区间语义不可信；
+//  2. 复用两条通道共用的「声明终点不得超出请求终点」校验（validateResumeRangeEnd，
+//     wantEnd >= 0 时）——闭区间续传的上游若擅自拉长，其区间语义不可信；
 //  3. 新增：声明对象总长必须等于本次已知总长（wantTotal > 0 时）——完整 URL 目标不具备
 //     blob 那样的内容地址，各镜像站可能同步到不同版本；总长不同即内容不同，拼进来必然
 //     是坏数据，立即剪枝该源。
@@ -173,13 +177,13 @@ func validateURLResumeRange(status int, header http.Header, offset, wantEnd, wan
 	if err := validateResumeResponse(status, header, offset); err != nil {
 		return err
 	}
-	start, end, total, ok := parseContentRange(header.Get("Content-Range"))
+	if err := validateResumeRangeEnd(header, wantEnd); err != nil {
+		return err
+	}
+	start, _, total, ok := parseContentRange(header.Get("Content-Range"))
 	if !ok {
 		// validateResumeResponse 已保证可解析，这里只是防御（等价于「声明不可信」）
 		return fmt.Errorf("续传响应缺少可解析的 Content-Range 头")
-	}
-	if wantEnd >= 0 && end > wantEnd {
-		return fmt.Errorf("续传响应 Content-Range 终点 %d 超出请求终点 %d（区间声明不可信）", end, wantEnd)
 	}
 	if wantTotal > 0 && total != wantTotal {
 		return fmt.Errorf("续传响应 Content-Range 总长 %d ≠ 本次目标总长 %d（镜像内容不一致，拒绝拼接）", total, wantTotal)

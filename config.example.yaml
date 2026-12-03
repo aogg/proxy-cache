@@ -215,11 +215,16 @@ fallback-direct: true
 
 # ----------------------------------------------------------------------------
 # 慢速升级多源并发续传（slow-download escalation，全局与 domain-rules 规则级都可配，
-# 规则覆盖全局；仅 type=docker 规则的 GET 路径目标流式回源生效）
+# 规则覆盖全局）。作用范围分两条通道，**共用同一组参数**：
+#   - docker 通道：仅 type=docker 规则的 GET 路径目标（单层 blob）流式回源生效；
+#   - 完整 URL 通道（slow-download-url-targets）：非 docker 规则的完整 URL 大文件同样读取
+#     slow-download-speed / -window / -min-remaining / -max-behind 与 blob-concurrency-interval
+#     ——因此 slow-download-speed: 0 会**连带关闭 web 补源**（见下面「大体积完整 URL 目标
+#     多源加速」一节的说明）；只想关 docker 通道请按规则级覆盖。
 #
-# ⚠ 坑（线上真实踩过）：规则里**没写 `type: docker`**（留空 = 不过滤请求类型）时，
-# 下面四个 slow-download-* 参数与 blob-concurrency-interval 以及规则级同名参数
-# **静默不生效**——请求照样命中规则、缓存与候选照常工作，只是「慢速升级多源并发续传 /
+# ⚠ 坑（线上真实踩过）：docker 通道里规则**没写 `type: docker`**（留空 = 不过滤请求类型）时，
+# 下面四个 slow-download-* 参数与 blob-concurrency-interval 以及规则级同名参数在 docker 通道
+# **静默不生效**——请求照样命中规则、缓存与候选照常工作，只是 docker 的「慢速升级多源并发续传 /
 # 时间驱动多源并发补充」不启用（blob 单层下载开始日志会带 reason=not_docker_rule，其余
 # 不报错）。想用它，务必在该 domain-rule 上显式写 `type: docker`（见文末 Docker 场景示例）。
 # ----------------------------------------------------------------------------
@@ -228,7 +233,8 @@ fallback-direct: true
 # docker；落后领先源超过 slow-download-max-behind 的源被剪枝关闭（带宽放大靠
 # 剪枝收敛；内存上界 = 源数×4MB）；非 docker 类型规则 / HEAD / 直连路径完全不生效。
 # slow-download-speed            判慢阈值（B/s，窗口平均送出速率低于它判「过慢」）。
-#                                默认 1MB；<=0 = 关闭整个特性。字节数写法支持纯整数
+#                                默认 1MB；<=0 = 关闭整个特性（含完整 URL 通道的判速补源）。
+#                                字节数写法支持纯整数
 #                                或 "512KB"/"1MB"/"1.5MB"/"64MB"/"2GB"（1024 进制，
 #                                单位大小写不敏感，支持 B/KB/MB/GB/TB 与小数）
 # slow-download-window           判速滑动窗口时长（默认 10s，启用时最小 1s）：窗口满
@@ -270,8 +276,8 @@ fallback-direct: true
 #     全部候选都加入后保持现有并发直到下载完成；
 #   - 总长兜底：解析单平台 image manifest（与 docker-prefetch-enabled 开关无关）时把每个
 #     layer 的 digest→size 记进进程内索引，blob 流式回源无 Content-Length 时用它兜底
-#     knownTotal（日志 total_source=upstream|manifest|unknown）；写缓存前的 sha256 强校验
-#     仍是最终把关；
+#     knownTotal（日志 total_source=upstream|manifest|unknown）；docker blob 写缓存前仍有
+#     sha256 全量强校验作为最终把关；
 #   - 续传路径同样生效（source=resume）；预取与搭车路径不变。
 # 日志（默认 info 级即可见，字段键序见 README「日志字段说明」）：
 #   「docker blob 单层下载开始（客户端主路径）」、「blob 下载 N 分钟未完成，评估多源并发补充」、
@@ -288,7 +294,9 @@ fallback-direct: true
 #
 # 背景：GitHub release 资产是「单连接 + 上游限速」的典型，而镜像站之间吞吐差到 14 倍。
 # 本项把上一节的「慢速升级多源续传 + 时间驱动多源补充」从只对 type=docker 路径目标生效，
-# 扩展到大体积完整 URL 目标（默认开启）。
+# 扩展到大体积完整 URL 目标（默认开启）。⚠ 它复用上一节的四个 slow-download-* 参数与
+# blob-concurrency-interval（不要求 type: docker），所以 slow-download-speed: 0 会连带
+# 关闭本通道的判速补源、blob-concurrency-interval: 0 连带关闭其时间驱动补充。
 #
 # 生效条件（全部满足才补源；缺一即退回单路，行为与旧版完全一致）：
 #   ① GET；② 完整 URL 目标（带 scheme，如 /https://github.com/...）；
@@ -297,8 +305,11 @@ fallback-direct: true
 #
 # 安全性：只对「同一目标 URL 的多镜像候选」拼接；每个续传响应必须 206，且 Content-Range
 # 的起点 = 请求偏移、终点不超出请求区间、对象总长 = 本次已知总长（总长不同 = 镜像内容
-# 不同版本 → 立即剪枝该源）；沿用既有三道内容对账与写缓存前的 sha256/长度强校验，
-# 任何不一致立即剪枝，绝不回退已发给客户端的字节。
+# 不同版本 → 立即剪枝该源）；任何不一致立即剪枝，绝不回退已发给客户端的字节。
+# ⚠ 本通道**没有 sha256 摘要兜底**（sha256 强校验只对 docker blob 目标生效）：一致性靠
+#   「206 + Content-Range 起点/终点/总长严格一致 + 有序拼接 + 有序游标推进到 knownTotal」
+#   保证；两个镜像若内容版本不同但总长恰好相同，本通道无法识别（需要强保证请走 digest
+#   寻址的 docker blob 通道）。本通道也不做 If-Range/ETag 交叉校验（跨镜像 ETag 不可比）。
 #
 # 说明：启用本项后，满足粗筛（GET + 完整 URL 目标 + 非 docker 规则 + 候选 ≥ 2）的 web 请求
 # 改走流式透传（与 docker 路径目标同一条管线）——这是补源的前提（缓冲模式要先整包读完才能
@@ -588,7 +599,8 @@ domain-rules:
     # auth:                                  # 401 token dance 用 Basic 账号密码换 Bearer token
     #   username: demo@gmail.com             #   （带鉴权镜像站如 HLmirror；username 必填，
     #   password: "访问令牌"                 #    password 可留空；无全局级，避免误泄露）
-    # ---- 慢速升级多源并发续传覆盖（仅 type=docker 规则生效；规则没配沿用全局，含义见顶部全局说明） ----
+    # ---- 慢速升级多源并发续传覆盖（docker 通道要求 type=docker；完整 URL 通道不要求但同样读取
+    #      这四个参数。规则没配沿用全局，含义见顶部全局说明） ----
     # slow-download-speed: 1MB               # 该规则判慢阈值（B/s；<=0 关闭特性）
     # slow-download-window: 10s              # 该规则判速滑动窗口（启用时最小 1s）
     # slow-download-min-remaining: 64MB      # 该规则触发所需最小剩余字节数（0 = 不设门槛）
@@ -663,7 +675,7 @@ domain-rules:
   #   docker pull registry-proxy-cache.linkease.net:5480/adockero/proxy-cache
   # - name: docker-registry
   #   type: docker              # 仅路径目标请求命中本规则（web 流量不受本规则影响，可另配 type: web 规则分流）
-  #                             # ⚠ 必须写：缺 type 时本规则与全局的 slow-download-* 四个参数
+  #                             # ⚠ 必须写：缺 type 时本规则与全局的 slow-download-* 四个参数在 docker 通道
   #                             #   与 blob-concurrency-interval 静默不生效
   #   match: '.+registry-proxy-cache\.linkease\...+'   # 换成自己的入站域名（对整串非锚定匹配）
   #   cache:
@@ -681,11 +693,13 @@ domain-rules:
   #   url-redirect-hedge-delay: 2s       # 候选阶梯竞速：每 2s 放行下一个候选并发探测，先过判据者胜出
   #   url-redirect-item-error-retry: 1   # 镜像站偶发抖动：候选失败后原地重试一次（硬失败跳过）
   #   url-redirect-all-error-retry: 1    # 整轮候选全败后再整体重试一轮
-  #   # ---- 慢速升级多源并发续传（仅 type=docker 生效；含义见顶部全局说明） ----
+  #   # ---- 慢速升级多源并发续传（docker 通道要求 type=docker；完整 URL 通道同样读取这些参数，
+  #   #      含义见顶部全局说明） ----
   #   # 竞速胜出的镜像站拉 blob 太慢时（10s 窗口平均 < 1MB/s），其余镜像站并发 Range 续传
   #   # 合并提速；慢源超过 8MB 落后被剪枝。slow-download-speed: 0 可显式关闭判速触发。
-  #   # ⚠ 本规则的 type 不是 docker（或没写）时，下面四个参数与 blob-concurrency-interval
-  #   #   静默不生效（不报错，只在 blob 单层下载开始日志里留 reason=not_docker_rule）
+  #   # ⚠ (docker 通道)本规则的 type 不是 docker（或没写）时，下面四个参数与
+  #   #   blob-concurrency-interval 在 docker 通道静默不生效（不报错，只在 blob 单层下载开始
+  #   #   日志里留 reason=not_docker_rule）；完整 URL 通道不要求 type=docker 但同样读取它们
   #   slow-download-speed: 1MB           # 判慢阈值（B/s；<=0 关闭特性）
   #   slow-download-window: 10s          # 判速滑动窗口（启用时最小 1s）
   #   slow-download-min-remaining: 64MB  # 剩余量不足不升级（0 = 不设门槛）
