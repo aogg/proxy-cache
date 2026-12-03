@@ -121,6 +121,46 @@ const (
 	DefaultURLRedirectHedgeDelay = 2 * time.Second
 )
 
+// 候选「实测速度记忆 + 连续失败熔断」（作用于 url-redirect 候选放行顺序）的缺省值。
+// 背景：竞速只保证「谁先回话」，不保证「谁下得快」——同一资产在不同镜像站之间实测吞吐
+// 差 14 倍（929KB/s 对 65KB/s），而 round-robin 会把约 1/N 的请求派给最慢的那个。
+const (
+	// DefaultURLRedirectSpeedAware 候选速度感知开关缺省值：true（开启）。
+	// 显式 false = 完全恢复旧行为（纯 round-robin 顺序、不记录样本、不熔断）。
+	DefaultURLRedirectSpeedAware = true
+	// DefaultURLRedirectSpeedTTL 速度评分的有效期缺省值：10m。
+	// 镜像站速率随时间漂移（限流、晚高峰），过老的样本不该继续决定选源；10 分钟与
+	// 「一次 docker pull / 一次大文件下载」的时长量级对齐：够覆盖连续多次请求，又不至于
+	// 让一次突发慢速永久拉黑一个本来很快的源。<=0 = 关闭速度记忆（评分不可用）。
+	DefaultURLRedirectSpeedTTL = 10 * time.Minute
+	// DefaultURLRedirectSpeedMinSamples 参与评分所需的最小样本数缺省值：3。
+	// 单个样本受 TCP 慢启动与网络抖动影响很大，样本不足时按「无评分」处理（保持
+	// round-robin 冷启动顺序，不猜也不惩罚）。
+	DefaultURLRedirectSpeedMinSamples = 3
+	// DefaultURLRedirectBreakerFailures 熔断阈值的连续失败次数缺省值：3。
+	// 达到即进入冷却期（排到最后但仍可尝试——路径目标没有直连回退，不能直接删候选）。
+	// <=0 = 关闭熔断。
+	DefaultURLRedirectBreakerFailures = 3
+	// DefaultURLRedirectBreakerCooldown 熔断冷却时长缺省值：10m。
+	// 冷却期内该候选排在最后；冷却结束自动解除并清零连续失败计数（重新给一轮机会）。
+	// <=0 = 关闭熔断。
+	DefaultURLRedirectBreakerCooldown = 10 * time.Minute
+)
+
+// 完整 URL 目标（GitHub release 资产等大文件）多源加速的缺省值。
+// 把原本只对 type=docker 路径目标生效的「慢速升级 + 时间驱动补充」扩展到大体积完整
+// URL 目标；但完整 URL 目标的内容不像 blob 那样按 digest 寻址，拼接风险更高，因此额外
+// 要求「尺寸门槛 + 上游声明支持 Range」两道安全条件。
+const (
+	// DefaultSlowDownloadURLTargets 完整 URL 目标多源加速开关缺省值：true（开启）。
+	// 显式 false = 完全恢复旧行为（完整 URL 目标仍旧整包缓冲回放、绝不补源）。
+	DefaultSlowDownloadURLTargets = true
+	// DefaultSlowDownloadURLMinSize 启用多源加速的最小对象体积缺省值：32MB。
+	// 小于该体积的文件即使慢也没必要多源拼接：多开一路源要付一次 TLS 建连（现场实测
+	// 约 3.5s）与一次 Range 探测，小文件的收益为负。显式 0 = 不设体积门槛。
+	DefaultSlowDownloadURLMinSize = 32 << 20
+)
+
 // url-redirect 模板占位符（变量名，不含 $ / ${} 包裹形式；每个变量均支持 $name 与 ${name} 写法）。
 // 占位符名统一定义在本包：模板校验（validateRedirectItems）与 proxy 包的模板展开
 // （ExpandCandidates）共用同一套常量，避免两处维护漂移。
@@ -558,6 +598,29 @@ type DomainRule struct {
 	// 负数为配置错误（Validate 拒绝）。**仅 type: docker 规则生效**（与 slow-download-*
 	// 同一门控，缺 type 时静默不生效）。
 	BlobConcurrencyInterval *Duration `yaml:"blob-concurrency-interval"`
+	// SlowDownloadURLTargets 该规则的大体积完整 URL 目标多源加速开关（语义同全局
+	// slow-download-url-targets）。nil（未配置）沿用全局；显式 false = 该规则不补源。
+	// 与 slow-download-* 不同：本项**不要求 type: docker**——它服务的是完整 URL 目标
+	//（web 规则 / 未写 type 的规则），路径目标（docker）由既有 docker 通道负责。
+	SlowDownloadURLTargets *bool `yaml:"slow-download-url-targets"`
+	// SlowDownloadURLMinSize 该规则的完整 URL 目标多源加速最小体积（语义同全局
+	// slow-download-url-min-size）。nil（未配置）沿用全局；0 合法（不设体积门槛）。
+	SlowDownloadURLMinSize *Bytes `yaml:"slow-download-url-min-size"`
+	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
+	// url-redirect-speed-aware）。nil（未配置）沿用全局。
+	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
+	// URLRedirectSpeedTTL 该规则的候选速度评分有效期（语义同全局
+	// url-redirect-speed-ttl）。nil（未配置）沿用全局。
+	URLRedirectSpeedTTL *Duration `yaml:"url-redirect-speed-ttl"`
+	// URLRedirectSpeedMinSamples 该规则的候选评分最小样本数（语义同全局
+	// url-redirect-speed-min-samples）。nil（未配置）沿用全局。
+	URLRedirectSpeedMinSamples *int `yaml:"url-redirect-speed-min-samples"`
+	// URLRedirectBreakerFailures 该规则的熔断连续失败阈值（语义同全局
+	// url-redirect-breaker-failures）。nil（未配置）沿用全局。
+	URLRedirectBreakerFailures *int `yaml:"url-redirect-breaker-failures"`
+	// URLRedirectBreakerCooldown 该规则的熔断冷却时长（语义同全局
+	// url-redirect-breaker-cooldown）。nil（未配置）沿用全局。
+	URLRedirectBreakerCooldown *Duration `yaml:"url-redirect-breaker-cooldown"`
 
 	// re 是 Match 编译后的正则；excludeRe 是 Exclude 逐项编译后的正则列表
 	//（均在 Validate 阶段填充，不参与 YAML 解析）。
@@ -674,6 +737,33 @@ type Config struct {
 	// 第一个通过成功判据的候选胜出，其余全部取消（context 取消，连接及时释放）。
 	// 0 = 纯串行禁用竞速（上一候选出结果后才放行下一个）；负数为配置错误（Validate 拒绝）。
 	URLRedirectHedgeDelay *Duration `yaml:"url-redirect-hedge-delay"`
+	// URLRedirectSpeedAware 候选速度感知开关（实现见 proxy 包 candidatespeed.go）：
+	// 开启时 selectCandidate 的放行顺序改为「按实测下载速率从高到低」，慢源自动降级；
+	// 评分输入只来自真实传输（commit 后主路径流式阶段的首窗口速率），绝不为测速额外预读
+	// ——探测阶段多读 256KB 会把首字节推后数秒（65KB/s 的慢源要 4s），比排序收益更贵，
+	// 且那段字节对胜者以外的候选只能丢弃。
+	// nil（未配置）= 开启（DefaultURLRedirectSpeedAware）；显式 false = 完全恢复旧行为
+	//（纯 round-robin、不记录样本、不熔断、不产生任何速度日志）。
+	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
+	// URLRedirectSpeedTTL 速度评分有效期：样本超过该时长未更新即视为无评分（回到冷启动
+	// 轮询顺序）。nil（未配置）= 10m（DefaultURLRedirectSpeedTTL）；<=0 = 关闭速度记忆；
+	// 负数为配置错误（Validate 拒绝）。
+	URLRedirectSpeedTTL *Duration `yaml:"url-redirect-speed-ttl"`
+	// URLRedirectSpeedMinSamples 参与评分排序所需的最小样本数：样本不足按「无评分」处理
+	// （保持 round-robin 冷启动顺序，不猜也不惩罚）。nil（未配置）= 3
+	//（DefaultURLRedirectSpeedMinSamples）；显式 0/1 = 单个真实样本即可参与评分；
+	// 负数为配置错误（Validate 拒绝）。
+	URLRedirectSpeedMinSamples *int `yaml:"url-redirect-speed-min-samples"`
+	// URLRedirectBreakerFailures 熔断阈值：某候选连续失败达到该次数即进入冷却期
+	//（冷却期内排到候选顺序最后，但仍可尝试——路径目标没有直连回退，不能直接删候选）。
+	// 任何成功立即清零连续失败计数并解除熔断。
+	// nil（未配置）= 3（DefaultURLRedirectBreakerFailures）；<=0 = 关闭熔断；
+	// 负数为配置错误（Validate 拒绝）。
+	URLRedirectBreakerFailures *int `yaml:"url-redirect-breaker-failures"`
+	// URLRedirectBreakerCooldown 熔断冷却时长：冷却结束自动解除并把连续失败计数清零
+	// （重新给该源一轮机会，一次失败不会立刻再次熔断）。nil（未配置）= 10m
+	//（DefaultURLRedirectBreakerCooldown）；<=0 = 关闭熔断；负数为配置错误。
+	URLRedirectBreakerCooldown *Duration `yaml:"url-redirect-breaker-cooldown"`
 	// SlowDownloadSpeed 全局慢速升级多源并发续传的判慢阈值（B/s）：**仅 type: docker 规则
 	// 的流式回源生效**（规则没写 type: docker 时，规则级/全局的 slow-download-* 都不会启用，
 	// 详见 DomainRule.SlowDownloadSpeed 的「⚠ 坑」说明）。流式回源的滑动窗口
@@ -692,6 +782,25 @@ type Config struct {
 	// 即被关闭移除（收敛「每个源都拉满剩余区间自己的流」的带宽放大）。默认 8MB；
 	// 启用时（生效 speed>0）必须 >0，Validate 拒绝。
 	SlowDownloadMaxBehind *Bytes `yaml:"slow-download-max-behind"`
+	// SlowDownloadURLTargets 大体积**完整 URL 目标**（GitHub release 资产等）的多源加速
+	// 开关（实现见 proxy 包 urlmultisource.go / stream.go）：把原本只对 type=docker 路径
+	// 目标生效的「慢速升级多源续传 + 时间驱动多源补充」扩展到大文件 web 回源。
+	// 为什么默认开：GitHub release 资产是「单连接 + 上游限速」的典型，实测镜像站之间的
+	// 吞吐差到 14 倍，单连接只能拿到其中一路；本项让慢了就换线/补源。
+	// 生效条件（全部满足才补源，缺一即退回单路，行为与旧版一致）：GET + 完整 URL 目标 +
+	// 非 docker 规则 + 上游声明的对象体积 ≥ slow-download-url-min-size + 候选数 ≥ 2 +
+	// 上游声明支持 Range（`Accept-Ranges: bytes` 或本身就是 206）。
+	// 安全性：只对「同一目标 URL 的多镜像候选」拼接，每个续传响应必须 206 且
+	// Content-Range 起点/终点/对象总长与请求一致（见 validateURLResumeRange），
+	// 不一致立即剪枝该源；写缓存前仍走既有 sha256/长度强校验。
+	// nil（未配置）= 开启（DefaultSlowDownloadURLTargets）；显式 false = 完全恢复旧行为。
+	SlowDownloadURLTargets *bool `yaml:"slow-download-url-targets"`
+	// SlowDownloadURLMinSize 启用完整 URL 目标多源加速的最小对象体积（字节）。
+	// 默认 32MB（DefaultSlowDownloadURLMinSize）；0 = 不设体积门槛；负数为配置错误。
+	// 依据：多开一路源要付一次 TLS 建连（现场实测约 3.5s）与一次 Range 探测，小文件
+	// 拼接的收益为负。体积只取上游响应声明（Content-Length / Content-Range 总长），
+	// 声明不可知时不启用（绝不为测体积额外预读，见 proxy 包 candidatespeed.go 取舍说明）。
+	SlowDownloadURLMinSize *Bytes `yaml:"slow-download-url-min-size"`
 	// BlobConcurrencyInterval 时间驱动的单层 blob 多源并发补充间隔（实现见 proxy 包
 	// slowdownload.go 与 stream.go / partial_resume.go）：单层 blob 下载（客户端主路径
 	// 与半截续传执行方）每满该间隔且该层尚未下载完成，就向尚未加入合并的候选源并发
@@ -876,6 +985,22 @@ type Options struct {
 	// Validate 钳制为 1s；规则显式 ?? 全局（ResolveOptions 解析）。
 	// 仅 type=docker 规则生效（与 SlowDownloadSpeed 同一门控）。
 	BlobConcurrencyInterval time.Duration
+	// URLRedirectSpeedAware 该请求是否启用候选速度感知（规则显式 ?? 全局）：
+	// false = 候选按纯 round-robin 轮换（旧行为），不记录样本、不熔断。
+	URLRedirectSpeedAware bool
+	// URLRedirectSpeedTTL 速度评分有效期（<=0 = 评分不可用，见 DefaultURLRedirectSpeedTTL）。
+	URLRedirectSpeedTTL time.Duration
+	// URLRedirectSpeedMinSamples 参与评分排序所需的最小样本数（<=1 = 单个样本即可）。
+	URLRedirectSpeedMinSamples int
+	// URLRedirectBreakerFailures 熔断的连续失败阈值（<=0 = 关闭熔断）。
+	URLRedirectBreakerFailures int
+	// URLRedirectBreakerCooldown 熔断冷却时长（<=0 = 关闭熔断）。
+	URLRedirectBreakerCooldown time.Duration
+	// SlowDownloadURLTargets 是否对大体积完整 URL 目标启用多源加速（规则显式 ?? 全局）：
+	// false = 完整 URL 目标维持旧行为（整包缓冲回放、绝不补源）。
+	SlowDownloadURLTargets bool
+	// SlowDownloadURLMinSize 完整 URL 目标多源加速的最小对象体积（0 = 不设门槛）。
+	SlowDownloadURLMinSize int64
 }
 
 // CandidateInsecureSkipVerify 返回候选对象的「忽略 TLS 证书校验」最终生效值——
@@ -1107,6 +1232,23 @@ func (c *Config) Validate() error {
 	if err := validateBlobConcurrencyInterval("", c.BlobConcurrencyInterval); err != nil {
 		return err
 	}
+	// 候选速度记忆 + 熔断四键：负数为配置错误；0/1 语义合法（见各字段注释）
+	if err := validateNonNegativeDuration(c.URLRedirectSpeedTTL, "url-redirect-speed-ttl"); err != nil {
+		return err
+	}
+	if err := validateNonNegativeInt(c.URLRedirectSpeedMinSamples, "url-redirect-speed-min-samples"); err != nil {
+		return err
+	}
+	if err := validateNonNegativeInt(c.URLRedirectBreakerFailures, "url-redirect-breaker-failures"); err != nil {
+		return err
+	}
+	if err := validateNonNegativeDuration(c.URLRedirectBreakerCooldown, "url-redirect-breaker-cooldown"); err != nil {
+		return err
+	}
+	// 完整 URL 目标多源加速：体积门槛负数为配置错误（0 = 不设门槛，合法）
+	if c.SlowDownloadURLMinSize != nil && *c.SlowDownloadURLMinSize < 0 {
+		return fmt.Errorf("slow-download-url-min-size 不能为负数（0 = 不设体积门槛），当前为 %s", *c.SlowDownloadURLMinSize)
+	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
 	// docker-prefetch-enabled: false 而非并发数，两者语义分离避免歧义）
 	if c.DockerPrefetchConcurrency != nil && *c.DockerPrefetchConcurrency <= 0 {
@@ -1250,6 +1392,24 @@ func (c *Config) Validate() error {
 		// 规则级时间驱动补充间隔：与全局同款校验（负数报错、0<值<1s 钳制为 1s、0 = 关闭）
 		if err := validateBlobConcurrencyInterval(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()), r.BlobConcurrencyInterval); err != nil {
 			return err
+		}
+		// 规则级候选速度记忆 + 熔断四键：与全局同款校验（负数报错）
+		if err := validateNonNegativeDuration(r.URLRedirectSpeedTTL, "url-redirect-speed-ttl"); err != nil {
+			return fmt.Errorf("domain-rules[%d] (%s) 的 %w", i, r.Label(), err)
+		}
+		if err := validateNonNegativeInt(r.URLRedirectSpeedMinSamples, "url-redirect-speed-min-samples"); err != nil {
+			return fmt.Errorf("domain-rules[%d] (%s) 的 %w", i, r.Label(), err)
+		}
+		if err := validateNonNegativeInt(r.URLRedirectBreakerFailures, "url-redirect-breaker-failures"); err != nil {
+			return fmt.Errorf("domain-rules[%d] (%s) 的 %w", i, r.Label(), err)
+		}
+		if err := validateNonNegativeDuration(r.URLRedirectBreakerCooldown, "url-redirect-breaker-cooldown"); err != nil {
+			return fmt.Errorf("domain-rules[%d] (%s) 的 %w", i, r.Label(), err)
+		}
+		// 规则级完整 URL 目标多源加速最小体积：负数为配置错误（0 = 不设门槛）
+		if r.SlowDownloadURLMinSize != nil && *r.SlowDownloadURLMinSize < 0 {
+			return fmt.Errorf("domain-rules[%d] (%s) 的 slow-download-url-min-size 不能为负数（0 = 不设体积门槛），当前为 %s",
+				i, r.Label(), *r.SlowDownloadURLMinSize)
 		}
 	}
 	// //////////////////  域名规则校验  end  ////////////////////////////////////////////////
@@ -1422,6 +1582,69 @@ func (c *Config) GlobalURLRedirectHedgeDelay() time.Duration {
 	return c.URLRedirectHedgeDelay.D()
 }
 
+// GlobalURLRedirectSpeedAware 返回全局候选速度感知开关生效值：
+// nil（未配置）= 开启（DefaultURLRedirectSpeedAware）；显式 false = 完全恢复旧行为。
+func (c *Config) GlobalURLRedirectSpeedAware() bool {
+	if c.URLRedirectSpeedAware == nil {
+		return DefaultURLRedirectSpeedAware
+	}
+	return *c.URLRedirectSpeedAware
+}
+
+// GlobalURLRedirectSpeedTTL 返回全局候选速度评分有效期生效值：
+// nil（未配置）= 缺省 10m；显式 <=0 = 关闭速度记忆（评分不可用，熔断仍可独立生效）。
+func (c *Config) GlobalURLRedirectSpeedTTL() time.Duration {
+	if c.URLRedirectSpeedTTL == nil {
+		return DefaultURLRedirectSpeedTTL
+	}
+	return c.URLRedirectSpeedTTL.D()
+}
+
+// GlobalURLRedirectSpeedMinSamples 返回全局参与评分的最小样本数生效值：
+// nil（未配置）= 缺省 3；显式 <=1 = 单个真实样本即可参与评分。
+func (c *Config) GlobalURLRedirectSpeedMinSamples() int {
+	if c.URLRedirectSpeedMinSamples == nil {
+		return DefaultURLRedirectSpeedMinSamples
+	}
+	return *c.URLRedirectSpeedMinSamples
+}
+
+// GlobalURLRedirectBreakerFailures 返回全局熔断的连续失败阈值生效值：
+// nil（未配置）= 缺省 3；显式 <=0 = 关闭熔断。
+func (c *Config) GlobalURLRedirectBreakerFailures() int {
+	if c.URLRedirectBreakerFailures == nil {
+		return DefaultURLRedirectBreakerFailures
+	}
+	return *c.URLRedirectBreakerFailures
+}
+
+// GlobalURLRedirectBreakerCooldown 返回全局熔断冷却时长生效值：
+// nil（未配置）= 缺省 10m；显式 <=0 = 关闭熔断。
+func (c *Config) GlobalURLRedirectBreakerCooldown() time.Duration {
+	if c.URLRedirectBreakerCooldown == nil {
+		return DefaultURLRedirectBreakerCooldown
+	}
+	return c.URLRedirectBreakerCooldown.D()
+}
+
+// GlobalSlowDownloadURLTargets 返回全局「完整 URL 目标多源加速」开关生效值：
+// nil（未配置）= 开启（DefaultSlowDownloadURLTargets）；显式 false = 完全恢复旧行为。
+func (c *Config) GlobalSlowDownloadURLTargets() bool {
+	if c.SlowDownloadURLTargets == nil {
+		return DefaultSlowDownloadURLTargets
+	}
+	return *c.SlowDownloadURLTargets
+}
+
+// GlobalSlowDownloadURLMinSize 返回全局「完整 URL 目标多源加速」最小体积生效值：
+// nil（未配置）= 缺省 32MB（DefaultSlowDownloadURLMinSize）；显式 0 = 不设体积门槛。
+func (c *Config) GlobalSlowDownloadURLMinSize() int64 {
+	if c.SlowDownloadURLMinSize == nil {
+		return DefaultSlowDownloadURLMinSize
+	}
+	return c.SlowDownloadURLMinSize.Int64()
+}
+
 // GlobalSlowDownloadSpeed 返回全局判慢阈值生效值（B/s）：
 // nil（未配置）= 缺省 1MB/s；显式 <=0 = 关闭慢速升级多源并发续传。
 // 方法内做 nil 防御，供未经过 Validate 的构造场景兜底，供 ResolveOptions 复用。
@@ -1574,7 +1797,7 @@ func (c *Config) LogType() string {
 }
 
 // LogPanelInterval 返回下载面板输出间隔生效值：nil（未配置）= 缺省 30s
-//（DefaultLogPanelInterval）；显式 <=0 = 0（关闭面板）。方法内做 nil 防御。
+// （DefaultLogPanelInterval）；显式 <=0 = 0（关闭面板）。方法内做 nil 防御。
 func (c *Config) LogPanelInterval() time.Duration {
 	if c.Log.PanelInterval == nil {
 		return DefaultLogPanelInterval
@@ -1657,6 +1880,15 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		SlowDownloadMinRemaining:  c.GlobalSlowDownloadMinRemaining(),
 		SlowDownloadMaxBehind:     c.GlobalSlowDownloadMaxBehind(),
 		BlobConcurrencyInterval:   c.GlobalBlobConcurrencyInterval(),
+
+		// 候选速度记忆 + 熔断（放行顺序）与完整 URL 目标多源加速的全局生效值
+		URLRedirectSpeedAware:      c.GlobalURLRedirectSpeedAware(),
+		URLRedirectSpeedTTL:        c.GlobalURLRedirectSpeedTTL(),
+		URLRedirectSpeedMinSamples: c.GlobalURLRedirectSpeedMinSamples(),
+		URLRedirectBreakerFailures: c.GlobalURLRedirectBreakerFailures(),
+		URLRedirectBreakerCooldown: c.GlobalURLRedirectBreakerCooldown(),
+		SlowDownloadURLTargets:     c.GlobalSlowDownloadURLTargets(),
+		SlowDownloadURLMinSize:     c.GlobalSlowDownloadURLMinSize(),
 
 		// 全局是否显式配置过探测预算：false 时 docker blob 目标可套用更大的 blob 缺省
 		//（见 Options.CandidateProbeTimeoutFor）
@@ -1777,6 +2009,29 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		}
 		if r.BlobConcurrencyInterval != nil {
 			o.BlobConcurrencyInterval = r.BlobConcurrencyInterval.D()
+		}
+		// 完整 URL 目标多源加速覆盖（规则没配沿用全局；不要求 type: docker）
+		if r.SlowDownloadURLTargets != nil {
+			o.SlowDownloadURLTargets = *r.SlowDownloadURLTargets
+		}
+		if r.SlowDownloadURLMinSize != nil {
+			o.SlowDownloadURLMinSize = r.SlowDownloadURLMinSize.Int64()
+		}
+		// 候选速度记忆 + 熔断覆盖（规则没配沿用全局）
+		if r.URLRedirectSpeedAware != nil {
+			o.URLRedirectSpeedAware = *r.URLRedirectSpeedAware
+		}
+		if r.URLRedirectSpeedTTL != nil {
+			o.URLRedirectSpeedTTL = r.URLRedirectSpeedTTL.D()
+		}
+		if r.URLRedirectSpeedMinSamples != nil {
+			o.URLRedirectSpeedMinSamples = *r.URLRedirectSpeedMinSamples
+		}
+		if r.URLRedirectBreakerFailures != nil {
+			o.URLRedirectBreakerFailures = *r.URLRedirectBreakerFailures
+		}
+		if r.URLRedirectBreakerCooldown != nil {
+			o.URLRedirectBreakerCooldown = r.URLRedirectBreakerCooldown.D()
 		}
 		o.RuleType = r.Type
 		o.Rule = r.Label()

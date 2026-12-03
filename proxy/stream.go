@@ -175,16 +175,32 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	prog := s.progressRegister(dockerLogSourceClient, labels.image, labels.digest, r.Method, r.URL.Path, 0, contentLength)
 	defer prog.unregister()
 
-	// 慢速升级多源并发续传（slow-download escalation）门控与状态：
-	// 仅 type=docker 规则的 GET 路径目标流式回源启用，speed<=0 / window<=0 / max-behind<=0
-	// 视为关闭（未配置时 Options 已带默认值，规则显式 0 = 显式关闭）；窗口计时在循环内
-	// 进行（不满足条件零开销，除窗口计时本身）。判速触发是「即时触发」，允许多次补充
-	//（后续补充由下方的时间驱动判定或合并阶段判定完成）。
-	slowEnabled := eff.RuleType == config.RuleTypeDocker &&
+	// //////////////////  多源加速门控（docker 通道 + 完整 URL 通道）  start  //////////////////////
+	// multi 判定本次流能否补源，以及补源的来源类型（docker / url，日志 source_type）。
+	//   - docker 通道（旧语义不变）：命中规则 type=docker 即允许，单层 blob 的不变性由
+	//     digest 寻址保证；
+	//   - 完整 URL 通道（新增）：GET + 完整 URL 目标 + 非 docker 规则 + 上游声明体积 ≥
+	//     slow-download-url-min-size + 候选数 ≥ 2 + 上游声明支持 Range，六项全满足才允许
+	//    （判定与理由枚举见 urlmultisource.go 的 resolveMultiSource）。
+	// 门槛全部基于「已经在手的响应头」，绝不为判定额外发请求或预读 body。
+	multi := resolveMultiSource(r, target, res, eff, len(candidates))
+	// 判速触发与时间驱动补充共用 multi.enabled；判速另有三个阈值可显式关闭
+	//（speed<=0 / window<=0 / max-behind<=0）。
+	// 判速触发是「即时触发」，允许多次补充（后续补充由下方的时间驱动判定或合并阶段判定完成）。
+	slowEnabled := multi.enabled &&
 		eff.SlowDownloadSpeed > 0 && eff.SlowDownloadWindow > 0 && eff.SlowDownloadMaxBehind > 0
 	slowWindowAt := committedAt // 判速滑动窗口起点（自 commit 起算）
 	slowWindowBytes := 0        // 窗口起点时已传字节数
 	var slowMerger *slowMerger  // 升级后的有序合并器（nil = 仍在单源阶段）
+	if multi.sourceType == multiSourceURL && !multi.enabled {
+		// 完整 URL 目标未启用多源的原因留痕：小文件/非 Range 是常态，用 Debug 级避免
+		// 每个 web 请求都刷一条 Info（排障时把日志级别调到 debug 即可看到判定依据）
+		s.log.Debug("未启用大文件（完整 URL 目标）多源加速",
+			"rule", eff.Rule, "target", truncate(target, 300), "candidate", truncate(source, 300),
+			"reason", multi.reason, "candidates", len(candidates),
+			"content_length", contentLength, "min_size", eff.SlowDownloadURLMinSize)
+	}
+	// //////////////////  多源加速门控  end  ////////////////////////////////////////////////////////
 
 	// 时间驱动的单层 blob 多源并发补充（blob-concurrency-interval，见 slowdownload.go）：
 	// 每满间隔且该层尚未完成就「只做加法」地补充尚未加入的候选源（客户端全程无感）。
@@ -198,9 +214,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			blobManifestTotal = v
 		}
 	}
-	blobTrack := newBlobConcurrencyTrack(
-		labels.digest != "" && eff.RuleType == config.RuleTypeDocker && eff.BlobConcurrencyInterval > 0,
-		committedAt, eff.BlobConcurrencyInterval)
+	// 时间驱动补充的启用条件：多源通道已启用 + 间隔 > 0 + （docker 通道要求单层 blob
+	// 目标——manifest 等小目标没有「单层」语义；完整 URL 通道由 resolveMultiSource 的
+	// 尺寸/Range 门槛把关，不再额外要求 digest）。
+	timeSupplementOn := multi.enabled && eff.BlobConcurrencyInterval > 0 &&
+		(multi.sourceType == multiSourceURL || labels.digest != "")
+	blobTrack := newBlobConcurrencyTrack(timeSupplementOn, committedAt, eff.BlobConcurrencyInterval)
 	// 单源阶段的升级目标区间：胜者响应 + manifest 兜底解析一次即可（响应头不变），
 	// 之后每次判定只按「已写字节数」推进 offset。总长不可知（escalatable=false）时
 	// knownTotal=0，判定按 reason=content_length_unknown 留痕。
@@ -235,7 +254,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			// 时间驱动补充未启用的一次性原因留痕（disabled / not_docker_rule）
 			s.log.Info("未补充多源并发",
 				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
-					"reason", reason, "candidates", len(candidates))...)
+					"source_type", multi.sourceType, "reason", reason, "candidates", len(candidates))...)
 		}
 	}
 	// blobConc 时间驱动补充判定的输入（单源阶段与合并阶段共用同一份，见 slowdownload.go
@@ -253,6 +272,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			knownTotal:  knownTotalAt,
 			totalSource: totalSourceAt,
 			end:         rangeEndAt,
+			sourceType:  multi.sourceType,
+			urlTarget:   multi.sourceType == multiSourceURL,
 		}
 		if !escalatable {
 			blobConc.knownTotal, blobConc.totalSource = 0, blobTotalSourceUnknown
@@ -297,13 +318,19 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				"err", clientErr)...)
 		return clientErr
 	}
+	// sampler 候选速度采样器（见 candidatespeed.go）：只统计 commit 之后的真实传输速率。
+	// 在首块写出之后创建（base = 已写字节数），使探测阶段读入的首块不计入样本——那段
+	// 字节的耗时主要花在建连/重定向/token dance 上，混进来会系统性低估真实吞吐。
+	// 速度感知关闭 / 评分 TTL<=0 时返回 nil，observe 对 nil 安全（零开销）。
+	var sampler *speedSampler
 	// writeOut 写一块给客户端与累积缓冲（accum 语义不变）：客户端写失败（docker 已断开）
 	// 置 clientOK=false 并标记 clientErr——断开即停，读循环检测到 clientErr 立即终止上游
 	// 读取（单源循环与多源合并共用；多源场景同时逐路关闭全部上游源，见 abortAll）
 	writeOut := func(p []byte) {
 		total += len(p)
 		accum.Write(p)
-		prog.addBytes(len(p)) // 活跃下载周期汇总累加（与 total 同源，含客户端已断开后仍在写缓存的块）
+		prog.addBytes(len(p))         // 活跃下载周期汇总累加（与 total 同源，含客户端已断开后仍在写缓存的块）
+		sampler.observe(int64(total)) // 候选速度采样（零成本：复用本就要写给客户端的字节）
 		if clientOK {
 			if _, werr := w.Write(p); werr != nil {
 				clientOK = false
@@ -336,6 +363,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeFirst()
+	// 采样起点落在首块写出之后：base 之下的字节（探测首块）不参与样本
+	sampler = s.newSpeedSampler(res, int64(total), eff)
 	if clientErr != nil {
 		// 首块写出即失败（客户端在 commit 后、读上游前已断开）：断开即停，终止本次回源
 		return nil, true, clientGoneAbort()
@@ -414,6 +443,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 						others := escalationCandidates(candidates, res.url)
 						s.log.Info("下载过慢，升级多源并发续传",
 							labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+								"source_type", multi.sourceType,
+								"reason", multiSourceReasonSlowWindow,
 								"bytes", total, "content_length", knownTotalAt,
 								"total_source", totalSourceAt,
 								"window", eff.SlowDownloadWindow.String(),
@@ -422,7 +453,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 						// 升级动作：胜者既有连接不中断并入合并，其余全部候选并发 Range 续传
 						//（每候选一个 goroutine，复用 startUpstream 公共底层）
 						slowMerger = s.escalateSlowSources(r, res, offset, others, eff, knownTotalAt, rangeEndAt,
-							labels, dockerLogSourceClient,
+							labels, dockerLogSourceClient, multi.sourceType == multiSourceURL,
+							"source_type", multi.sourceType,
+							"reason", multiSourceReasonSlowWindow,
 							"total_source", totalSourceAt, "elapsed", time.Since(committedAt).Round(time.Millisecond).String())
 						if prog != nil {
 							prog.attachMerger(slowMerger) // 面板：分块段/代理侧进度取自合并器
@@ -435,6 +468,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 					}
 					s.log.Debug("流式回源判慢但暂不满足升级条件",
 						labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+							"source_type", multi.sourceType,
 							"window_speed", humanBytesPerSec(windowSent, windowElapsed),
 							"speed", humanBytesPerSec(eff.SlowDownloadSpeed, time.Second),
 							"known_total", knownTotalAt, "remaining", remaining, "total_source", totalSourceAt,

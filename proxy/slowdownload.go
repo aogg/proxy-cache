@@ -273,6 +273,13 @@ type blobSupplementInput struct {
 	// verifyStaleAgainstConfirmed / take 的对账剪枝）。调用方用闭包捕获自己的累积缓冲
 	//（合并循环 goroutine 内调用，与写侧同 goroutine 串行，无数据竞争）。
 	verify func(off int64, stale []byte) bool
+	// sourceType 多源加速的来源类型（docker / url，日志 source_type 字段；见
+	// urlmultisource.go）。零值（半截续传执行方未显式传）按 docker 处理——续传路径
+	// 只服务 blob。
+	sourceType string
+	// urlTarget 是否为大体积完整 URL 目标：true 时续传响应走 validateURLResumeRange
+	// 加严校验（声明总长必须与本次目标一致）。零值 = false（docker 语义）。
+	urlTarget bool
 }
 
 // timeBlobSupplement 时间驱动补充的判定与动作（每满 blob-concurrency-interval 调用一次）：
@@ -287,6 +294,17 @@ type blobSupplementInput struct {
 // 返回值 created：本次调用是否新建了合并器（调用方据此转入有合并循环的路径）。
 func (s *Server) timeBlobSupplement(in *blobSupplementInput) (created bool) {
 	elapsed := in.now.Sub(in.startedAt)
+	// 来源类型归一化：半截续传执行方（partial_resume.go）只服务 blob，未显式传 = docker
+	sourceType := in.sourceType
+	if sourceType == "" {
+		sourceType = multiSourceDocker
+	}
+	// 日志主语按来源类型切换：docker 是「单层 blob」，完整 URL 目标是「大文件」——
+	// 日志文案不能把 GitHub release 资产说成 blob（排障时会误导）
+	subject := "blob 下载"
+	if sourceType == multiSourceURL {
+		subject = "大文件下载"
+	}
 	// joined_sources / pending_sources：已加入合并的源数（含胜者）与尚未加入的候选数。
 	joined := 1
 	if in.merger != nil {
@@ -300,8 +318,9 @@ func (s *Server) timeBlobSupplement(in *blobSupplementInput) (created bool) {
 	if minutes < 1 {
 		minutes = 1
 	}
-	s.log.Info(fmt.Sprintf("blob 下载 %d 分钟未完成，评估多源并发补充", minutes),
+	s.log.Info(fmt.Sprintf("%s %d 分钟未完成，评估多源并发补充", subject, minutes),
 		in.labels.attrs(in.logSource, "rule", in.eff.Rule,
+			"source_type", sourceType,
 			"round", in.round,
 			"elapsed", elapsed.Round(time.Millisecond).String(),
 			"bytes", in.bytes,
@@ -337,6 +356,7 @@ func (s *Server) timeBlobSupplement(in *blobSupplementInput) (created bool) {
 		extra := []any{
 			"rule", in.eff.Rule,
 			"candidate", truncate(candidate, 300),
+			"source_type", sourceType,
 			"round", in.round,
 			"reason", reason,
 			"joined_sources", joined,
@@ -357,7 +377,9 @@ func (s *Server) timeBlobSupplement(in *blobSupplementInput) (created bool) {
 		// 单源阶段：胜者既有连接不中断并入合并（天然从当前偏移继续），其余全部候选
 		// 并发发起 Range 续传；客户端仍是一条连续的流（不切状态码、不回退已发字节）。
 		in.merger = s.escalateSlowSources(in.r, in.res, in.offset, others, in.eff,
-			in.knownTotal, in.end, in.labels, in.logSource,
+			in.knownTotal, in.end, in.labels, in.logSource, in.urlTarget,
+			"source_type", sourceType,
+			"reason", multiSourceReasonInterval,
 			"total_source", in.totalSource, "elapsed", elapsed.Round(time.Millisecond).String())
 		in.merger.verify = in.verify // 重复区间对账：补充源字节错位即剪枝（见 take）
 		return true
@@ -368,6 +390,7 @@ func (s *Server) timeBlobSupplement(in *blobSupplementInput) (created bool) {
 		from = in.offset
 	}
 	s.joinSlowSources(in.r, in.merger, others, in.eff, from, in.end, in.labels, in.logSource,
+		"source_type", sourceType, "reason", multiSourceReasonInterval,
 		"total_source", in.totalSource, "elapsed", elapsed.Round(time.Millisecond).String())
 	return false
 }
@@ -586,6 +609,11 @@ type slowMerger struct {
 	verify func(off int64, stale []byte) bool
 	// winnerConflictLogged 胜者对账冲突的 Warn 已输出过（一次性，防逐块刷屏；m.mu 下读写）。
 	winnerConflictLogged bool
+	// urlTarget 本次多源加速的「来源类型是否为大体积完整 URL 目标」（见 urlmultisource.go）：
+	// true 时续传响应走加严校验 validateURLResumeRange（声明总长必须与本次目标一致），
+	// false（docker blob）沿用既有 validateResumeResponse 语义——digest 寻址已保证内容
+	// 不可变，不额外比较总长。创建合并器后、加入任何源之前设置（joinSlowSources 读它）。
+	urlTarget bool
 }
 
 // newSlowMerger 创建合并器；调用 run 前源尚未开始异步填充。
@@ -1043,11 +1071,16 @@ func resumeRangeHeaderTail(offset, end int64) string {
 // offset 为「下一个期望的绝对偏移」（胜者起点 + 已消费字节数）；end 为续传区间终点
 // （<0 = 开区间到对象末尾）。返回的合并器已开始异步填充（胜者与已定局续传源的 pump
 // 运行中，未定局源保持 pending）。加入动作的 Info 日志由 joinSlowSources 统一输出。
-func (s *Server) escalateSlowSources(r *http.Request, winner *probeResult, offset int64, others []candidate, eff config.Options, knownTotal, end int64, labels dockerLogInfo, logSource string, extra ...any) *slowMerger {
+//
+// urlTarget 标识来源类型是否为大体积完整 URL 目标（见 urlmultisource.go）：必须**在加入
+// 任何源之前**写到合并器上——settleSlowResume 据此选择加点严的续传响应校验
+// （完整 URL 目标要核对声明总长，docker blob 不需要）。
+func (s *Server) escalateSlowSources(r *http.Request, winner *probeResult, offset int64, others []candidate, eff config.Options, knownTotal, end int64, labels dockerLogInfo, logSource string, urlTarget bool, extra ...any) *slowMerger {
 	sources := make([]*slowSource, 0, len(others)+1)
 	// 胜者源：既有连接不中断（编号首位，合并时天然优先持有下一期望偏移）
 	sources = append(sources, &slowSource{name: winner.url, start: offset, readPos: offset, res: winner, end: end})
 	m := newSlowMerger(sources, offset, knownTotal, eff.SlowDownloadMaxBehind, s.log)
+	m.urlTarget = urlTarget
 	if len(others) > 0 {
 		s.joinSlowSources(r, m, others, eff, offset, end, labels, logSource, extra...)
 	}
@@ -1111,7 +1144,9 @@ func (s *Server) joinSlowSources(r *http.Request, m *slowMerger, cands []candida
 // 复用 startUpstream 公共底层（与候选探测同一套请求头/token dance/看门狗/超时/insecure）。
 // 响应必须 206 且 Content-Range 起始等于请求偏移，否则丢弃该源；end>=0（闭区间续传
 // bytes=offset-end）时 Content-Range 声明终点还必须不大于请求终点（上游回超出所请求
-// 区间的声明 = 区间语义不可信）。尝试失败同样只置 err（合并循环剪枝留 debug 痕）——
+// 区间的声明 = 区间语义不可信）。完整 URL 目标（m.urlTarget，见 urlmultisource.go）额外
+// 要求声明总长等于本次已知总长（镜像内容不一致即剪枝）。尝试失败同样只置 err（合并循环
+// 剪枝留 debug 痕）——
 // 绝不影响胜者流与客户端已见字节。源不支持 Range（回 200 全量）时额外输出 Info
 // 「未补充多源并发」reason=upstream_no_range（该源被跳过），其余失败保留既有 Debug
 // 留痕。成功且有活体 body 时由本协程启动该源的 pump。
@@ -1129,7 +1164,18 @@ func (s *Server) settleSlowResume(r *http.Request, src *slowSource, m *slowMerge
 				"sources", m.sourceCount(), "alive_sources", m.aliveCount())...)
 		return
 	}
-	if verr := validateResumeResponse(res.status, res.header, offset); verr != nil {
+	// 续传响应合规校验：docker blob 走既有 validateResumeResponse；大体积完整 URL 目标
+	// 走加严的 validateURLResumeRange（额外核对「声明终点不超请求终点」与「声明总长等于
+	// 本次目标总长」——完整 URL 目标没有 digest 寻址，各镜像站可能同步到不同版本，
+	// 总长不同即内容不同，拼进来必然是坏数据）。任一不符立即剪枝该源，绝不把它的字节
+	// 拼进客户端流（更不会回退已发字节）。
+	var verr error
+	if m.urlTarget {
+		verr = validateURLResumeRange(res.status, res.header, offset, end, m.knownTotal)
+	} else {
+		verr = validateResumeResponse(res.status, res.header, offset)
+	}
+	if verr != nil {
 		res.Close()
 		m.mu.Lock()
 		src.err = verr
@@ -1141,25 +1187,18 @@ func (s *Server) settleSlowResume(r *http.Request, src *slowSource, m *slowMerge
 				labels.attrs(logSource, "rule", eff.Rule, "candidate", truncate(cand.url, 300),
 					"reason", blobAddReasonNoRange, "status", res.status, "offset", offset,
 					"range", rangeHeader, "sources", m.sourceCount(), "alive_sources", m.aliveCount())...)
+		} else {
+			// 内容/区间声明不一致（完整 URL 目标特有）：Warn 级留痕——这类源的内容与本次
+			// 目标不是同一版本，属于「安全剪枝」而非普通噪音，运维需要能看见
+			s.log.Warn("续传响应声明与本次目标不一致，已剪枝该源（绝不拼接不一致的内容）",
+				labels.attrs(logSource, "rule", eff.Rule, "candidate", truncate(cand.url, 300),
+					"status", res.status, "offset", offset, "range", rangeHeader, "err", verr,
+					"sources", m.sourceCount(), "alive_sources", m.aliveCount())...)
 		}
 		s.log.Debug("慢速升级续传响应不合规，丢弃该源",
 			labels.attrs(logSource, "candidate", truncate(cand.url, 300), "status", res.status, "offset", offset,
 				"err", verr)...)
 		return
-	}
-	if end >= 0 {
-		// 闭区间续传（bytes=offset-end）：声明终点超出所请求区间 = 该源的区间语义
-		// 不可信（合规服务端只会收窄或相等），按不合规丢弃，绝不让它的字节进合并
-		if _, e, _, pok := parseContentRange(res.header.Get("Content-Range")); pok && e > end {
-			res.Close()
-			m.mu.Lock()
-			src.err = fmt.Errorf("续传响应 Content-Range 终点 %d 超出请求终点 %d（区间声明不可信）", e, end)
-			m.mu.Unlock()
-			s.log.Debug("慢速升级续传响应区间超出所请求范围，丢弃该源",
-				labels.attrs(logSource, "candidate", truncate(cand.url, 300), "status", res.status,
-					"offset", offset, "range", rangeHeader, "declared_end", e)...)
-			return
-		}
 	}
 	m.mu.Lock()
 	if src.pruned != "" {

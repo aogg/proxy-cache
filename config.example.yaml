@@ -177,6 +177,43 @@ fallback-direct: true
 #url-redirect-hedge-delay: 2s
 
 # ----------------------------------------------------------------------------
+# 候选速度记忆 + 连续失败熔断（全局与 domain-rules 规则级都可配，规则覆盖全局）
+#
+# 背景：竞速（hedge）只保证「谁先回话」，不保证「谁下得快」——实测同一资产在不同镜像站
+# 之间吞吐差 14 倍（929KB/s 对 65KB/s），而 round-robin 会把约 1/N 的请求派给最慢的那个。
+# 本组参数让候选放行顺序变成「按实测下载速率从高到低」：慢源自动降级，连续失败的源在
+# 冷却期内排到最后（仍会尝试——路径目标没有直连回退，不能直接删候选）。
+#
+# 评分输入只来自真实传输，绝不为测速额外预读：正式样本取 commit 之后主路径流式阶段的
+# 「首窗口」速率（读到 256KB 或满 1s，先到者结算，这些字节本来就要写给客户端）；样本数
+# 不足 min-samples 前不参与评分，保持现有 round-robin 顺序（冷启动行为与旧版一致）。
+# 为什么不在探测阶段预读 256KB 测速：那段字节发生在 commit 之前，慢源上要 4 秒，会把
+# 首字节直接推后，而且对落选的候选只能丢弃——代价大于收益。
+#
+# url-redirect-speed-aware        候选速度感知开关（默认 true）。
+#                                 显式 false = 完全恢复旧行为：纯 round-robin 顺序、
+#                                 不记录样本、不熔断、不输出任何速度日志
+# url-redirect-speed-ttl          速度评分有效期（默认 10m；<=0 = 关闭速度记忆）：
+#                                 样本超期即视为无评分（回到冷启动轮换顺序），不惩罚也不优待
+# url-redirect-speed-min-samples  参与评分排序所需最小样本数（默认 3；0/1 = 单个样本即可）：
+#                                 样本不足按「无评分」处理，避免一次抖动决定选源
+# url-redirect-breaker-failures   熔断阈值：连续失败达到该次数即进入冷却（默认 3；<=0 = 关闭熔断）
+# url-redirect-breaker-cooldown   熔断冷却时长（默认 10m；<=0 = 关闭熔断）：
+#                                 冷却期内该候选排到最后；冷却结束自动解除并清零连续失败计数
+#                                 （重新给一轮机会，否则第一次失败会立刻再次熔断）；任何一次
+#                                 成功立即解除并清零，不等冷却。
+#                                 失败计数口径：网络错误 / 超时 / 未过 success-check 计入；
+#                                 被取消（其他候选胜出 / 扫描总预算到期）与自引用候选不计入
+# 记录维度：候选来源 host（scheme://host[:port]），进程内存储、重启清零（可接受）。
+# 日志（info 级即可见）：选源顺序（order + 各候选 score/samples/熔断状态）、
+#   候选速度评分更新（按真实传输首窗口速率）、候选熔断打开 / 候选熔断恢复。
+#url-redirect-speed-aware: true
+#url-redirect-speed-ttl: 10m
+#url-redirect-speed-min-samples: 3
+#url-redirect-breaker-failures: 3
+#url-redirect-breaker-cooldown: 10m
+
+# ----------------------------------------------------------------------------
 # 慢速升级多源并发续传（slow-download escalation，全局与 domain-rules 规则级都可配，
 # 规则覆盖全局；仅 type=docker 规则的 GET 路径目标流式回源生效）
 #
@@ -244,6 +281,41 @@ fallback-direct: true
 # 默认 5m；0 = 关闭时间驱动补充（判速触发仍独立生效）；负数非法。间隔过短（<1s）会被
 # 钳制为 1s——补充源是「反复发起 Range 请求」的动作，不建议配到分钟级以下。
 #blob-concurrency-interval: 5m
+
+# ----------------------------------------------------------------------------
+# 大体积完整 URL 目标多源加速（slow-download-url-targets / -min-size，
+# 全局与 domain-rules 规则级都可配、规则覆盖全局；**不要求 type: docker**）
+#
+# 背景：GitHub release 资产是「单连接 + 上游限速」的典型，而镜像站之间吞吐差到 14 倍。
+# 本项把上一节的「慢速升级多源续传 + 时间驱动多源补充」从只对 type=docker 路径目标生效，
+# 扩展到大体积完整 URL 目标（默认开启）。
+#
+# 生效条件（全部满足才补源；缺一即退回单路，行为与旧版完全一致）：
+#   ① GET；② 完整 URL 目标（带 scheme，如 /https://github.com/...）；
+#   ③ 命中规则不是 type: docker；④ 上游声明的对象体积已知且 ≥ slow-download-url-min-size；
+#   ⑤ 候选数 ≥ 2；⑥ 上游声明支持 Range（`Accept-Ranges: bytes` 或响应本身就是 206）。
+#
+# 安全性：只对「同一目标 URL 的多镜像候选」拼接；每个续传响应必须 206，且 Content-Range
+# 的起点 = 请求偏移、终点不超出请求区间、对象总长 = 本次已知总长（总长不同 = 镜像内容
+# 不同版本 → 立即剪枝该源）；沿用既有三道内容对账与写缓存前的 sha256/长度强校验，
+# 任何不一致立即剪枝，绝不回退已发给客户端的字节。
+#
+# 说明：启用本项后，满足粗筛（GET + 完整 URL 目标 + 非 docker 规则 + 候选 ≥ 2）的 web 请求
+# 改走流式透传（与 docker 路径目标同一条管线）——这是补源的前提（缓冲模式要先整包读完才能
+# 回放）。响应内容/状态码/响应头不变，变化只是「边下边发」；尺寸与 Range 门槛在拿到上游
+# 响应头后判定，不满足时只是不补源。
+#
+# slow-download-url-targets  完整 URL 目标多源加速开关（默认 true；显式 false = 完全恢复旧行为）
+# slow-download-url-min-size 启用多源加速的最小对象体积（默认 32MB；0 = 不设体积门槛）：
+#                            多开一路源要付一次 TLS 建连（实测约 3.5s）与一次 Range 探测，
+#                            小文件拼接收益为负。体积只取上游声明值，绝不为测体积额外预读。
+# 日志：进入多源时升级日志带 source_type(来源类型)=docker|url 与
+#   reason(原因)=slow_window（判速触发）|supplement_interval（时间驱动补充）；
+#   完整 URL 通道「未启用」的原因（debug 级留痕，排障时把日志级别调到 debug 可见）：
+#   url_target_disabled / url_target_too_small / url_no_range_support / content_length_unknown /
+#   candidates_lt_2 / not_get / not_full_url。
+#slow-download-url-targets: true
+#slow-download-url-min-size: 32MB
 
 # ----------------------------------------------------------------------------
 # docker 镜像 layer 异步预取（manifest 驱动，全局配置，无规则级覆盖）
@@ -461,6 +533,15 @@ domain-rules:
     # slow-download-min-remaining: 64MB      # 该规则触发所需最小剩余字节数（0 = 不设门槛）
     # slow-download-max-behind: 8MB          # 该规则多源合并的剪枝阈值（启用时必须 >0）
     # blob-concurrency-interval: 5m          # 该规则时间驱动多源并发补充间隔（0 = 关闭；含义见顶部）
+    # ---- 候选速度记忆 + 连续失败熔断覆盖（规则没配沿用全局；含义见顶部全局说明） ----
+    # url-redirect-speed-aware: true          # 该规则是否启用候选速度感知（false = 纯 round-robin）
+    # url-redirect-speed-ttl: 10m             # 该规则速度评分有效期（<=0 = 关闭速度记忆）
+    # url-redirect-speed-min-samples: 3       # 该规则参与评分的最小样本数（0/1 = 单个样本即可）
+    # url-redirect-breaker-failures: 3        # 该规则熔断阈值（<=0 = 关闭熔断）
+    # url-redirect-breaker-cooldown: 10m      # 该规则熔断冷却时长（<=0 = 关闭熔断）
+    # ---- 大体积完整 URL 目标多源加速覆盖（不要求 type: docker；含义见顶部全局说明） ----
+    # slow-download-url-targets: true         # 该规则是否对完整 URL 大文件补源（false = 旧的整包缓冲回放）
+    # slow-download-url-min-size: 32MB        # 该规则的体积门槛（0 = 不设门槛）
     # url-redirect:                          # 该规则专用候选列表（设为 [] 表示该规则直连回源）
     #   - template: https://gh-proxy.com/$1
     #   - template: $1                        # 原始 URL 也参与候选（$1 = 原始目标 URL，配合候选级 http-proxy 可走代理回源）

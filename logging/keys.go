@@ -173,6 +173,18 @@ var logKeyZh = map[string]string{
 	"added":           "本次加入源",
 	"rate":            "平均速率",
 	"total_source":    "总长来源",
+	// 多源加速来源类型与体积门槛（docker 路径目标 / 大体积完整 URL 目标）
+	"source_type": "来源类型",
+	"min_size":    "体积门槛",
+
+	// 候选速度记忆 + 连续失败熔断（url-redirect-speed-* / url-redirect-breaker-*）
+	"order":                "选源顺序",
+	"score":                "速度评分",
+	"samples":              "样本数",
+	"min_samples":          "样本数下限",
+	"consecutive_failures": "连续失败数",
+	"cooldown":             "冷却时长",
+	"until":                "冷却截止",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

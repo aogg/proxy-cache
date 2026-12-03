@@ -72,7 +72,11 @@ type Server struct {
 	log *slog.Logger
 	// rr url-redirect 轮询起始下标计数器：第 1 个使用该列表的请求从 0 开始，
 	// 之后每个请求 +1，实现候选列表的起始位置轮换（round-robin 负载轮询）。
+	// 速度感知开启时它仍是「同评分/无评分候选之间的轮换位置」（见 candidatespeed.go）。
 	rr atomic.Uint64
+	// speed 候选实测速度记忆 + 连续失败熔断状态（进程内，重启清零；见 candidatespeed.go）。
+	// nil 只在测试手工构造 Server 时出现，所有读写点都做了 nil 防御（退化为旧行为）。
+	speed *candidateSpeedStore
 	// clientsMu 保护 clients 的惰性补建（同一组合并发首用时只建一次）。
 	clientsMu sync.Mutex
 	// clients 可复用的上游 http.Client：key = (上游代理地址, connect-timeout)。
@@ -145,6 +149,9 @@ func New(cfg *config.Config, caches *cache.Manager, logger *slog.Logger) (*Serve
 		logger = slog.Default()
 	}
 	s := &Server{cfg: cfg, caches: caches, log: logger, dockerTokens: make(map[string]dockerTokenEntry)}
+	// 候选实测速度记忆 + 连续失败熔断（选源排序用，见 candidatespeed.go）：
+	// 进程内、有界、带 TTL；关闭 url-redirect-speed-aware 时全部读写点直接空转。
+	s.speed = newCandidateSpeedStore()
 	// docker 预取的 Server 级并发额度与在途集合：启动期按配置固化容量（默认 4），
 	// 运行期防御性惰性补建见 prefetch.go
 	s.prefetchSlots = make(chan struct{}, cfg.GlobalDockerPrefetchConcurrency())
@@ -481,8 +488,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// docker 日志统一标签：客户端主路径（HIT / BYPASS / 单飞回源）统一 source=client，
 	// /v2/ 目标按需解析 image/digest/ref（见 log_attrs.go）
 	labels := parseDockerLogInfo(target)
-	// 路径目标 GET：流式透传（选定候选立即 commit）；完整 URL GET：缓冲回放（行为不变）
-	streaming := !fullURL
+	// 路径目标 GET：流式透传（选定候选立即 commit）；完整 URL GET：默认缓冲回放，
+	// 但满足「大文件多源加速」的前提时改走同一条流式透传管线（见下）。
+	// 为什么必须流式才能补源：缓冲回放要先「整包读完上游」才能回放，压根不存在「边下边
+	// 拼」的窗口；而多源加速的全部判定（体积门槛 / Range 能力 / 剩余量 / 判速窗口）都发生
+	// 在 commit 之后的读循环里。因此这里只做「是否改走流式」的粗筛（开关 / 方法 / 目标
+	// 类型 / 候选数），真正的尺寸与 Range 门槛仍由 resolveMultiSource 在拿到响应头后判定
+	// ——粗筛不满足时完整 URL 目标维持旧行为（整包缓冲回放），逐字节不变。
+	urlStream := fullURL && r.Method == http.MethodGet && r.Header.Get("Range") == "" &&
+		eff.SlowDownloadURLTargets && eff.RuleType != config.RuleTypeDocker &&
+		len(eff.URLRedirect) >= 2
+	streaming := !fullURL || urlStream
 
 	// //////////////////  客户端 Range 分流：docker blob（起点 0 / 任意起点）  start  ////////////////
 	// 现场故障：docker/containerd 拉 blob 无论从哪个偏移都带 Range（httpReadSeeker）——首次

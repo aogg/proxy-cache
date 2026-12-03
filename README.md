@@ -14,6 +14,8 @@ curl -i "http://127.0.0.1:8080/https://raw.githubusercontent.com/dongchengjie/ai
 - **GET 路径目标流式回源（docker registry 必备）**：缓存 MISS / BYPASS 的路径目标 GET 在候选竞速选定后**立即向客户端写出响应头（commit）**，随后边读上游边写给客户端与缓存——docker 客户端等响应头约 30s 就超时断开（`net/http: timeout awaiting response headers`），流式透传把首字节时间压缩为「选定候选」的耗时，不再被大 blob 的完整下载拖超时；EOF 后按既有条件原子写缓存；commit 后客户端断开（broken pipe）则**断开即停**——立即终止上游读取与多源合并流（不再「继续读完只填缓存」长时间占用上游连接与带宽），blob 缓存可读主路径保留半截（进度不回退，下次无 Range 请求从断点无感续传），客户端将以断点续传或缓存重试接续；commit 后上游读取失败则终止响应且不写缓存（半截数据绝不入库）；带 Range 的断点续传：**docker blob 目标的单区间 bytes Range 全部本地接管**——起点 0（`bytes=0-`，docker/containerd 首次拉层就带它）等价于完整 GET（缓存 HIT / 半截无感续传 / 预取搭车照常，对客户端回 206 + Content-Range）；起点 >0（断点续传重试，docker 无论从哪个偏移都带 Range）则「缓存里有完整条目就直接从条目 body 切片回 206、发都不发上游；只有半截前缀且起点不超过半截长度时从半截的起点位置回放 + 上游剩余区间续传拼接」，无半截 / 起点超出半截（有缺口）才维持旧版 206 透传；非 blob 目标与后缀区间/多区间同样维持旧版 206 透传（完整 URL 目标（web）与 HEAD 保持整包缓冲回放不变）
 - **规则级独立缓存目录**：每条 domain-rule 的 `cache` 可独立配置 `enabled`/`ttl`/`path`/`clean-interval`，支持「全局 `cache.enabled: false` 关闭缓存、命中规则的流量按规则开启并写入各自独立目录」（启动时预热创建全部缓存目录，按目录复用缓存实例与后台清理协程）
 - **url-redirect 多上游轮询回源**：模板展开为多个候选代理 URL，round-robin **起始下标逐请求轮换**（第 1 个请求从第 1 条开始、第 2 个从第 2 条开始……），默认**阶梯并发竞速**（hedge：首个候选立即发出，每隔 `url-redirect-hedge-delay` 放行下一个并发探测，第一个通过成功判据的候选胜出、其余取消；`0` 退化为纯串行）；单候选探测预算 `url-redirect-probe-timeout`（响应头/判据未就绪即硬失败快切）；硬失败（403 / token dance 后仍 401 / 探测预算耗尽）跳过原地重试直接切下一候选；全部失败可回退直连原始 URL（路径目标无直连回退），极坏情况由内置扫描总预算兜底提前 502（manifest 等 20s、docker blob 60s 起）
+- **按实测速度选源 + 连续失败熔断**（`url-redirect-speed-*` / `url-redirect-breaker-*`，默认开启）：候选放行顺序从「纯 round-robin」升级为「健康候选按实测下载速率从高到低、评分相同再按轮换位置、熔断中的候选排最后（仍可尝试）」——消除「约 1/N 概率派给最慢镜像」的抖动（实测镜像站间吞吐差 14 倍）。评分**只用真实传输**：commit 后主路径流式阶段的首窗口速率（读到 256KB 或满 1s 结算），**绝不在探测阶段额外预读**（那会把首字节推后数秒，且对落选候选只能丢弃）；样本数不足/超过 TTL 按无评分处理（冷启动与旧版一致）；连续失败达阈值进入冷却、任何成功立即恢复。`url-redirect-speed-aware: false` 完全退回旧行为，详见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」
+- **大体积完整 URL 目标多源加速**（`slow-download-url-targets`，默认开启）：把「慢速升级 + 时间驱动补充」从只对 docker 路径目标生效，扩展到大体积完整 URL 目标（GitHub release 资产是典型）。门槛：GET + 完整 URL 目标 + 非 docker 规则 + 上游声明体积 ≥ `slow-download-url-min-size`（默认 32MB）+ 候选 ≥ 2 + 上游声明支持 Range；只对「同一目标 URL 的多镜像候选」拼接，续传响应必须 206 且 Content-Range 的起点/终点/**对象总长**与本次一致（总长不同 = 镜像内容不同版本 → 立即剪枝），复用同一套合并器与写缓存前强校验；`false` 完全恢复旧行为，详见下文「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」
 - **url-redirect 模板变量**：除 `$1`（目标串，兼容保留）外支持请求级预定义变量 `$http.server.header.full_url`（入站请求完整 URL）与 `$http.server.header.full_url_no_server`（入站请求去掉 `scheme://host` 的 `/path?query`），均支持 `${...}` 大括号写法；按变量名长度降序替换（避免前缀遮蔽），未知 `$` 序列原样保留，详见下文「[url-redirect 模板变量](#url-redirect-模板变量)」
 - **url-redirect 候选对象与候选级覆盖**：`url-redirect` 为**对象数组**（破坏性变更：旧版纯字符串写法解析期报错并给出迁移示例），候选 = `template`（原模板字符串，占位符语义不变）+ 可选 `insecure-skip-verify` / `http-proxy` / `connect-timeout` / `http-timeout` / `read-timeout` / `probe-timeout`；这些可选项均为三级优先级**候选 > 规则 > 全局**（未配置逐级继承；候选显式空串 `http-proxy` = 强制直连、显式 `0` 超时 = 不限制），适合「个别镜像站证书链不全」「单个候选必须走慢代理并放宽超时」的场景，详见下文「[url-redirect 候选对象与候选级覆盖](#url-redirect-候选对象与候选级覆盖)」
 - **HEAD 走候选轮询管线**：HEAD 与 GET 一致先查缓存（命中回放响应头，无 body），未命中按候选轮询回源（方法保持 HEAD，docker registry 的 HEAD 探测同样打到镜像站）；HEAD 响应无 body 不写缓存；未配置 url-redirect 时回退直连（与旧版一致）
@@ -126,6 +128,13 @@ docker run -d --name proxy-cache \
 | `slow-download-min-remaining` | bytes | `64MB` | 触发升级所需最小剩余字节数：剩余（已知总长 - 已传）不足不升级（尾巴太小没必要并发拉满）；`0` = 不设门槛；上游总长不可知（无 `Content-Length`/`Content-Range`）则永不触发 |
 | `slow-download-max-behind` | bytes | `8MB` | 多源合并的剪枝阈值：合并中某源落后领先源超过该字节数即被关闭移除（收敛多源并发的带宽放大）；启用时（`slow-download-speed > 0`）必须 `>0`，Validate 拒绝 |
 | `blob-concurrency-interval` | duration | `5m` | **时间驱动的单层 blob 多源并发补充间隔**（仅 type=docker 规则，与 `slow-download-*` 同一门控）：单层 blob 下载（客户端主路径与半截续传执行方）**每满该间隔且该层尚未下载完成**，就向**尚未加入**合并的候选源并发发起 Range 续传（复用同一 `slowMerger` 有序合并），客户端全程无感、只做加法（不切换/不中断已在下载的源，下完前一直保持并发）。首次触发 = 该层下载开始后满该间隔仍未完成，之后每满该间隔再检查一次；全部候选都加入后保持现状直到完成。`0` = 关闭时间驱动补充（判速触发仍独立生效）；负数启动报错。动机见下文「[时间驱动的多源并发补充](#时间驱动的多源并发补充blob-concurrency-interval)」（1.32GiB 单层、上游 200 无 `Content-Length`、19 分钟只下 57.6MiB 的现场故障） |
+| `slow-download-url-targets` | bool | `true` | **大体积完整 URL 目标多源加速开关**：把「慢速升级多源续传 + 时间驱动多源补充」从只对 `type: docker` 路径目标生效，扩展到大体积完整 URL 目标（GitHub release 资产是典型）。生效条件（全部满足才补源）：GET + 完整 URL 目标 + 命中规则非 `type: docker` + 上游声明的对象体积 ≥ `slow-download-url-min-size` + 候选数 ≥ 2 + 上游声明支持 Range（`Accept-Ranges: bytes` 或响应本身是 206）。启用后满足粗筛的 web GET 改走流式透传（与 docker 路径目标同一条管线，这是补源的前提），响应内容/状态码/响应头不变；显式 `false` = 完全恢复旧行为（整包缓冲回放、绝不补源）。详见下文「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」 |
+| `slow-download-url-min-size` | bytes | `32MB` | 启用完整 URL 目标多源加速的最小对象体积：多开一路源要付一次 TLS 建连（现场实测约 3.5s）与一次 Range 探测，小文件拼接收益为负；`0` = 不设体积门槛；负数为配置错误。体积只取上游声明值（`Content-Length` / `Content-Range` 总长），**绝不为测体积额外预读** |
+| `url-redirect-speed-aware` | bool | `true` | **候选速度感知开关**（实现见 `proxy/candidatespeed.go`）：开启后候选放行顺序改为「按实测下载速率从高到低」，慢源自动降级；评分输入只来自真实传输（commit 后主路径流式阶段的首窗口速率，读到 256KB 或满 1s 结算），**绝不为测速在探测阶段额外预读**（多读 256KB 会把首字节推后数秒，且对落选候选只能丢弃）。显式 `false` = 完全恢复旧行为（纯 round-robin、不记录样本、不熔断、无速度日志）。详见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」 |
+| `url-redirect-speed-ttl` | duration | `10m` | 候选速度评分有效期：样本超过该时长未更新即视为无评分（回到冷启动轮换顺序，不惩罚也不优待）；`<=0` = 关闭速度记忆 |
+| `url-redirect-speed-min-samples` | int | `3` | 参与评分排序所需的最小样本数：样本不足按「无评分」处理（保持 round-robin 冷启动顺序，避免一次抖动决定选源）；`0`/`1` = 单个真实样本即可参与评分 |
+| `url-redirect-breaker-failures` | int | `3` | **熔断阈值**：某候选连续失败达到该次数即进入冷却期（冷却期内排到候选顺序**最后**，但仍会被尝试——路径目标没有直连回退，不能直接删候选）；失败计数口径：网络错误 / 超时 / 未过 `success-check` 计入，**被取消**（其他候选胜出 / 扫描总预算到期）与自引用候选不计入；`<=0` = 关闭熔断 |
+| `url-redirect-breaker-cooldown` | duration | `10m` | 熔断冷却时长：冷却结束自动解除并把连续失败计数清零（重新给该源一轮机会——否则第一次失败就会立刻再次熔断，等于永久拉黑）；任何一次成功立即解除并清零，不等冷却；`<=0` = 关闭熔断 |
 | `docker-prefetch-enabled` | bool | `true` | **docker 镜像 layer 异步预取开关**：`GET /v2/<name>/manifests/<ref>` 路径目标回源成功（HTTP 200 已写入缓存）且响应为单平台 image manifest 时，异步预取该镜像其余 layer blob 写入缓存，客户端后续 blob 请求直接命中；**预取在途中的层被客户端请求时直接搭车**（`X-Cache: PREFETCH`，上游仅预取一路下载）；HEAD / 206(Range) / 多平台 manifest list 与 OCI index 不触发；预取失败只记日志、绝不影响客户端请求。详见下文「[manifest 驱动的镜像 layer 异步预取](#manifest-驱动的镜像-layer-异步预取)」与「[在途预取层搭车](#在途预取层搭车)」 |
 | `docker-prefetch-concurrency` | int | `4` | docker 层预取的并发数上限（全部预取共享一个 Server 级信号量）；必须为正整数（显式 `<=0` 启动报错——关闭预取请用 `docker-prefetch-enabled: false`，两者语义分离） |
 | `docker-partial-resume-enabled` | bool | `true` | **docker blob 半截保留与无感续传开关**：blob（`/v2/<name>/blobs/<digest>`）流式下载（客户端主路径与预取路径）中断/失败时把已下载前缀保留为缓存目录半截文件（`.part-<缓存key>`）；客户端无 Range 完整 GET 撞上「缓存 MISS + 半截文件」时从断点 Range 续传，对客户端回一次完整 200（前缀回放 + 剩余实时拼接，docker 无需支持 Range，`X-Cache: RESUME`）；**响应头立即合成 commit + 本地前缀立即回放（不再等待候选扫描命中）**，上游增量仍须等 206 且 Content-Range 起点匹配的安全校验；manifest 会变仅 blob 启用；`Range` 起点 0 的 `bytes=0-` 等价完整 GET（照常缓存/续传）；**起点 >0 且不超过半截长度时复用本续传管线**（从半截的起点位置回放 + 上游剩余区间拼接，对客户端回 206，内部照常写完整缓存），起点超出半截（有缺口）才维持旧版 206 透传并打 Warn；上游不回 206 安全降级全量回源。详见下文「[blob 半截保留与无感续传](#blob-半截保留与无感续传)」 |
@@ -192,6 +201,14 @@ docker run -d --name proxy-cache \
 | `slow-download-min-remaining` | bytes | 覆盖该规则触发升级所需最小剩余字节数（`0` = 不设门槛）；未配置沿用全局 |
 | `slow-download-max-behind` | bytes | 覆盖该规则多源合并的剪枝阈值（启用时必须 `>0`）；未配置沿用全局 |
 | `blob-concurrency-interval` | duration | 覆盖该规则时间驱动的单层 blob 多源并发补充间隔（`0` = 关闭该规则的时间驱动补充，判速触发仍独立生效）；未配置沿用全局。**仅 type=docker 规则生效**，详见下文「[时间驱动的多源并发补充](#时间驱动的多源并发补充blob-concurrency-interval)」 |
+
+| `slow-download-url-targets` | bool | 覆盖该规则的大体积完整 URL 目标多源加速开关（默认开启）；未配置沿用全局。**不要求 `type: docker`**——它服务的是完整 URL 目标（web 规则 / 未写 type 的规则）；路径目标（docker）由既有 docker 通道负责 |
+| `slow-download-url-min-size` | bytes | 覆盖该规则的完整 URL 目标多源加速最小体积（`0` = 不设门槛）；未配置沿用全局 |
+| `url-redirect-speed-aware` | bool | 覆盖该规则的候选速度感知开关（`false` = 该规则纯 round-robin）；未配置沿用全局 |
+| `url-redirect-speed-ttl` | duration | 覆盖该规则的候选速度评分有效期；未配置沿用全局 |
+| `url-redirect-speed-min-samples` | int | 覆盖该规则的候选评分最小样本数；未配置沿用全局 |
+| `url-redirect-breaker-failures` | int | 覆盖该规则的熔断连续失败阈值；未配置沿用全局 |
+| `url-redirect-breaker-cooldown` | duration | 覆盖该规则的熔断冷却时长；未配置沿用全局 |
 
 规则覆盖项均为「可选」：不写则沿用全局配置；**第一条命中的规则生效**（不做多规则叠加）。
 
@@ -319,7 +336,41 @@ curl "http://127.0.0.1:8080/healthz"
 - **上游明确 4xx 透传**：全部候选失败且最后失败是「拿到了明确上游 4xx 响应」（401 除外——由既有 token dance 语义处理）时，把该 4xx 状态码 + 响应头 + body（探测量级）原样透传给客户端，不再一律 502——典型如镜像站对 OCI referrers 端点（`/v2/<name>/referrers/<digest>`）回 404：docker 客户端对该端点语义自带 fallback，透传 404 后 pull 正常完成，而一律 502 会让 docker 判整层失败中断 pull；同理适用于未知端点 405 等客户端能理解的 registry 语义错误。换下一候选重试的既有语义不变（透传只在全部候选失败后发生）；网络/超时类失败（含候选扫描总预算耗尽）不透传，仍返回 502
 - **全部失败**：`fallback-direct: true`（默认）回退直连原始 URL，直连结果原样透传（404/5xx 也如实返回）；`fallback-direct: false` 则直接返回 502 JSON 错误
 - 轮询计数器为全局原子计数，命中不同域名规则使用各自候选列表时同样共享该计数（起始下标依旧逐请求轮换）
+- **按实测速度选源**（默认开启，见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」）：放行顺序不再单纯 round-robin，而是「健康候选按实测下载速率从高到低、评分相同再按轮换位置、熔断中的候选排最后」——消除「1/3 概率派给最慢镜像」的抖动；`url-redirect-speed-aware: false` 可完全退回旧顺序
 - 未配置 `url-redirect`（或规则覆盖为 `[]`）时，所有请求直接回源原始 URL，不套用成功判据
+
+### 候选速度记忆与连续失败熔断（url-redirect-speed-* / url-redirect-breaker-*）
+
+竞速只保证「谁先回话」，不保证「谁下得快」。实测同一资产在不同镜像站之间吞吐差 **14 倍**（929KB/s 对 65KB/s），而 round-robin 会把约 1/N 的请求派给最慢的那个——这正是「同一镜像有时 1 分钟有时 10 分钟」的主因。
+
+开启（默认）后 `selectCandidate` 的放行顺序变为：
+
+1. **有评分的健康候选**：按实测速率从高到低；评分相同再按本轮的 round-robin 轮换位置（等价旧版轮换语义）；
+2. **无评分的候选**（冷启动 / 样本不足 `min-samples` / 超过 `speed-ttl`）：按 round-robin 轮换位置——**冷启动行为与旧版完全一致**；
+3. **熔断冷却中的候选**：排到最后，**但仍会被放行尝试**（路径目标没有直连回退，不能直接删候选）。
+
+**评分输入的取舍（为什么不预读 256KB 测速）**：探测阶段的每一字节都发生在 commit 之前，多读 256KB 会把首字节时间直接推后（65KB/s 的慢源要 4 秒，而 docker 客户端只等约 30s 响应头、curl 用户等的是首字节），且这段字节对落选的候选只能丢弃——用「用户可见的首字节延迟」换「选源收益」得不偿失；探测阶段的 TTFB 也只反映「响应头快」而非吞吐，拿它排序会把「秒回但龟速」的源排到最前。因此本项**只使用真实传输**：
+
+- **正式样本**：commit 之后主路径流式阶段的「首窗口」速率——读到 **256KB 或满 1s**（先到者）结算一次样本，这些字节本来就要写给客户端，取速率是零成本；每条流只记一个样本，避免长流把一次异常速率反复放大；
+- 首块（探测阶段读入的 ≤64KB）不计入样本：那段耗时主要花在建连 / 重定向 / token dance 上，混进来会系统性低估吞吐；
+- 采样窗口（1s）远早于慢速升级（`slow-download-window` 默认 10s）与时间驱动补充（`blob-concurrency-interval` 默认 5m），所以样本天然是「单源速率」，不会把多源合并后的聚合速率误记成某一个源；
+- 记录维度是**候选来源 host**（`scheme://host[:port]`，同一镜像站的不同模板共享一条记忆），进程内存储、重启清零（可接受：冷启动退化为现状）。
+
+**熔断状态机**：
+
+- 候选一次尝试失败（网络错误 / 超时 / 未过 `success-check`）累加连续失败计数；**被取消**（其他候选胜出 / 扫描总预算到期）与自引用候选**不计入**（那不是源的错）；
+- 连续失败达到 `url-redirect-breaker-failures`（默认 3）→ 进入冷却 `url-redirect-breaker-cooldown`（默认 10m），冷却期内顺序最后；
+- **任何一次成功立即清零并解除熔断**（不用等冷却）；
+- 冷却到期自动解除并把连续失败计数清零（重新给一轮机会，否则第一次失败就会立刻再次熔断 = 永久拉黑）。
+
+**日志**（info 级即可见，字段名遵循 `logging/keys.go` 的中英双写规范）：
+
+- `url-redirect 候选选源顺序（速度评分从高到低；评分相同按轮询轮换；熔断排最后）`：`order(选源顺序)` 逐项形如 `2:score=929KB/s samples=4` / `0:cold` / `1:breaker(cooldown_left=8m0s consecutive_failures=3)`，另带 `min_samples(样本数下限)` / `ttl(有效期)`；
+- `候选速度评分更新（按真实传输首窗口速率，未额外预读）`：`candidate` / `host` / `bytes` / `elapsed` / `speed` / `samples` / `score`；
+- `候选熔断打开（连续失败达到阈值，冷却期内排到候选顺序最后，仍会尝试）`：Warn 级，带 `consecutive_failures` / `cooldown` / `until`；
+- `候选熔断恢复（成功即解除熔断，连续失败计数清零）`：Info 级。
+
+**关闭方式**：`url-redirect-speed-aware: false`（全局或规则级）——关掉后不排序、不采样、不熔断，行为与旧版逐字节一致。
 
 ## 流式回源与 docker ~30s 响应头超时
 
@@ -340,7 +391,7 @@ docker 客户端拉取镜像时，对每个请求只等约 30s 的响应头（`n
 
 ## 慢速自动升级多源并发续传
 
-竞速胜出的镜像站有时「能连上但下载极慢」（首字节快、速率只有几十 KB/s），docker pull 一个大 blob 会拖几分钟。为此，**type=docker 规则**的 GET 路径目标流式回源默认开启慢速升级：下载过慢时自动向其余全部候选**并发发起 Range 续传**，与胜者既有连接按偏移有序合并，把速率拉到多镜像站的并集。
+竞速胜出的镜像站有时「能连上但下载极慢」（首字节快、速率只有几十 KB/s），docker pull 一个大 blob 会拖几分钟。为此，**type=docker 规则**的 GET 路径目标流式回源默认开启慢速升级（**大体积完整 URL 目标**由「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」小节负责，两者共用同一套合并器与加源/剪枝逻辑）：下载过慢时自动向其余全部候选**并发发起 Range 续传**，与胜者既有连接按偏移有序合并，把速率拉到多镜像站的并集。
 
 > **⚠ 前置条件：规则的 `type` 必须是 `docker`**。`slow-download-speed` / `-window` / `-min-remaining` / `-max-behind` 与 `blob-concurrency-interval` 五个参数（全局与规则级）只在 `type: docker` 规则的流式回源上生效；规则留空 type（默认 any）时这五个参数**静默不生效**——请求照样命中规则、缓存与候选照常工作，只是慢速升级与时间驱动补充永远不会触发，日志里那条 blob 单层下载开始会带 `reason(原因)=not_docker_rule` 说明原因。
 
@@ -384,10 +435,40 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
   - 单层下载开始：`docker blob 单层下载开始（客户端主路径）`（续传执行方复用既有的「`blob 半截续传开始`」），带 `candidate(候选源)` / `total(总长)` / `total_source(总长来源)` / `candidates(候选数)` / `sources(源数量)=1`；
   - 每满间隔：`blob 下载 N 分钟未完成，评估多源并发补充`，带 `round(当前轮)` / `elapsed(已耗时)` / `bytes(字节数)` / `total(总长)` / `total_source(总长来源)` / `rate(平均速率)` / `joined_sources(已并入源数)` / `pending_sources(待并入源数)`；
   - 补充动作：`补充多源并发下载`，`added(本次加入源)` 列出本次加入的源（去重、排除当前胜者与已在合并中的源）+ `sources(源数量)` / `joined_sources(已并入源数)` / `alive_sources(存活源数)` / `offset(偏移)` / `total(总长)`；
-  - 无法补充：`未补充多源并发`，`reason(原因)` 枚举 = `disabled`（interval<=0 且 slow-download-speed<=0）/ `not_docker_rule` / `content_length_unknown`（无 `Content-Length` 且 manifest 无 size）/ `candidates_lt_2` / `all_joined` / `client_gone` / `upstream_no_range`（该源对 Range 回 200 全量，跳过并记该源）/ `remaining_too_small`（复用 `slow-download-min-remaining` 语义）；
+  - 无法补充：`未补充多源并发`，`reason(原因)` 枚举 = `disabled`（interval<=0 且 slow-download-speed<=0）/ `not_docker_rule` / `content_length_unknown`（无 `Content-Length` 且 manifest 无 size）/ `candidates_lt_2` / `all_joined` / `client_gone` / `upstream_no_range`（该源对 Range 回 200 全量，跳过并记该源）/ `remaining_too_small`（复用 `slow-download-min-remaining` 语义）；**大体积完整 URL 目标通道新增三个枚举**（见下节）：`url_target_disabled`（`slow-download-url-targets: false`）/ `url_target_too_small`（声明体积小于 `slow-download-url-min-size`）/ `url_no_range_support`（上游未声明 `Accept-Ranges: bytes` 且非 206）；`content_length_unknown` / `candidates_lt_2` 两值两条通道共用；全部判定日志都带 `source_type(来源类型)=docker|url`；
   - 剪枝 / 源失败 / 完成等既有日志全部保留，并补充 `sources(源数量)` / `alive_sources(存活源数)` 字段。
 - **向后兼容**：不配新键时默认行为 = 5m 时间驱动（**行为变化**：以前总长不可知的慢速单层只有一路，现在 5 分钟后会补源）；显式 `blob-concurrency-interval: 0` 可关闭时间驱动、只保留判速触发（`slow-download-speed: 0` 反之）。
 - **现场排障**：`grep '评估多源并发补充' proxy-cache.log` 看每层的定时判定，`grep '补充多源并发下载' proxy-cache.log` 看实际加了几路源，`grep '未补充多源并发' proxy-cache.log` + `reason(原因)=` 看为什么没加。
+
+### 大体积完整 URL 目标多源加速（slow-download-url-targets）
+
+前面两节的能力原本只对 `type: docker` 的**路径目标**（单层 blob）生效，因为只有那条路径走流式透传。GitHub release 资产这类**完整 URL 大文件**同样是「单连接 + 上游限速」的重灾区，且镜像站之间吞吐差到 14 倍——本项把同一套「慢速升级 + 时间驱动补充」扩展过去，**默认开启**（`slow-download-url-targets: true`）。
+
+**生效条件（六项全部满足才补源；缺一即退回单路，行为与旧版完全一致）**：
+
+1. 请求方法为 `GET`（HEAD 无 body）；
+2. 目标是**完整 URL**（带 scheme，如 `/https://github.com/.../releases/download/...`）；
+3. 命中规则**不是** `type: docker`（docker 通道由前面两节负责，语义与默认值不变）；
+4. 上游声明的对象体积**已知**且 **≥ `slow-download-url-min-size`**（默认 `32MB`）——体积只取 `Content-Length` / `Content-Range` 的声明值，**绝不为测体积额外预读**；
+5. 候选数 **≥ 2**；
+6. 上游声明**支持 Range**：`Accept-Ranges: bytes` 或响应本身就是 206（只用响应头判定，不为探测 Range 额外发请求——额外请求要再付一次 TLS 建连，实测约 3.5s）。
+
+**与 docker 通道的关键差别：完整 URL 目标没有「内容地址」**。blob 按 digest 寻址、内容不可变，任意候选同 digest 内容一致；完整 URL 目标只能靠「同一目标 URL 的多镜像候选 + 声明总长一致 + 206 区间严格校验 + 写缓存前的 sha256/长度强校验」兜底。因此完整 URL 通道的续传校验比 blob **更严**（`proxy/urlmultisource.go` 的 `validateURLResumeRange`）：
+
+- 必须 206，`Content-Range` 可解析，起点 **=** 请求偏移，`Content-Length` = 区间长度（复用既有三道校验）；
+- 声明终点**不得超出**请求区间；
+- 声明**对象总长必须等于本次已知总长**——总长不同 = 镜像同步到了不同版本，内容必然不同，**立即剪枝该源**（Warn 级留痕 `续传响应声明与本次目标不一致，已剪枝该源`）；
+- 任何不一致立即剪枝，**绝不回退已发给客户端的字节**（合并游标只前进）；写缓存前仍走既有 sha256/长度强校验。
+
+**行为变化（务必了解）**：启用本项后，满足粗筛（`GET` + 完整 URL 目标 + 非 docker 规则 + 候选 ≥ 2）的 web 请求**改走流式透传**（与 docker 路径目标同一条管线）——这是补源的前提，缓冲模式必须先「整包读完上游」才能回放，压根没有「边下边拼」的窗口。响应内容 / 状态码 / 响应头不变，变化只是从「先下完再回放」变为「边下边发」（小文件也顺带获益：首字节更早）；尺寸与 Range 门槛在拿到响应头后判定，不满足时**只是不补源**。
+
+**日志**：
+
+- 进入多源（判速触发）：`下载过慢，升级多源并发续传`，带 `source_type(来源类型)=url` 与 `reason(原因)=slow_window`；
+- 进入多源（时间驱动补充）：`补充多源并发下载`，带 `source_type=url` 与 `reason=supplement_interval`；每满间隔的判定日志主语按来源类型切换为「大文件下载 N 分钟未完成，评估多源并发补充」；
+- 未启用（debug 级留痕，排障时把 `log.level` 调到 `debug` 可见）：`未启用大文件（完整 URL 目标）多源加速`，`reason` 枚举 = `url_target_disabled` / `url_target_too_small` / `url_no_range_support` / `content_length_unknown` / `candidates_lt_2` / `not_get` / `not_full_url`。
+
+**回滚**：`slow-download-url-targets: false`（全局或规则级）即刻恢复旧行为——完整 URL 目标重新整包缓冲回放、绝不补源。
 
 ### 代价与边界（读配置前必看）
 
@@ -395,10 +476,11 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 - **仅 docker type 生效**：非 docker 规则 / 未配 `url-redirect` 的直连路径 / HEAD 管线完全不生效；候选并发数上限 = 候选列表长度（一般 ≤5），不做额外并发池；
 - **连续性保证不变**：commit 后不再切换状态码/响应头，升级只增开续传源，绝不动客户端已见字节；时间补充按 `blob-concurrency-interval`（默认 5m）发生，不会在下载刚开始就并发拉满（要更快收敛就把该间隔调小，如 `1m`）；
 - **关闭方式**：`slow-download-speed: 0`（或 `<=0`）关闭判速触发、`blob-concurrency-interval: 0` 关闭时间驱动补充——两者都关即完全恢复旧「单路下载」行为；也可按规则级覆盖只对个别 docker 规则开启/关闭。
+- **完整 URL 通道**（`slow-download-url-targets`）另有自己的开关与体积门槛，关闭即恢复「web 整包缓冲回放」；它复用同一个合并器与同一套剪枝/对账（没有第二套实现），但续传响应要多过一道「声明总长必须一致」的校验（`validateURLResumeRange`），不一致的源会被剪枝并在 Warn 级留痕。
 
 ## 单飞（singleflight）与等待上限
 
-同一缓存 key 的并发未命中通过 singleflight 只回源一次，其余请求等待共享结果。大 blob 的流式回源可能持续几分钟，等待方最多等待 **10s**（内置常量）：超限的等待方自行走候选回源并同样参与写缓存——`cache.Set` 的临时文件 + rename 原子替换保证并发写缓存互不污染，读取方要么看到旧条目、要么看到完整新条目。完整 URL 目标（web）保持无限期等待（行为不变）。
+同一缓存 key 的并发未命中通过 singleflight 只回源一次，其余请求等待共享结果。大 blob 的流式回源可能持续几分钟，等待方最多等待 **10s**（内置常量）：超限的等待方自行走候选回源并同样参与写缓存——`cache.Set` 的临时文件 + rename 原子替换保证并发写缓存互不污染，读取方要么看到旧条目、要么看到完整新条目。完整 URL 目标（web）默认保持无限期等待；但启用 `slow-download-url-targets` 后，满足粗筛的 web GET 会走同一条流式回源管线（见「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」），其等待上限与 docker 路径目标一致为 10s（超限者自行回源，不会因等待而 502）。
 
 ## url-redirect 模板变量
 

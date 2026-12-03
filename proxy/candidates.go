@@ -219,13 +219,24 @@ func candidateFailureReason(err error, hardFail string) string {
 	return truncate(msg, 200)
 }
 
+// candidateTemplateAt 返回原始下标 idx 对应的候选模板原文（越界时返回空串）：
+// 候选列表与 eff.URLRedirect 理论上 1:1（ExpandCandidates 逐项展开），这里只做防御——
+// 异常构造（测试直驱 / 未来新增调用方）下绝不 panic。
+func candidateTemplateAt(eff config.Options, idx int) string {
+	if idx < 0 || idx >= len(eff.URLRedirect) {
+		return ""
+	}
+	return eff.URLRedirect[idx].Template
+}
+
 // recordUnreleasedPolls 给「本轮从未放行」的候选补记「未放行」条目：扫描在胜出 / 预算
 // 到期时结束，排在后面的候选一次都没打过上游，本来不会产生任何尝试记录——不补记的话
 // 面板上的条目数会少于配置的候选数，看起来像候选凭空消失（用户要求：每个候选都要列出来，
 // 未轮到的也要写清为什么没轮到）。
 //
-// released 为最后一轮已放行的 slot 数（调用方在 schedMu 下读取后传入），start 为本轮
-// round-robin 起始下标（slot -> 候选下标 = (start+slot) % n）。
+// released 为最后一轮已放行的 slot 数（调用方在 schedMu 下读取后传入），start 为
+// 「候选视图」的轮换起点（selectCandidate 传入已按放行顺序重排的视图，故恒为 0；
+// 保留该参数是为了让本函数与视图无关，单测可直接按 (start+slot)%n 校验映射）。
 func recordUnreleasedPolls(ctx context.Context, candidates []candidate, start, released int, cause *scanCancelCause) {
 	n := len(candidates)
 	why := cause.text()
@@ -243,16 +254,37 @@ func recordUnreleasedPolls(ctx context.Context, candidates []candidate, start, r
 // 结果（活体 body 由调用方负责 Close）。候选全败返回最后一个错误（供调用方拼装
 // fallback-direct / 路径目标无直连回退的既有错误语义）。
 //
-// 轮询起始下标沿用全局 rr 计数器（round-robin 语义不变，每个请求 +1）；
+// 放行顺序 = 全局 rr 计数器的轮换起点 叠加「候选实测速度评分 + 熔断状态」（见
+// candidatespeed.go 与下方 speedOrder）：有评分的健康候选按实测速率从高到低，同分按
+// round-robin 轮换，无评分（冷启动）保持 round-robin，熔断冷却中的排最后。
+// url-redirect-speed-aware=false 时退化为纯 round-robin（与旧版逐字节一致）。
 // 请求方法沿用入站方法（GET/HEAD），Range 透传与否由成功判据（probePassed）处理。
 //
 // target 为本次回源的目标原文：只用于按目标类型取候选扫描总预算（docker blob 放大，
 // 见 candidateScanBudgetFor）；非 blob 目标的总预算与旧版完全一致。
 func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff config.Options, target string) (*probeResult, error) {
 	n := len(candidates)
-	// //////////////////  轮询起始下标：第 1 次请求从 0 开始，之后逐次 +1  start  ////////
-	start := int(s.rr.Add(1)-1) % n
-	// //////////////////  轮询起始下标：第 1 次请求从 0 开始，之后逐次 +1  end  ////////
+	// //////////////////  放行顺序：round-robin 起点 + 实测速度排序  start  ////////////////////////
+	// startIdx 仍是全局 rr 计数器的轮换起点（第 1 次请求从 0 开始，之后逐次 +1）；
+	// speedOrder 把它与「候选速度评分 + 熔断状态」合成最终放行顺序（见 candidatespeed.go）：
+	//   - 有评分的健康候选按实测速率从高到低，评分相同再按本轮的 round-robin 位置轮换；
+	//   - 无评分（冷启动 / 样本不足 / 过 TTL）的候选保持 round-robin 顺序；
+	//   - 熔断冷却中的候选排最后（仍会放行尝试——路径目标无直连回退，不能直接删候选）。
+	// 关闭 url-redirect-speed-aware 时 speedOrder 返回的正是旧版 round-robin 顺序，
+	// 行为与旧版逐字节一致。
+	startIdx := int(s.rr.Add(1)-1) % n
+	order, orderDesc := s.speedOrder(candidates, eff, startIdx)
+	// 按 order 重排候选视图：视图内「槽位 slot == candidates[slot]」，放行从 0 递增，
+	// 原始下标统一用 order[slot] 回填（日志里的「模板下标」仍是配置里的原始下标）。
+	// eff.URLRedirect 保持原顺序，模板原文一律用 eff.URLRedirect[order[slot]] 取。
+	ordered := make([]candidate, n)
+	for slot, idx := range order {
+		ordered[slot] = candidates[idx]
+	}
+	candidates = ordered
+	start := 0
+	// //////////////////  放行顺序：round-robin 起点 + 实测速度排序  end  //////////////////////////
+
 	hasRange := r.Header.Get("Range") != ""
 	// 路径目标（registry API 语义）标志：探测判据与硬失败判定用——路径目标下上游回
 	// text/html 必为反爬/错误页，直接判失败并硬失败切下一候选（见 probePassed /
@@ -263,12 +295,19 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 	// 与旧版一致：按「本轮实际尝试顺序」输出每个候选的模板与展开后 URL，并给出本轮
 	// round-robin 起始下标（0 基，指向候选对象列表下标）。Info 级保证默认日志级别下可见。
 	details := make([]string, 0, n)
-	for i := range candidates {
-		idx := (start + i) % n // 该候选在候选对象列表中的原始下标
-		details = append(details, fmt.Sprintf("模板[%d] %s -> %s", idx, eff.URLRedirect[idx].Template, candidates[idx].url))
+	for slot := range candidates {
+		idx := order[slot] // 该候选在候选对象列表中的原始下标
+		details = append(details, fmt.Sprintf("模板[%d] %s -> %s", idx, candidateTemplateAt(eff, idx), candidates[slot].url))
 	}
-	s.log.Info("url-redirect 轮询展开", "start_index", start,
+	s.log.Info("url-redirect 轮询展开", "start_index", startIdx,
 		"count", n, "candidates", details)
+	// 多源选源顺序的可观测性（速度感知开启时才有内容）：一眼看出本轮按什么顺序放行、
+	// 每个候选当前评分/样本数/熔断状态，用来验证「评分是否真的选中了快源」。
+	if orderDesc != "" {
+		s.log.Info("url-redirect 候选选源顺序（速度评分从高到低；评分相同按轮询轮换；熔断排最后）",
+			"start_index", startIdx, "count", n, "order", orderDesc,
+			"min_samples", eff.URLRedirectSpeedMinSamples, "ttl", eff.URLRedirectSpeedTTL.String())
+	}
 	// //////////////////  轮询展开明细日志  end  ////////////////////////////////////////////////
 
 	itemTotalAttempts := 1 + max0(eff.URLRedirectItemErrorRetry)
@@ -305,9 +344,9 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 	// 探测结果（流结束后释放），失败/被取消时自行回收。
 	// roundNo 为轮次（1 基，值传递避免与主循环共享变量产生数据竞争）。
 	runCandidate := func(slot, roundNo int, ctx context.Context, cancel context.CancelFunc) {
-		idx := (start + slot) % n // 该候选在候选对象列表中的原始下标
-		cand := candidates[idx]   // 含该候选生效的 insecure-skip-verify
-		tpl := eff.URLRedirect[idx].Template
+		idx := order[slot]       // 该候选在候选对象列表中的原始下标（日志与模板取用）
+		cand := candidates[slot] // 视图内 slot 即候选（顺序已按速度评分重排）
+		tpl := candidateTemplateAt(eff, idx)
 		handOff := false // 胜出后取消权已移交给 probeResult
 		defer func() {
 			if !handOff {
@@ -345,6 +384,8 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 				"index", idx, "template", tpl, "candidate", cand.url)
 			record(logging.PollEntry{Host: hostOf(cand.url), Result: logging.PollResultFailed,
 				Reason: "自引用候选（展开后指向本次请求自身，回源会递归请求本代理），已跳过本节候选"})
+			// 自引用是配置错误（不是上游失败），不计入熔断统计——否则配错一条模板就会
+			// 让一个真实可用的镜像站被误熔断
 			done <- candidateOutcome{err: candLast, slot: slot}
 			return
 		}
@@ -384,6 +425,9 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 					"attempt", attempt, "attempt_total", itemTotalAttempts,
 					"index", idx, "template", tpl, "candidate", cand.url,
 					"cost", cost.String(), "err", err)
+				// 熔断状态机：真实失败累加连续失败计数（被取消的尝试已在上面 break，
+				// 不会走到这里——那不是源的错，不能计入熔断）
+				s.noteCandidateFailure(cand.url, eff)
 				if hard {
 					s.log.Warn("url-redirect 候选硬失败，跳过原地重试直接下一候选",
 						"round", roundNo, "round_total", totalRounds,
@@ -417,6 +461,8 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 					"attempt", attempt, "attempt_total", itemTotalAttempts,
 					"index", idx, "template", tpl, "candidate", cand.url,
 					"check", eff.SuccessCheck, "status", res.status, "body_bytes", len(res.first))
+				// 判据不过同样是该源的真实失败（软 404 / 反爬页 / 空 body），计入熔断计数
+				s.noteCandidateFailure(cand.url, eff)
 				pe := logging.PollEntry{Host: hostOf(cand.url), Status: strconv.Itoa(res.status),
 					Cost: cost.String(), Result: logging.PollResultFailed}
 				if hard {
@@ -445,6 +491,8 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 				"attempt", attempt, "attempt_total", itemTotalAttempts,
 				"index", idx, "template", tpl, "candidate", cand.url, "status", res.status,
 				"bytes", len(res.first), "cost", cost.String())
+			// 熔断状态机：任何成功立即清零连续失败计数并解除熔断（不用等冷却到期）
+			s.noteCandidateSuccess(cand.url, eff)
 			pollN := record(logging.PollEntry{OK: true, Host: hostOf(cand.url),
 				Status: strconv.Itoa(res.status), Cost: cost.String(),
 				Result: logging.PollResultSelected,
@@ -575,7 +623,8 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 			hedgeTimer = nil
 		}
 		// 先记「谁胜出」再取消其余候选：被取消者的面板原因要写清 #N 与胜出 host
-		cause.setWinner(winner.pollN, hostOf(candidates[(start+winner.slot)%n].url))
+		// 视图内 slot 即候选（start 恒 0），胜出 host 直接按下标取
+		cause.setWinner(winner.pollN, hostOf(candidates[winner.slot].url))
 		for slot, c := range cancels {
 			if c != nil && slot != winner.slot {
 				c()
