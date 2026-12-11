@@ -13,9 +13,14 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
+
+// chunkFailureRaceBackup 首分片竞速的**备源**失败：只剔除这个备份，绝不因此回退主源并发
+// （竞速多出来的是一路可选备份，它的失败不代表整体数据通路退化 → window=false）。
+var chunkFailureRaceBackup = chunkSourceFailure{reason: chunkSourceReasonReadFailure}
 
 // chunkRaceMinBytes 竞速判定门槛的下限：片内 5% 不足 64KB 时按 64KB（至少覆盖 guard 长度，
 // 避免备源胜出后还要为对账额外读一段）。
@@ -128,25 +133,31 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 			winner = &r
 			break
 		}
-		// 失败/未达门槛：如果是备源且显然是源的问题，立即剔除备源（主源继续）
+		// 失败/未达门槛：如果是备源且显然是源的问题，立即剔除备源（主源继续）。
+		// 备源失败只说明这个备份用不上，绝不因此回退主并发（window=false）。
 		if r.which == 1 && r.err != nil {
-			run.markSourceBad(backup, chunkSourceReasonReadFailure, r.err)
+			run.markSourceBad(backup, chunkFailureRaceBackup, r.err)
 		}
 	}
 	if winner == nil {
-		// 两路都没达到门槛：主路失败时按源失败处理（是否剔除/回退由 handle 决定）
+		// 两路都没达到门槛：主路失败时按源失败处理（是否剔除/回退由 handle 决定）。
+		// 这里的错误无法区分「建连失败」与「读中途失败」，按非窗口失败处理——绝不能因为
+		// 一次竞速没跑起来就当网络退化降并发。
 		run.detachTaskRes(task, mainStream.res)
 		mainStream.res.Close()
-		if !run.handleSourceTaskFailure(task, mainSrc, fmt.Errorf("首分片竞速两路均未达门槛"), false) {
+		if !run.handleSourceTaskFailure(task, mainSrc, fmt.Errorf("首分片竞速两路均未达门槛"), chunkFailureConnect) {
 			run.requeueTask(task)
 		}
 		return true
 	}
 
-	// 备源胜出：先做 guard 对账（前 64KB 必须与胜者同偏移一致），不一致则丢弃备源、等主路
+	// 备源胜出：先做 guard 对账（前 64KB 必须与胜者同偏移一致），不一致则丢弃备源、等主路。
+	// 对账前提：备源流的起点 = 该片起点（received==0）。received>0 时备源从片中部起跑，
+	// 拿它与「片起点 guard」比必然误判，因此直接跳过对账（内容一致性最终仍由 sha256 兜底）。
 	if winner.which == 1 {
+		_, _, received := run.taskSnapshot(task)
 		guard := run.taskGuard(task)
-		if len(guard) > 0 && !task.guardUnavailable && !guardMatches(task, winner.prefix) {
+		if received == 0 && len(guard) > 0 && !task.guardUnavailable && !guardMatches(task, winner.prefix) {
 			run.s.log.Warn("首分片竞速备源与胜者内容不一致，放弃备源并保留主源",
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 					"candidate", truncate(backup.cand.url, 300),
@@ -154,14 +165,16 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 					"guard_bytes", len(guard), "guard", "mismatch",
 					"reason", chunkSourceReasonGuardMismatch)...)
 			winner.stream.res.Close()
-			run.markSourceBad(backup, chunkSourceReasonGuardMismatch, errChunkGuardMismatch)
+			// 确认的内容不一致：计入窗口失败（与 fetchTask 的对账路径同一口径）
+			run.markSourceBad(backup, chunkFailureContent, errChunkGuardMismatch)
 			// 等主路结果；主路若也失败则按主源失败处理
 			mainRes := <-results
 			secondConsumed = true
 			if mainRes.err != nil || int64(len(mainRes.prefix)) < threshold {
 				run.detachTaskRes(task, mainStream.res)
 				mainStream.res.Close()
-				run.handleSourceTaskFailure(task, mainSrc, fmt.Errorf("首分片竞速主路失败: %v", mainRes.err), false)
+				run.handleSourceTaskFailure(task, mainSrc,
+					fmt.Errorf("首分片竞速主路失败: %v", mainRes.err), chunkFailureRead)
 				run.requeueTask(task)
 				return true
 			}
@@ -213,7 +226,15 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 		readErr = fmt.Errorf("首分片竞速胜出后未拉满（已收 %d/%d 字节）",
 			run.taskReceived(task), run.taskLength(task))
 	}
-	if run.handleSourceTaskFailure(task, chosenSrc, readErr, false) {
+	// 与源无关的终止/作废/让路：只能 requeue 或退出，绝不判源坏
+	if errors.Is(readErr, errChunkAborted) || errors.Is(readErr, errChunkAbandoned) {
+		return true
+	}
+	if errors.Is(readErr, errChunkYield) {
+		run.requeueTask(task)
+		return true
+	}
+	if run.handleSourceTaskFailure(task, chosenSrc, readErr, chunkFailureRead) {
 		return true
 	}
 	run.requeueTask(task)

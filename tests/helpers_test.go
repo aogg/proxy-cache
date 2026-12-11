@@ -34,6 +34,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,29 @@ const testHost = "registry.proxycache.test"
 
 // testMatchRe 命中 testHost 全部请求的规则 match 正则（对 BuildMatchStr 整串非锚定匹配）。
 const testMatchRe = `http://registry\.proxycache\.test/`
+
+// syncBuffer 并发安全的日志缓冲（测试夹具）。
+//
+// 为什么需要：slog 会从后台 goroutine 写入（预取、时间驱动多源补充、分片 lane、源池预探测），
+// 而测试主体同时用 env.logText()/dumpLogOnFail() 读同一份缓冲——裸 bytes.Buffer 的
+// String()/Write() 并发即构成数据竞争（实测基线 HEAD 上 `go test -race ./tests/` 就报
+// DATA RACE，属夹具问题，与生产代码并发无关）。读写都过同一把锁，-race 才有意义。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // ptrDuration / ptrBytes / ptrInt / ptrBool / ptrString 配置指针字段的小工具。
 func ptrDuration(d time.Duration) *config.Duration { v := config.Duration(d); return &v }
@@ -94,7 +118,7 @@ type testEnv struct {
 	t      *testing.T
 	srv    *proxy.Server
 	cfg    *config.Config
-	log    *bytes.Buffer
+	log    *syncBuffer
 	dir    string
 	caches *cache.Manager
 }
@@ -138,14 +162,14 @@ func newTestEnv(t *testing.T, mutate func(cfg *config.Config, rule *config.Domai
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("测试配置 Validate 失败: %v", err)
 	}
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	caches := cache.NewManager(context.Background())
 	srv, err := proxy.New(cfg, caches, logger)
 	if err != nil {
 		t.Fatalf("proxy.New 失败: %v", err)
 	}
-	env := &testEnv{t: t, srv: srv, cfg: cfg, log: &logBuf, dir: dir, caches: caches}
+	env := &testEnv{t: t, srv: srv, cfg: cfg, log: logBuf, dir: dir, caches: caches}
 	t.Cleanup(func() { env.dumpLogOnFail() })
 	return env
 }

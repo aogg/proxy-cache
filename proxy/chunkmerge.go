@@ -576,6 +576,43 @@ func (run *chunkDownloadRun) laneLimitLocked() int {
 	return limit
 }
 
+// clampLanesLocked 把「期望路数」收窄到当前真实容量 min(max-concurrency, 可用源数 ×
+// per-source)，run.mu 下调用。
+//
+// 为什么单独抽出来：容量上限必须在**所有**路径生效——源被剔除时立即收缩（markSourceBadLocked）、
+// 自适应窗口结算时（settleWindow）、补 lane 时（ensureLanesLocked）。实测暴露过只靠
+// 「下一次窗口结算/挤路时顺手钳制」的漏洞：日志出现 lanes=6 而 usable_sources=2、
+// per-source=1，真实容量只有 2。这里把 desired 与自适应控制器的 lanes/maxLanes/minLanes
+// 一起钳住，任何路径都不再可能超过容量。
+func (run *chunkDownloadRun) clampLanesLocked() {
+	limit := run.laneLimitLocked()
+	if run.desired > limit {
+		run.desired = limit
+	}
+	if run.desired < 1 {
+		run.desired = 1
+	}
+	a := run.adaptive
+	if a == nil {
+		return
+	}
+	if a.lanes > limit {
+		a.lanes = limit
+	}
+	if a.maxLanes > limit {
+		a.maxLanes = limit
+	}
+	if a.minLanes > limit {
+		a.minLanes = limit
+	}
+	if a.lanes < 1 {
+		a.lanes = 1
+	}
+	if a.minLanes < 1 {
+		a.minLanes = 1
+	}
+}
+
 // ensureLanesLocked 按 desired 补齐 lane（run.mu 下调用；spawn 出的协程会先等锁）。
 //
 // lane 数量上限 = min(desired, 源池容量, 剩余可领取的任务数)；已无任务时不补。
@@ -584,13 +621,7 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 	if run.aborted || run.completedLocked() {
 		return
 	}
-	limit := run.laneLimitLocked()
-	if run.desired > limit {
-		run.desired = limit
-	}
-	if run.adaptive != nil && run.adaptive.lanes > limit {
-		run.adaptive.lanes = limit
-	}
+	run.clampLanesLocked()
 	for run.active < run.desired {
 		if !run.hasTaskLocked() {
 			return
@@ -625,13 +656,25 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 	}
 }
 
-// hasTaskLocked 是否还有可领取的任务（重新排队的优先）。
+// hasTaskLocked 是否还有可领取的任务（重新排队的优先；已作废的片不再算任务）。
 func (run *chunkDownloadRun) hasTaskLocked() bool {
-	return len(run.requeued) > 0 || run.assign < len(run.tasks)
+	for _, t := range run.requeued {
+		if !t.abandoned && t.state != chunkTaskDone {
+			return true
+		}
+	}
+	for i := run.assign; i < len(run.tasks); i++ {
+		t := run.tasks[i]
+		if !t.abandoned && t.state != chunkTaskDone {
+			return true
+		}
+	}
+	return false
 }
 
 // popTaskLocked 领取下一个任务：重新排队的片里优先取**起始偏移最小**的（尽量先补上游标
 // 所在的片，避免后片占着 lane/缓冲把前片饿死）；没有重新排队才按任务计划顺序领取。
+// 已作废的片（回退胜者单流后的其余片）一律跳过——绝不为它们再发 Range 请求。
 func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
 	if len(run.requeued) > 0 {
 		best := -1
@@ -651,13 +694,16 @@ func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
 		}
 		run.requeued = run.requeued[:0]
 	}
-	if run.assign >= len(run.tasks) {
-		return nil
+	for run.assign < len(run.tasks) {
+		task := run.tasks[run.assign]
+		run.assign++
+		if task.abandoned || task.state == chunkTaskDone {
+			continue
+		}
+		task.owned = true
+		return task
 	}
-	task := run.tasks[run.assign]
-	run.assign++
-	task.owned = true
-	return task
+	return nil
 }
 
 // cursorNeedsLaneLocked 游标所在的片是否「还没人拉」：用于后片 lane 主动让路。
@@ -711,6 +757,11 @@ func (run *chunkDownloadRun) liveLanes() int {
 func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, progress func(now time.Time, live int)) error {
 	// 客户端断开判定：合并循环（含 takeBlock 的等待）与写失败判定共用同一个来源
 	run.clientGone = clientGone
+	// 源池预探测（chunkprobe.go）：commit 之后异步并行跑一次「每源 64KB Range」，探测
+	// 失败的源直接剔除不进源池——自适应窗口看到的从一开始就是干净的好源集合。它绝不
+	// 阻塞首片出数（0 号片仍接管胜者既有连接），退出时等 goroutine 收手（内部先 cancel）。
+	stopProbe := run.startSourcePreprobe()
+	defer stopProbe()
 	// 启动初始 lane 集合（lane 0 用胜者既有连接）
 	run.ensureLanes()
 	ticker := time.NewTicker(chunkMergeTick)
@@ -813,24 +864,30 @@ func (run *chunkDownloadRun) settleWindow(now time.Time, logIt bool) {
 	before := run.adaptive.lanes
 	dec := run.adaptive.observe(bytes, elapsed, failures)
 	run.desired = run.adaptive.lanes
-	if limit := run.laneLimitLocked(); run.desired > limit {
-		// 源被剔除后容量收缩：自适应即使想加路也不能超过「可用源数 × 单源上限」
-		run.desired = limit
-		run.adaptive.lanes = limit
-	}
+	// 容量上限在窗口结算路径同样生效：源被剔除后自适应即使想加路也不能超过
+	// 「可用源数 × 单源上限」（desired 与自适应 lanes/maxLanes 一起钳制）
+	run.clampLanesLocked()
 	after := run.desired
+	maxLanes := run.adaptive.maxLanes
+	usable, capacity := 0, 0
+	if run.pool != nil {
+		usable = run.pool.usableLocked()
+		capacity = run.pool.capacityLocked()
+	}
 	run.mu.Unlock()
 	if !logIt {
 		return
 	}
 	// 决策日志统一在这里输出（含窗口字节、窗口速率、增益、失败数与路数变化），便于运维
-	// 回答「为什么只有 2 路 / 为什么停了」。
+	// 回答「为什么只有 2 路 / 为什么停了」。usable_sources/per_source/capacity 一并输出：
+	// 只看 lanes 看不出「容量本来就只有 2」，这是实测排障时踩过的坑。
 	run.s.log.Info("真分片下载自适应并发决策",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 			"candidate", truncate(run.cand.url, 300),
 			"reason", dec.reason,
 			"lanes", after, "concurrency", before,
-			"max_concurrency", run.adaptive.maxLanes,
+			"max_concurrency", maxLanes,
+			"usable_sources", usable, "per_source", run.perSource, "capacity", capacity,
 			"window_bytes", bytes,
 			"window_speed", humanBytesPerSec(bytes, elapsed),
 			"gain", fmt.Sprintf("%.3f", dec.gain),

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func TestPrefetchMaxLayerLastNotStarved(t *testing.T) {
 	l1, l2, l3, cfgD := digestOf(layer1), digestOf(layer2), digestOf(layer3), digestOf(cfgBlob)
 
 	blobs := map[string][]byte{l1: layer1, l2: layer2, l3: layer3, cfgD: cfgBlob}
-	var slowHits, otherHits int
+	var slowHits, otherHits atomic.Int64
 	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/manifests/"):
@@ -49,7 +50,7 @@ func TestPrefetchMaxLayerLastNotStarved(t *testing.T) {
 					`{"mediaType":"application/vnd.docker.image.rootfs.diff.tar.gzip","size":%d,"digest":"%s"}]}`,
 				len(cfgBlob), cfgD, len(layer1), l1, len(layer2), l2, len(layer3), l3)))
 		case hasSuffixPath(r.URL.Path, "/blobs/"+l1):
-			slowHits++
+			slowHits.Add(1)
 			// layer1 慢速供数：6 块 × 16KB，400ms/块 ≈2.4s（预取的 flight 合并等待窗口）
 			w.Header().Set("Content-Length", itoa(len(layer1)))
 			w.WriteHeader(http.StatusOK)
@@ -68,7 +69,7 @@ func TestPrefetchMaxLayerLastNotStarved(t *testing.T) {
 				time.Sleep(400 * time.Millisecond)
 			}
 		default:
-			otherHits++
+			otherHits.Add(1)
 			for digest, body := range blobs {
 				if hasSuffixPath(r.URL.Path, "/blobs/"+digest) {
 					w.Header().Set("Content-Length", itoa(len(body)))
@@ -89,7 +90,7 @@ func TestPrefetchMaxLayerLastNotStarved(t *testing.T) {
 	// 1. 客户端先占用 layer1（慢速下载在途，flight 执行方注册）
 	cw := &countingWriter{ResponseWriter: httpRecorder()}
 	done := env.serveWithWriter(http.MethodGet, blobPath(l1), nil, cw)
-	waitFor(t, 5*time.Second, "客户端 layer1 请求到达上游", func() bool { return slowHits >= 1 })
+	waitFor(t, 5*time.Second, "客户端 layer1 请求到达上游", func() bool { return slowHits.Load() >= 1 })
 
 	// 2. 按 digest 取 manifest（可缓存）→ 触发预取：[config, layer1(合并等待), layer2, layer3]
 	manifestDigest := digestOf([]byte("manifest-by-digest")) // digest 形态即可，内容不校验
@@ -120,11 +121,11 @@ func TestPrefetchMaxLayerLastNotStarved(t *testing.T) {
 	assertEntryBody(t, env, "v2/app/prefetch/blobs/"+l2, layer2)
 	assertEntryBody(t, env, "v2/app/prefetch/blobs/"+cfgD, cfgBlob)
 	// 上游仅各一路下载：layer1 客户端 1 次（预取合并），layer2/layer3 预取各 1 次
-	if slowHits != 1 {
-		t.Errorf("layer1 应只有客户端那 1 路下载（预取合并不重复拉），实际 %d", slowHits)
+	if slowHits.Load() != 1 {
+		t.Errorf("layer1 应只有客户端那 1 路下载（预取合并不重复拉），实际 %d", slowHits.Load())
 	}
-	if otherHits < 3 {
-		t.Errorf("config/layer2/layer3 应各被预取 1 次（共≥3），实际 %d", otherHits)
+	if otherHits.Load() < 3 {
+		t.Errorf("config/layer2/layer3 应各被预取 1 次（共≥3），实际 %d", otherHits.Load())
 	}
 	log := env.logText()
 	if n := countLines(log, "预取合并客户端在途回源完成"); n < 1 {

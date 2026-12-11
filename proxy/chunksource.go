@@ -45,8 +45,48 @@ const (
 	chunkSourceReasonHTMLPage = "html_page"
 	// chunkSourceReasonReadFailure 连续读失败 / 中途 EOF / 超时（软失败累计达阈值）。
 	chunkSourceReasonReadFailure = "read_failure"
+	// chunkSourceReasonConnectFailure 建连/取响应头阶段失败（DNS 解析失败 / 连接被拒 /
+	// TLS 握手失败 / 代理不可达 / 预探测超时）：该源在当前网络下根本连不上，属于「该源
+	// 不能承担分片」，不是「当前网络整体退化」，不计入自适应窗口失败。
+	chunkSourceReasonConnectFailure = "connect_failure"
 	// chunkSourceReasonBreaker 候选速度熔断冷却中（构建源池时排除）。
 	chunkSourceReasonBreaker = "breaker_cooldown"
+)
+
+// chunkSourceFailure 一次源失败对「源池」与「自适应窗口」的影响分类。
+//
+// 这是实测暴露的核心区分：源的能力问题（忽略 Range / 401 / 403 / 525 / HTML 反爬 /
+// DNS 或建连失败）只说明「该源不能承担分片」，**不是**「当前网络退化」——绝不能让它们
+// 触发自适应并发回退（实测：开头连剔 7 个坏源把 8 路一路砸到 2 路，而当时真实可用容量
+// 是 3 路）。只有真正的数据通路故障（读中途失败 / 超时 / 提前 EOF）与**确认的**跨源
+// 内容不一致才计入窗口失败。
+type chunkSourceFailure struct {
+	// reason 剔除该源时写进日志的 reason 枚举（chunkSourceReason*）。
+	reason string
+	// immediate true = 立即剔除该源（能力问题 / 内容不一致）；false = 连续软失败累计到
+	// chunkSourceFailureLimit 才剔除。
+	immediate bool
+	// window true = 计入自适应窗口失败（只有数据通路退化才允许置 true）。
+	window bool
+}
+
+// 预置的失败分类：调用点按语义挑一个，不要手写字段——避免把「源能力问题」误记成
+// 「窗口失败」而回退并发（这是本次修复的核心不变量）。
+var (
+	// chunkFailureRangeUnsupported 该源忽略 Range（对 Range 请求回 200）：立即剔除，不计窗口。
+	chunkFailureRangeUnsupported = chunkSourceFailure{reason: chunkSourceReasonRangeUnsupported, immediate: true}
+	// chunkFailureBadRange 非 206 / 401 / 403 / 525 / Content-Range 不合法：立即剔除，不计窗口。
+	chunkFailureBadRange = chunkSourceFailure{reason: chunkSourceReasonBadRange, immediate: true}
+	// chunkFailureHTML 返回 text/html 反爬/错误页：立即剔除，不计窗口。
+	chunkFailureHTML = chunkSourceFailure{reason: chunkSourceReasonHTMLPage, immediate: true}
+	// chunkFailureConnect 建连 / 取响应头阶段失败（DNS / 连接 / TLS / 代理）：软失败，
+	// 不计窗口（实测 dockerpull.cn DNS 失败、docker.m.daocloud.io 403 都是「源不可用」）。
+	chunkFailureConnect = chunkSourceFailure{reason: chunkSourceReasonConnectFailure}
+	// chunkFailureContent 确认的跨源内容不一致：立即剔除并计入窗口（数据面异常值得降一路，
+	// 但只有 errors.Is(gerr, errChunkGuardMismatch) 才允许用本分类）。
+	chunkFailureContent = chunkSourceFailure{reason: chunkSourceReasonGuardMismatch, immediate: true, window: true}
+	// chunkFailureRead 已开始收数后的读中途失败 / 超时 / 提前 EOF：软失败 + 计窗口。
+	chunkFailureRead = chunkSourceFailure{reason: chunkSourceReasonReadFailure, window: true}
 )
 
 // chunkSource 一个可承担分片的源（multi 模式下是某个候选；winner 模式下只有胜者源）。
@@ -67,6 +107,9 @@ type chunkSource struct {
 	// rangeUnsupported 该源已被证实不支持 Range（200）；winner 源的既有连接仍可用于
 	// 回退单流，但不能再承担 Range 分片。
 	rangeUnsupported bool
+	// probing 该源正在被源池预探测（chunkprobe.go）：占用期内不分配给分片 lane，
+	// 避免 64KB 探测与分片请求同时压在同一个镜像源上（run.mu 保护）。
+	probing bool
 }
 
 // chunkSourcePool 多源分片的源选择器（run.mu 保护：与 lane 计数同锁）。
@@ -79,6 +122,10 @@ type chunkSourcePool struct {
 	perSource int
 	// winnerOnly winner 模式：只使用胜者源，且不限制同一源的并发（保持现有行为）。
 	winnerOnly bool
+	// probeUntil 预探测占用期的截止时刻（零值 = 没有探测占用）：在此之前的探测中源不
+	// 分配给分片 lane；到点后即使探测还没结束也恢复可分配——绝不让一个卡住的探测把
+	// 并发爬坡拖住（见 chunkprobe.go）。
+	probeUntil time.Time
 	// 说明：所有方法都以 “Locked” 结尾，调用方必须持有 run.mu。
 }
 
@@ -124,6 +171,7 @@ func (p *chunkSourcePool) pickLocked() *chunkSource {
 		return nil
 	}
 	n := len(p.sources)
+	now := time.Now()
 	for i := 0; i < n; i++ {
 		idx := (p.rr + i) % n
 		s := p.sources[idx]
@@ -136,6 +184,10 @@ func (p *chunkSourcePool) pickLocked() *chunkSource {
 			}
 			p.rr = (idx + 1) % n
 			return s
+		}
+		// 预探测占用期内的源暂不分配（到点即恢复，绝不无限期阻塞分片 lane）
+		if s.probing && now.Before(p.probeUntil) {
+			continue
 		}
 		if s.active >= p.perSource {
 			continue
@@ -207,18 +259,31 @@ func buildChunkSources(s *Server, candidates []candidate, winner candidate, eff 
 	return out
 }
 
-// markSourceBadLocked 把源标记为不可用并累计一次窗口失败（run.mu 下调用）。
+// markSourceBadLocked 把源标记为不可用（run.mu 下调用）。
+//
+// window=true 才累计一次自适应窗口失败——**只有数据通路退化**（读中途失败/超时/EOF、
+// 确认的跨源内容不一致）才允许置 true；源能力问题（忽略 Range / 401 / 403 / 525 / HTML /
+// DNS 或建连失败）绝不累计（实测：开头连剔 7 个坏源把并发从 8 砸到 2，而真实可用容量是 3）。
+//
+// 源被剔除后立即把期望路数收窄到新的「可用源数 × 单源上限」（clampLanesLocked），
+// 不等下一次窗口结算——任何时刻都不允许出现 lanes=6 而可用容量只有 2 的状态。
+//
 // 返回 true = 本次是首次剔除（调用方据此决定是否输出日志）。
-func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string) bool {
+func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string, window bool) bool {
 	if src == nil || src.removed {
 		return false
 	}
 	src.removed = true
+	src.probing = false
 	src.removeReason = reason
 	if reason == chunkSourceReasonRangeUnsupported {
 		src.rangeUnsupported = true
 	}
-	run.windowFailures++
+	if window {
+		run.windowFailures++
+	}
+	// 容量收缩立即生效（desired / 自适应路数一起钳制）
+	run.clampLanesLocked()
 	// 可用源全部剔除：置回退标记，由合并循环立即回退胜者单流（已发字节不回退）
 	if run.pool != nil && run.pool.usableLocked() == 0 && !run.fallbackActive {
 		run.needFallback = true
@@ -227,17 +292,49 @@ func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string
 	return true
 }
 
-// markSourceBad 加锁版 markSourceBad + 日志（reason 枚举、候选、剩余可用源数）。
-func (run *chunkDownloadRun) markSourceBad(src *chunkSource, reason string, cause error) {
+// markSourceBad 加锁版 markSourceBad + 日志（reason 枚举、候选、剩余可用源数、
+// 是否计入窗口失败）。
+func (run *chunkDownloadRun) markSourceBad(src *chunkSource, kind chunkSourceFailure, cause error) {
 	if src == nil {
 		return
 	}
 	run.mu.Lock()
-	first := run.markSourceBadLocked(src, reason)
-	usable := 0
+	first := run.markSourceBadLocked(src, kind.reason, kind.window)
+	usable, desired := 0, 0
 	if run.pool != nil {
 		usable = run.pool.usableLocked()
 	}
+	desired = run.desired
+	run.mu.Unlock()
+	if !first {
+		return
+	}
+	args := run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+		"candidate", truncate(src.cand.url, 300), "reason", kind.reason,
+		"usable_sources", usable, "per_source", run.perSource,
+		"lanes", desired, "window_failure", kind.window,
+		"mode", run.sourcesMode)
+	if cause != nil {
+		args = append(args, "err", cause)
+	}
+	run.s.log.Warn("多源分片剔除一个源（其余分片改由其它源续拉，绝不因单源坏而整体回退）", args...)
+	run.broadcast()
+}
+
+// markSourceBadPreprobe 预探测判定该源不可用时的剔除 + 日志（chunkprobe.go）：
+// 与运行期剔除同一套语义（立即收缩容量、绝不整体回退），但预探测永远不计窗口失败
+// （它本来就是「筛掉不能承担分片的源」，不是网络退化的证据）。
+func (run *chunkDownloadRun) markSourceBadPreprobe(src *chunkSource, reason string, cause error) {
+	if src == nil {
+		return
+	}
+	run.mu.Lock()
+	first := run.markSourceBadLocked(src, reason, false)
+	usable, desired := 0, 0
+	if run.pool != nil {
+		usable = run.pool.usableLocked()
+	}
+	desired = run.desired
 	run.mu.Unlock()
 	if !first {
 		return
@@ -245,11 +342,12 @@ func (run *chunkDownloadRun) markSourceBad(src *chunkSource, reason string, caus
 	args := run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 		"candidate", truncate(src.cand.url, 300), "reason", reason,
 		"usable_sources", usable, "per_source", run.perSource,
+		"lanes", desired, "window_failure", false,
 		"mode", run.sourcesMode)
 	if cause != nil {
 		args = append(args, "err", cause)
 	}
-	run.s.log.Warn("多源分片剔除一个源（其余分片改由其它源续拉，绝不因单源坏而整体回退）", args...)
+	run.s.log.Warn("多源分片预探测剔除不可用源（不进入源池，不计入自适应窗口失败）", args...)
 	run.broadcast()
 }
 
@@ -260,9 +358,10 @@ func (run *chunkDownloadRun) noteSourceDeliveredLocked(src *chunkSource) {
 	}
 }
 
-// failSourceSoft 记录一次软失败（读失败/超时/中途 EOF）：达到阈值即剔除该源。
+// failSourceSoft 记录一次软失败（读失败/超时/中途 EOF/建连失败）：达到阈值即剔除该源，
+// 剔除原因与「是否计入窗口失败」由 kind 决定（见 chunkSourceFailure）。
 // 返回 true = 已剔除。
-func (run *chunkDownloadRun) failSourceSoft(src *chunkSource, cause error) bool {
+func (run *chunkDownloadRun) failSourceSoft(src *chunkSource, kind chunkSourceFailure, cause error) bool {
 	if src == nil {
 		return false
 	}
@@ -275,7 +374,7 @@ func (run *chunkDownloadRun) failSourceSoft(src *chunkSource, cause error) bool 
 	reached := src.failures >= chunkSourceFailureLimit
 	run.mu.Unlock()
 	if reached {
-		run.markSourceBad(src, chunkSourceReasonReadFailure, cause)
+		run.markSourceBad(src, kind, cause)
 	}
 	return reached
 }

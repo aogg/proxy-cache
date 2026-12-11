@@ -165,8 +165,9 @@ func TestChunkMultiSourceLaneCapacity(t *testing.T) {
 	if got := len(run.tasks); got != 4 {
 		t.Fatalf("12MB/3MB 应有 4 个分片任务，得到 %d", got)
 	}
-	// 剔除一个源：容量降为 1，ensureLanes 应把 desired/自适应路数收敛到 1
-	run.markSourceBad(run.sources[1], chunkSourceReasonReadFailure, nil)
+	// 剔除一个源：容量降为 1，路数应立刻收敛到 1（markSourceBadLocked 内就已钳制，
+	// 不必等 ensureLanes；ensureLanes 只是再确认一次）
+	run.markSourceBad(run.sources[1], chunkFailureRead, nil)
 	run.ensureLanes()
 	run.mu.Lock()
 	desired, lanes := run.desired, run.adaptive.lanes
@@ -387,7 +388,9 @@ func TestChunkMultiSourceRangeUnsupportedSwitch(t *testing.T) {
 	if !strings.Contains(log, "reason=range_unsupported") {
 		t.Errorf("应记录被剔除源的 reason=range_unsupported:\n%s", log)
 	}
-	if !strings.Contains(log, "多源分片剔除一个源") {
+	// 可能由「源池预探测」抢先把该源筛掉（chunkprobe.go），也可能是分片 lane 撞上后剔除；
+	// 两种路径都必须留下「剔除」日志（文案分别是「预探测剔除不可用源」「剔除一个源」）。
+	if !strings.Contains(log, "剔除") {
 		t.Errorf("应记录源被剔除:\n%s", log)
 	}
 }

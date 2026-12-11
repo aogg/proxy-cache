@@ -545,7 +545,9 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			if errors.Is(err, errChunkAborted) {
 				return
 			}
-			if run.handleSourceTaskFailure(task, src, err, false) {
+			// 建连/取响应头阶段失败（DNS / 连接 / TLS / 代理）：该源不能承担分片，
+			// 但**不是**当前网络退化的证据，绝不计入自适应窗口失败
+			if run.handleSourceTaskFailure(task, src, err, chunkFailureConnect) {
 				return
 			}
 			if !run.backoff(attempt) {
@@ -561,7 +563,8 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				run.detachTaskRes(task, stream.res)
 				stream.res.Close()
 				run.handleSourceTaskFailure(task, src,
-					fmt.Errorf("分片源返回 HTML 页（content-type=%s）", stream.res.header.Get("Content-Type")), true)
+					fmt.Errorf("分片源返回 HTML 页（content-type=%s）", stream.res.header.Get("Content-Type")),
+					chunkFailureHTML)
 				return
 			}
 			// 区间完整性校验：必须 206，且 Content-Range 起点/终点/总长与请求完全一致。
@@ -576,7 +579,8 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 					run.handleRangeIgnored(task, src, verr)
 					return
 				}
-				run.handleSourceTaskFailure(task, src, verr, true)
+				// 401/403/525 / 非法 Content-Range：源能力问题，立即剔除但不降并发
+				run.handleSourceTaskFailure(task, src, verr, chunkFailureBadRange)
 				return
 			}
 			// 跨源内容对账：非胜者源拉取的该片前 64KB 必须与胜者同偏移字节逐字节一致
@@ -586,14 +590,29 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 					if gerr := run.feedGuardPrefix(task, stream, guard); gerr != nil {
 						run.detachTaskRes(task, stream.res)
 						stream.res.Close()
-						run.s.log.Warn("多源分片跨源对账不一致，判该源坏并换源重拉该片",
-							run.labels.attrs(run.logSource, "rule", run.eff.Rule,
-								"candidate", truncate(src.cand.url, 300),
-								"shard", task.index, "range_start", task.start,
-								"guard_bytes", len(guard), "guard", "mismatch",
-								"reason", chunkSourceReasonGuardMismatch, "err", gerr)...)
-						run.handleSourceTaskFailure(task, src, gerr, true)
-						return
+						kind, sourceFault := guardErrorVerdict(gerr)
+						if !sourceFault {
+							// 任务被并发作废 / 本流已终止：与源无关，只能换源重拉或退出，
+							// **绝不能**判源坏（实测误判：err=分片已作废 却按 guard_mismatch
+							// 剔除 kspeeder，而它与胜者同偏移 64KB 的 sha256 完全一致）
+							run.requeueTask(task)
+							return
+						}
+						if errors.Is(gerr, errChunkGuardMismatch) {
+							run.s.log.Warn("多源分片跨源对账不一致，判该源坏并换源重拉该片",
+								run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+									"candidate", truncate(src.cand.url, 300),
+									"shard", task.index, "range_start", task.start,
+									"guard_bytes", len(guard), "guard", "mismatch",
+									"reason", chunkSourceReasonGuardMismatch, "err", gerr)...)
+						}
+						if run.handleSourceTaskFailure(task, src, gerr, kind) {
+							return
+						}
+						if !run.backoff(attempt) {
+							return
+						}
+						continue
 					}
 					if run.taskReceived(task) >= run.taskLength(task) {
 						run.detachTaskRes(task, stream.res)
@@ -612,8 +631,9 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				run.finishTask(task, src)
 				return
 			}
+			// 已开始收数后提前 EOF：属数据通路故障，计入窗口失败
 			if run.handleSourceTaskFailure(task, src, fmt.Errorf("分片 [%d-%d] 响应体提前结束（已收 %d/%d 字节）",
-				start, end, run.taskReceived(task), run.taskLength(task)), false) {
+				start, end, run.taskReceived(task), run.taskLength(task)), chunkFailureRead) {
 				return
 			}
 			if !run.backoff(attempt) {
@@ -639,7 +659,7 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			run.requeueTask(task)
 			return
 		}
-		if run.handleSourceTaskFailure(task, src, readErr, false) {
+		if run.handleSourceTaskFailure(task, src, readErr, chunkFailureRead) {
 			return
 		}
 		if !run.backoff(attempt) {
@@ -659,14 +679,17 @@ func (run *chunkDownloadRun) finishTask(task *chunkTask, src *chunkSource) {
 	run.mu.Unlock()
 }
 
-// handleSourceTaskFailure 记录一次分片失败并决定「换源还是重试」：
-//   - immediate=true（200 / 非法 Content-Range / HTML / guard 不一致）：立即剔除该源、
-//     本片重新排队给其它源；
-//   - immediate=false（网络/读失败/超时/提前 EOF）：累计该源连续失败，达到阈值才剔除；
-//     未达阈值返回 false 让调用方退避后原源重试。
+// handleSourceTaskFailure 记录一次分片失败并决定「换源还是重试」，失败性质由 kind 区分
+// （见 chunkSourceFailure）：
+//   - kind.immediate=true（200 / 非法 Content-Range / HTML / 确认的 guard 不一致）：立即
+//     剔除该源、本片重新排队给其它源；
+//   - kind.immediate=false（建连失败 / 读失败 / 超时 / 提前 EOF）：累计该源连续失败，
+//     达到阈值才剔除；未达阈值返回 false 让调用方退避后原源重试；
+//   - kind.window 决定是否计入自适应窗口失败——**只有数据通路退化**（读中途失败 / 超时 /
+//     EOF / 确认的内容不一致）才计数，源能力问题（401/403/525/HTML/DNS）绝不回退并发。
 //
 // 返回 true = 该源已被剔除且本片已重新排队（调用方必须立即 return，不再重试该源）。
-func (run *chunkDownloadRun) handleSourceTaskFailure(task *chunkTask, src *chunkSource, err error, immediate bool) bool {
+func (run *chunkDownloadRun) handleSourceTaskFailure(task *chunkTask, src *chunkSource, err error, kind chunkSourceFailure) bool {
 	// 已回退胜者单流后，唯一还活着的分片就是「胜者单流 / 追加的尾片」——它再失败就没有
 	// 任何源能续上（已发字节不回退），只能按「commit 后失败」终止本流。
 	run.mu.Lock()
@@ -677,37 +700,79 @@ func (run *chunkDownloadRun) handleSourceTaskFailure(task *chunkTask, src *chunk
 		run.fail(err)
 		return true
 	}
-	if immediate {
-		if err != nil && errors.Is(err, errChunkGuardMismatch) {
-			run.markSourceBad(src, chunkSourceReasonGuardMismatch, err)
-		} else if err != nil && strings.Contains(err.Error(), "HTML") {
-			run.markSourceBad(src, chunkSourceReasonHTMLPage, err)
-		} else {
-			run.markSourceBad(src, chunkSourceReasonBadRange, err)
-		}
+	if kind.immediate {
+		run.markSourceBad(src, kind, err)
 		run.requeueTask(task)
 		return true
 	}
-	if run.failSourceSoft(src, err) {
+	if run.failSourceSoft(src, kind, err) {
 		run.requeueTask(task)
 		return true
 	}
-	// 未达阈值：记一次任务级失败（窗口失败计数 +1，供自适应回退一路），原源退避重试
+	// 未达阈值：记一次任务级失败（只有数据通路失败才计入窗口，供自适应回退一路），
+	// 原源退避重试
 	run.mu.Lock()
-	run.windowFailures++
+	if kind.window {
+		run.windowFailures++
+	}
 	task.attempts++
 	run.cond.Broadcast()
 	run.mu.Unlock()
 	return false
 }
 
+// guardErrorVerdict 把 feedGuardPrefix 的返回错误分类：
+//   - sourceFault=false：与源无关（该片已被并发作废 / 本流已终止 / 客户端断开），调用方
+//     只能 requeue 或退出，**绝不允许**剔除源——这正是实测暴露的 guard 误判（作废任务被
+//     当成内容不一致，把内容完全正确的 kspeeder 源剔除）；
+//   - sourceFault=true：确实是该源的问题（确认的内容不一致 / 对账前缀读取失败）。
+func guardErrorVerdict(err error) (kind chunkSourceFailure, sourceFault bool) {
+	switch {
+	case err == nil:
+		return chunkSourceFailure{}, false
+	case errors.Is(err, errChunkGuardMismatch):
+		return chunkFailureContent, true
+	case errors.Is(err, errChunkAbandoned), errors.Is(err, errChunkAborted):
+		return chunkSourceFailure{}, false
+	default:
+		return chunkFailureRead, true
+	}
+}
+
+// guardScopeError 对账前的范围检查（决定「能不能拿这段字节去比」）：
+//   - 本流已终止 → errChunkAborted；
+//   - 该片已被并发作废 → errChunkAbandoned；
+//   - nil = 可以继续对账。
+//
+// 必须先检查再读、读完再检查一次：长读期间回退单流会把其余片全部作废，此时读到的字节
+// 既不该拿来比、更不该据此判源坏。
+func (run *chunkDownloadRun) guardScopeError(task *chunkTask) error {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.aborted {
+		return errChunkAborted
+	}
+	if task == nil || task.abandoned {
+		return errChunkAbandoned
+	}
+	return nil
+}
+
 // feedGuardPrefix 从该源流里读出「该片前 64KB」并与胜者 guard 逐字节比较：
 // 一致才把这段字节写入分片缓冲；不一致返回 errChunkGuardMismatch（调用方判源坏、换源）。
 // 读出的前缀若超过 guard 长度（探测首块较大），剩余部分保留在 stream.first 供 readTask 续读。
+//
+// 对齐前提（调用方保证）：只有 received==0 时才调用，且该次 Range 请求的起点 = 该片
+// 起点（fetchTask 里 offset = start + received = start），因此本函数读到的正是
+// [task.start, task.start+len(guard)) —— 与 taskGuard 取的「胜者同偏移 guard」逐字节同源。
+// 一旦这个前提被破坏（received>0）就不做对账（绝不拿不同偏移的字节乱比）。
 func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStream, guard []byte) error {
 	need := len(guard)
 	if need == 0 {
 		return nil
+	}
+	if err := run.guardScopeError(task); err != nil {
+		return err
 	}
 	prefix := make([]byte, 0, need)
 	if len(stream.first) > 0 {
@@ -734,19 +799,34 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 				if len(prefix) >= need {
 					break
 				}
+				// 读取失败先分辨「是不是我们自己中止/作废」：那与源无关
+				if err := run.guardScopeError(task); err != nil {
+					return err
+				}
 				return fmt.Errorf("分片 [%d-%d] 对账前缀读取失败（已收 %d/%d 字节）: %w",
 					task.start, task.end, len(prefix), need, rerr)
 			}
 		}
 	}
 	if len(prefix) < need {
+		if err := run.guardScopeError(task); err != nil {
+			return err
+		}
 		return fmt.Errorf("分片 [%d-%d] 对账前缀不足（已收 %d/%d 字节）", task.start, task.end, len(prefix), need)
+	}
+	// 比较之前再确认一次范围：读满 64KB 期间可能已经被并发作废
+	if err := run.guardScopeError(task); err != nil {
+		return err
 	}
 	if !guardMatches(task, prefix) {
 		return fmt.Errorf("%w: 分片 [%d-%d] 前 %d 字节与胜者源不一致",
 			errChunkGuardMismatch, task.start, task.end, need)
 	}
-	return run.appendBlock(task, prefix)
+	if err := run.appendBlock(task, prefix); err != nil {
+		// 写入缓冲被拒绝（本流已终止 / 该片已作废）：同属「与源无关」，绝不判源坏
+		return err
+	}
+	return nil
 }
 
 // readTask 把一条分片上游流按顺序读进该片缓冲（背压上限 chunkBufferLimit），直到该片读完
@@ -1003,7 +1083,7 @@ func (run *chunkDownloadRun) handleRangeIgnored(task *chunkTask, src *chunkSourc
 				"index", task.index, "range_start", task.start, "range_end", task.end,
 				"total", run.total, "reason", chunkSourceReasonRangeUnsupported)...)
 	}
-	run.markSourceBad(src, chunkSourceReasonRangeUnsupported, cause)
+	run.markSourceBad(src, chunkFailureRangeUnsupported, cause)
 	run.requeueTask(task)
 }
 

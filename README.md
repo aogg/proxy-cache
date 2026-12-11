@@ -131,11 +131,11 @@ docker run -d --name proxy-cache \
 | `blob-concurrency-interval` | duration | `5m` | **时间驱动的单层 blob 多源并发补充间隔**（docker 通道要求 `type: docker`，完整 URL 通道同样读取本项）：单层 blob 下载（客户端主路径与半截续传执行方）**每满该间隔且该层尚未下载完成**，就向**尚未加入**合并的候选源并发发起 Range 续传（复用同一 `slowMerger` 有序合并），客户端全程无感、只做加法（不切换/不中断已在下载的源，下完前一直保持并发）。首次触发 = 该层下载开始后满该间隔仍未完成，之后每满该间隔再检查一次；全部候选都加入后保持现状直到完成。`0` = 关闭时间驱动补充（判速触发仍独立生效）；负数启动报错。动机见下文「[时间驱动的多源并发补充](#时间驱动的多源并发补充blob-concurrency-interval)」（1.32GiB 单层、上游 200 无 `Content-Length`、19 分钟只下 57.6MiB 的现场故障） |
 | `slow-download-url-targets` | bool | `true` | **大体积完整 URL 目标多源加速开关**：把「慢速升级多源续传 + 时间驱动多源补充」从只对 `type: docker` 路径目标生效，扩展到大体积完整 URL 目标（GitHub release 资产是典型）。生效条件（全部满足才补源）：GET + 完整 URL 目标 + 命中规则非 `type: docker` + 上游声明的对象体积 ≥ `slow-download-url-min-size` + 候选数 ≥ 2 + 上游声明支持 Range（`Accept-Ranges: bytes` 或响应本身是 206）。启用后满足粗筛的 web GET 改走流式透传（与 docker 路径目标同一条管线，这是补源的前提），响应内容/状态码/响应头不变；显式 `false` = 完全恢复旧行为（整包缓冲回放、绝不补源）。详见下文「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」 |
 | `slow-download-url-min-size` | bytes | `32MB` | 启用完整 URL 目标多源加速的最小对象体积：多开一路源要付一次 TLS 建连（现场实测约 3.5s）与一次 Range 探测，小文件拼接收益为负；`0` = 不设体积门槛；负数为配置错误。体积只取上游声明值（`Content-Length` / `Content-Range` 总长），**绝不为测体积额外预读** |
-| `chunked-download-enabled` | bool | `true` | **真分片下载开关**（实现见 `proxy/chunkfetch.go` / `proxy/chunkmerge.go` / `proxy/chunksource.go` / `proxy/chunkrace.go`）：把剩余区间按分片大小切成多个 Range 任务并发拉取，按绝对偏移严格有序合并输出（无空洞、无重复）。`sources: winner` = 全部分片打同一个胜出 URL（现行为）；`sources: multi` = 分片按 round-robin 分到不同候选源（单源在飞受 `per-source` 限制）。**默认开启**，显式 `false` 一键恢复旧行为。生效门槛：GET + 客户端未带 Range + 总长已知且 ≥ `chunked-download-min-size`（默认 64MB）且 ≥ 3MB + 上游声明支持 Range（或 `range-probe` 实测通过）+ 已有胜出候选；与 `slow-download-*` / `blob-concurrency-interval` **互斥**（`reason=chunked_mode_takeover`）。详见下文「[真分片下载](#真分片下载range-分片并发--自适应并发--多源分片)」 |
+| `chunked-download-enabled` | bool | `true` | **真分片下载开关**（实现见 `proxy/chunkfetch.go` / `proxy/chunkmerge.go` / `proxy/chunksource.go` / `proxy/chunkrace.go` / `proxy/chunkprobe.go`）：把剩余区间按分片大小切成多个 Range 任务并发拉取，按绝对偏移严格有序合并输出（无空洞、无重复）。`sources: winner` = 全部分片打同一个胜出 URL（现行为）；`sources: multi` = 分片按 round-robin 分到不同候选源（单源在飞受 `per-source` 限制）。**默认开启**，显式 `false` 一键恢复旧行为。生效门槛：GET + 客户端未带 Range + 总长已知且 ≥ `chunked-download-min-size`（默认 64MB）且 ≥ 3MB + 上游声明支持 Range（或 `range-probe` 实测通过）+ 已有胜出候选；与 `slow-download-*` / `blob-concurrency-interval` **互斥**（`reason=chunked_mode_takeover`）。详见下文「[真分片下载](#真分片下载range-分片并发--自适应并发--多源分片)」 |
 | `chunked-download-concurrency` | int | `4` | 初始分片并发路数，取值 `[2, 40]`（越界启动报错）；显式 `0` = 沿用默认 4。multi 模式下真实初始路数 = min(本值, 可用源数 × `per-source`) |
 | `chunked-download-max-concurrency` | int | `16` | 自适应并发上限，取值 `[2, 40]` 且不得小于初始路数；multi 模式下**真实上限 = min(本值, 可用源数 × `per-source`)**，绝不出现多路全压一个源 |
 | `chunked-download-min-size` | bytes | `64MB` | 启用分片下载的最小对象体积（`0` = 不设门槛；负数非法）：分片要多付 K-1 次 TLS 建连与 Range 请求，小文件切片收益为负；另受 3MB 分片硬下限约束 |
-| `chunked-download-adaptive` | bool | `true` | 自适应并发开关：每 2s 窗口比较「加一路后的聚合吞吐增益」，连续两个窗口 <10% 冻结加路、出现失败回退一路；`false` = 固定初始路数 |
+| `chunked-download-adaptive` | bool | `true` | 自适应并发开关：每 2s 窗口比较「加一路后的聚合吞吐增益」，连续两个窗口 <10% 冻结加路、出现**数据通路失败**（读中途失败 / 超时 / 提前 EOF / 确认的内容不一致）回退一路；源能力问题（忽略 Range / 401/403/525 / HTML / 建连或 DNS 失败）只剔除源、**不**回退并发；`false` = 固定初始路数 |
 | `chunked-download-sources` | string | `winner` | 分片来源模式：`winner`（全部分片打同一个胜出候选 URL，现行为）/ `multi`（多源分片：分片 round-robin 分到不同候选源，内容一致性由跨源 guard 对账保证） |
 | `chunked-download-shard-size` | bytes | `0`（自动） | 常规分片大小：`0` = 自动档（<256MB 用 8MB、<1GB 用 16MB、<4GB 用 32MB、更大用 64MB）；显式值必须在 `[3MB, 100MB]`，实际切片保证每片 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片） |
 | `chunked-download-first-shard-size` | bytes | `3MB` | 首分片大小（首片仍优先接管胜者既有连接以最快出首字节）；必须在 `[3MB, 100MB]` |
@@ -556,14 +556,15 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 - **切分**：按 `chunked-download-shard-size` 把剩余区间 `[游标, 总长-1]` 切成**多个任务**（首片用 `first-shard-size`），各任务首尾相接、互不重叠、正好铺满；每片实际大小保证 `[3MB, 100MB]`，尾巴不足 3MB 时并进前一片。自动档：<256MB 用 8MB、<1GB 用 16MB、<4GB 用 32MB、更大用 64MB；
 - **任务队列 + lane**：lane 从队列领取任务（不再「一次性按并发数均分」），任务数可上百；**未领取的任务不分配任何缓冲**（内存上界 = 实际在飞 lane 数 × 1MB）；
 - **源分配（multi）**：源池 = 胜者源 + 其余候选（排除 selfRef / 熔断冷却中 / 运行期已判不支持 Range 的源），按候选速度评分从高到低排序（无样本时轮询公平）；lane 绑定源，任务按 round-robin 分到各源，单源在飞不超过 `per-source`；每个分片请求都用**该源自己的候选连接配置**（http-proxy / insecure / auth / 超时）走同一个 `startUpstream`；
+- **源池预探测（multi，自动开启）**：commit 之后、**不阻塞首片出数**的前提下，对源池里每个非胜者源**并行**发一条 `Range: bytes={起点}-{起点+64KB-1}`（4s 硬超时），只验证「能建连 + 206 且 Content-Range 完全一致 + 这 64KB 能真的读齐」；探测失败的源**直接剔除、不进入源池**。探测期间该源暂不分配给分片 lane（避免 64KB 探测与分片同时压同一个镜像源），但这个占用有 **1s 硬上限**——到点后无论探测是否结束都恢复可分配，绝不让卡住的探测拖住并发爬坡。预探测**永远不计入自适应窗口失败**（它筛的是「没有分片能力」的源，不是网络退化的证据），也不参与内容对账（内容仍由下节的 64KB guard + 写缓存前 sha256 兜底）；
 - **第 0 片**直接接管**胜者既有连接**（立刻出数：绝不等 K 路都连上，也省掉一次 TLS 建连）；其余任务发 `Range: bytes={片起点}-{片终点}`；
 - **有序合并**：游标只从「持有下一期望偏移」的片取数据，乱序到达的片只在自己的缓冲里等；每片缓冲上限 **1MB**（写满即暂停读该路上游），内存上界 = 路数 × 1MB，**绝不整段进内存**；
 - **自适应加路/减路**（`chunked-download-adaptive: true`，默认）：
   - 每 **2s** 一个窗口（吞吐按**已写给客户端字节**计），先跑一个基准窗口拿吞吐基线；
   - 基线有效、未冻结、未处冷却、未到上限 → 窗口末加一路，**下一个窗口**比较「加路后的聚合吞吐增益」；
   - 增益 **< 10%** 连续**两个**窗口 → **冻结**；增益达标 → 清零继续加；
-  - 窗口内出现失败（网络错误 / TLS / 区间声明不合规 / 源被剔除）→ **回退一路**并进入 **2 个窗口冷却**（迟滞）；
-  - multi 模式：初始路数 = min(`concurrency`, 可用源数 × `per-source`)（容量 ≥2 时至少 2），上限 = min(`max-concurrency`, 可用源数 × `per-source`)；源被剔除后路数自动收敛，**绝不出现多路全压一个源**；winner 模式保持同一源内 K 路语义；
+  - 窗口内出现**数据通路失败**（读中途失败 / 超时 / 提前 EOF / 确认的跨源内容不一致）→ **回退一路**并进入 **2 个窗口冷却**（迟滞）；**源能力问题一律不计**（忽略 Range / 401 / 403 / 525 / HTML 反爬 / DNS 或建连失败 / 熔断跳过——那是「该源不能承担分片」，不是「当前网络退化」，实测曾因把它们计入而把 8 路一路砸到 2 路）；
+  - multi 模式：初始路数 = min(`concurrency`, 可用源数 × `per-source`)（容量 ≥2 时至少 2），上限 = min(`max-concurrency`, 可用源数 × `per-source`)；**源被剔除的瞬间**就把 `desired` 与自适应的 `lanes/maxLanes/minLanes` 一起钳到容量（不等下一次窗口结算），**绝不出现多路全压一个源、也绝不出现 `lanes=6` 而容量只有 2**；winner 模式保持同一源内 K 路语义；
 - **首片竞速**（`chunked-download-shard-race: true`，默认关）：首片在主源外再起 1 个备源并行拉同一区间，两路各读到片内 5%（至少 64KB）先到者保留、另一路立即取消；备源胜出前先过 guard 对账；重复流量只计带宽、不写缓存；
 - **完成判定**：游标推进到 `总长-1` 才算完成；未覆盖到 `knownTotal` **绝不判完成、绝不写缓存**（写缓存仍走既有 `finalize`；docker blob 目标另有 sha256 全量强校验）。
 
@@ -571,12 +572,14 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 
 - 每片仍必须 206 且 `Content-Range` 的**起点/终点/对象总长**与请求完全一致（`validateChunkRange`）；
 - 非胜者源拉某片时，该片**前 64KB**（不足取整片）先与「胜者源同偏移的 64KB」逐字节比较：胜者 guard 用一条独立 64KB Range 请求取得并缓存（每个分片边界一次）；不一致立即判该源坏、该片作废并换源，**坏字节绝不进入客户端流与缓存**；
+- 对账的**对齐前提**：只有 `received==0`（该次 Range 正好从片起点开始）时才做对账，比较的是 `[片起点, 片起点+64KB)`——绝不拿不同偏移的字节乱比；
+- 对账的**判源口径**：只有 `errors.Is(gerr, errChunkGuardMismatch)` 才判源坏。该片已被并发作废（`errChunkAbandoned`）/ 本流已终止（`errChunkAborted`）/ 客户端断开时只 requeue 或退出，**绝不判源坏**（实测误判：日志里 `err=分片已作废` 却按 `guard_mismatch` 剔除源，而该源与胜者同偏移 64KB 的 sha256 完全一致）；
 - 胜者本身取不到 guard（不支持 Range / 请求失败）时跳过跨源对账，但输出一次 Warn（本次只做 Content-Range + 最终 sha256/长度校验）；
 - 写缓存前的 sha256/长度强校验完全不变。
 
 ### 失败与降级（已发字节绝不回退、不重复）
 
-- **某个源返回 200（忽略 Range）/ `Content-Range` 不合法 / HTML 页 / guard 不一致 / 连续读失败** → **只剔除该源**，把它的分片重新排队给其它源；绝不因一个源坏而整体回退；
+- **某个源返回 200（忽略 Range）/ `Content-Range` 不合法（含 401/403/525）/ HTML 页 / 建连或 DNS 失败 / 确认的 guard 不一致 / 连续读失败** → **只剔除该源**，把它的分片重新排队给其它源；绝不因一个源坏而整体回退。其中**只有读中途失败 / 超时 / 提前 EOF 与确认的 guard 不一致**会累加自适应窗口失败（源能力问题只缩容量、绝不降并发）；
 - **所有可用源都被剔除**（都不支持 Range / 全部失败）→ 才回退「胜者单流」把剩余字节续完：胜者既有连接还活着就直接把它的终点延到对象末尾接着读（零新连接、零重放）；胜者连接已关闭则用胜者 URL 发一条 `Range: bytes={游标}-` 单流继续；回退后仍失败（上游彻底不支持 Range / 连接死）→ 终止本次响应（已发字节保留、不写缓存）；
 - **客户端断开** → 立即关闭**全部**分片上游连接（断开即停，绝不再继续读上游填缓存），按既有断开语义收尾。
 
@@ -584,10 +587,10 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 
 - 接管：`真分片下载接管本流…`，带 `mode(winner/multi)` / `total(总长)` / `concurrency(初始路数)` / `max_concurrency(并发上限)` / `per_source(单源上限)` / `shard_size(分片大小)` / `first_shard(首片大小)` / `race(竞速开关)` / `range_probe(Range 探测)`；
 - 开始/完成：`真分片下载开始（Range 分片并发，按偏移有序合并）`（带 `mode` / `usable_sources(可用源数)` / `chunks(分片数)` / `shard_size` / `first_shard` / `race` / `range_probe` / `offset(起点)`）、`真分片下载完成（已按偏移有序交付全部剩余字节）`；
-- 源池/源剔除：`多源分片源池已构建`、`多源分片剔除一个源…`（带 `reason(原因)` 枚举：`range_unsupported` / `guard_mismatch` / `bad_content_range` / `html_page` / `read_failure` / `breaker_cooldown`）、`多源分片跨源对账不一致…`、`多源分片取胜者同偏移 guard 失败…`（每流一次 Warn）；
+- 源池/源剔除：`多源分片源池已构建`、`多源分片剔除一个源…`（带 `reason(原因)` 枚举：`range_unsupported` / `guard_mismatch` / `bad_content_range` / `html_page` / `read_failure` / `connect_failure` / `breaker_cooldown`，并带 `usable_sources(可用源数)` / `per_source(单源并发上限)` / `lanes(并发路数)` / `window_failure(是否计入窗口失败)`）、`多源分片预探测剔除不可用源…`（同一套 reason，`window_failure` 恒为 false）、`多源分片跨源对账不一致…`、`多源分片取胜者同偏移 guard 失败…`（每流一次 Warn）；
 - 竞速：`首分片竞速保留先到的一路…`（带 `winner(winner_stream/backup_source)` / `threshold(门槛字节)`）；
 - 进度：`流式透传进度` 的 `sources(源数量)` 在分片模式下 = 当前活跃分片路数；
-- 自适应：`真分片下载自适应并发决策`，带 `lanes(并发路数)` / `window_bytes(窗口字节)` / `window_speed(窗口速率)` / `gain(吞吐增益)` / `failures(失败次数)` 与 `reason(原因)`：`window_baseline` / `add_lane` / `gain_ok` / `gain_below_threshold` / `gain_frozen` / `failure_backoff` / `failure_backoff_floor` / `cooldown` / `frozen` / `lanes_at_max`；
+- 自适应：`真分片下载自适应并发决策`，带 `lanes(并发路数)` / `max_concurrency(并发上限)` / `usable_sources(可用源数)` / `per_source(单源并发上限)` / `capacity(真实容量)` / `window_bytes(窗口字节)` / `window_speed(窗口速率)` / `gain(吞吐增益)` / `failures(失败次数)` 与 `reason(原因)`：`window_baseline` / `add_lane` / `gain_ok` / `gain_below_threshold` / `gain_frozen` / `failure_backoff` / `failure_backoff_floor` / `cooldown` / `frozen` / `lanes_at_max`（看 `lanes` 先看 `capacity`：两者相等说明「已经跑满可用容量」，不是被误回退）；
 - 回退：`分片请求未按 Range 返回（上游忽略 Range），只剔除该源并改由其它源续拉` →（无可用源时）`分片模式已回退胜者单流（已发字节不回退、不重复）`；
 - 未启用（debug 级留痕，`log.level: debug` 可见）：`未启用真分片下载`，`reason` 枚举 = `chunked_disabled` / `not_get` / `client_range_request` / `content_length_unknown` / `chunked_too_small` / `chunked_shard_too_small` / `upstream_no_range` / `no_winner_candidate` / `already_complete` / `remaining_too_small`。
 
@@ -601,7 +604,7 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 
 - **上游谎报 Content-Range / 跨源内容不一致**：每条分片响应必须 206 且 `Content-Range` 的**起点/终点/对象总长**与请求完全一致（`validateChunkRange`）；multi 模式另有前 64KB guard 逐字节对账，坏源只会被剔除、坏字节绝不进入客户端流与缓存；写缓存前仍有 sha256/长度强校验兜底；
 - **头阻塞**：当前片的上游极慢时，游标停在该片、后面各片最多各存 1MB——这是有序输出的固有代价。收敛手段：更小的分片、多源分配、速度记忆选快源、首片竞速（可选）、以及「增益不足即不再加路」的自适应；
-- **多源放大请求数**：multi 模式会向上游开更多 Range 连接，`per-source` 默认 1、`max-concurrency` 受「源数 × per-source」收窄，且源失败会被剔除；对镜像站限流敏感时可把 `sources` 保持 `winner` 或把 `per-source`/上限调低；
+- **多源放大请求数**：multi 模式会向上游开更多 Range 连接，外加**每源一次 64KB 的源池预探测**（一次性、短超时、只取 64KB），`per-source` 默认 1、`max-concurrency` 受「源数 × per-source」收窄，且源失败会被剔除；对镜像站限流敏感时可把 `sources` 保持 `winner` 或把 `per-source`/上限调低；
 - **一键关闭 / 回滚**：`chunked-download-enabled: false`（全局或规则级）即刻恢复旧行为；`sources: winner` 可单独关掉多源分片（回到同一 URL 内分片）；非法区间值（并发 `[2,40]`、分片大小 `[3MB,100MB]`、per-source `[1,4]`）会在启动时直接报错。
 
 ## 单飞（singleflight）与等待上限
