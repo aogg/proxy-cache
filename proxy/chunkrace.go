@@ -1,0 +1,279 @@
+// chunkrace.go —— 首分片竞速（手工记录「竞速策略A」的最小可用版）：
+//
+// 开启 chunked-download-shard-race 后，**首分片**（0 号片，仍优先接管胜者既有连接）在主源
+// 之外再起 1 个备源并行拉同一区间：两路各读「片内 5%」（不足 64KB 按 64KB）作为判定门槛，
+// 先推进到门槛的保留，另一路立即关闭连接。备源胜出时还要先过跨源 guard 对账（前 64KB
+// 与胜者同偏移逐字节比较）——重复流量只计带宽，绝不写缓存、只以先到者为准。
+//
+// 为什么只做首分片：首片是「出首字节」的关键路径，收益最直接；后续片已经有分片计划 +
+// 多源分配，再叠加竞速会让重复流量与取消逻辑的复杂度成倍上升（手工记录允许先做最小版）。
+// 竞速的备源失败（200/HTML/guard 不一致）只剔除该备源，主源继续——绝不因为备源坏而回退。
+
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"io"
+)
+
+// chunkRaceMinBytes 竞速判定门槛的下限：片内 5% 不足 64KB 时按 64KB（至少覆盖 guard 长度，
+// 避免备源胜出后还要为对账额外读一段）。
+const chunkRaceMinBytes = chunkGuardBytes
+
+// chunkRaceMaxBytes 竞速判定门槛的内存上界：单路前缀缓冲不超过 4MB（首片默认 3MB，
+// 5% 只有约 150KB；即使首片配置到 100MB，也只读 4MB 就判定）。
+const chunkRaceMaxBytes = 4 << 20
+
+// raceReadResult 一路竞速读取的结果。
+type raceReadResult struct {
+	// which 0 = 主源（胜者既有连接），1 = 备源。
+	which int
+	// prefix 已读到的前缀字节（达到门槛时 = 门槛长度）。
+	prefix []byte
+	// stream 该路的数据通道（失败时为 nil/已关闭）。
+	stream *chunkStream
+	// err 读取/打开失败原因。
+	err error
+}
+
+// pickRaceBackupLocked 找一个可参与首片竞速的备源（run.mu 下调用）：
+// 排除主源本身、已剔除源、已达单源在飞上限的源。没有则返回 nil。
+func (run *chunkDownloadRun) pickRaceBackupLocked(mainSrc *chunkSource) *chunkSource {
+	if run.pool == nil || len(run.pool.sources) == 0 {
+		return nil
+	}
+	for _, s := range run.pool.sources {
+		if s == mainSrc || s.removed {
+			continue
+		}
+		if s.active >= run.perSource {
+			continue
+		}
+		return s
+	}
+	return nil
+}
+
+// raceFirstTask 尝试对首分片做竞速。返回 true = 本任务已由竞速流程处理（完成 / 失败 /
+// 重新排队），调用方必须 return；false = 竞速不适用（未开启 / 无备源 / 状态不允许），
+// 调用方照常走普通 fetchTask。
+func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource) bool {
+	if !run.shardRace || !run.eff.ChunkedSourcesMulti() || task == nil || task.index != 0 {
+		return false
+	}
+	if mainSrc == nil || !mainSrc.isWinner || run.winner == nil {
+		return false
+	}
+	run.mu.Lock()
+	backup := run.pickRaceBackupLocked(mainSrc)
+	if backup != nil {
+		backup.active++
+	}
+	run.mu.Unlock()
+	if backup == nil {
+		return false
+	}
+	defer func() {
+		run.mu.Lock()
+		if backup.active > 0 {
+			backup.active--
+		}
+		run.mu.Unlock()
+	}()
+
+	mainStream := run.takeWinnerStream(task)
+	if mainStream == nil {
+		return false
+	}
+	threshold := task.length() * 5 / 100
+	if threshold < chunkRaceMinBytes {
+		threshold = chunkRaceMinBytes
+	}
+	if threshold > task.length() {
+		threshold = task.length()
+	}
+	if threshold > chunkRaceMaxBytes {
+		threshold = chunkRaceMaxBytes
+	}
+	results := make(chan raceReadResult, 2)
+	// 主路：胜者既有连接（已在指定偏移的顺序流上）
+	go func() {
+		prefix, err := readRacePrefix(mainStream, threshold)
+		results <- raceReadResult{which: 0, prefix: prefix, stream: mainStream, err: err}
+	}()
+	// 备路：另一个源的 Range 请求（用自己的候选连接配置）
+	backupCtx, cancelBackup := context.WithCancel(run.r.Context())
+	defer cancelBackup()
+	go func() {
+		st, err := run.openRaceStream(backupCtx, task, backup)
+		if err != nil {
+			results <- raceReadResult{which: 1, err: err}
+			return
+		}
+		if verr := validateChunkRange(st.res.status, st.res.header, task.start, task.end, run.total); verr != nil {
+			st.res.Close()
+			results <- raceReadResult{which: 1, err: verr}
+			return
+		}
+		prefix, rerr := readRacePrefix(st, threshold)
+		results <- raceReadResult{which: 1, prefix: prefix, stream: st, err: rerr}
+	}()
+
+	var winner *raceReadResult
+	secondConsumed := false
+	for i := 0; i < 2; i++ {
+		r := <-results
+		if r.err == nil && int64(len(r.prefix)) >= threshold {
+			winner = &r
+			break
+		}
+		// 失败/未达门槛：如果是备源且显然是源的问题，立即剔除备源（主源继续）
+		if r.which == 1 && r.err != nil {
+			run.markSourceBad(backup, chunkSourceReasonReadFailure, r.err)
+		}
+	}
+	if winner == nil {
+		// 两路都没达到门槛：主路失败时按源失败处理（是否剔除/回退由 handle 决定）
+		run.detachTaskRes(task, mainStream.res)
+		mainStream.res.Close()
+		if !run.handleSourceTaskFailure(task, mainSrc, fmt.Errorf("首分片竞速两路均未达门槛"), false) {
+			run.requeueTask(task)
+		}
+		return true
+	}
+
+	// 备源胜出：先做 guard 对账（前 64KB 必须与胜者同偏移一致），不一致则丢弃备源、等主路
+	if winner.which == 1 {
+		guard := run.taskGuard(task)
+		if len(guard) > 0 && !task.guardUnavailable && !guardMatches(task, winner.prefix) {
+			run.s.log.Warn("首分片竞速备源与胜者内容不一致，放弃备源并保留主源",
+				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+					"candidate", truncate(backup.cand.url, 300),
+					"shard", task.index, "range_start", task.start,
+					"guard_bytes", len(guard), "guard", "mismatch",
+					"reason", chunkSourceReasonGuardMismatch)...)
+			winner.stream.res.Close()
+			run.markSourceBad(backup, chunkSourceReasonGuardMismatch, errChunkGuardMismatch)
+			// 等主路结果；主路若也失败则按主源失败处理
+			mainRes := <-results
+			secondConsumed = true
+			if mainRes.err != nil || int64(len(mainRes.prefix)) < threshold {
+				run.detachTaskRes(task, mainStream.res)
+				mainStream.res.Close()
+				run.handleSourceTaskFailure(task, mainSrc, fmt.Errorf("首分片竞速主路失败: %v", mainRes.err), false)
+				run.requeueTask(task)
+				return true
+			}
+			winner = &mainRes
+		}
+	}
+	// 收掉落败一路（主源胜出时取消备源；备源胜出时关闭胜者既有连接）。
+	// 另一路最多再产生一条结果（channel 带缓冲），由后台协程取走并关闭其连接，
+	// 绝不让竞速失败的连接泄漏。
+	cancelBackup()
+	if !secondConsumed {
+		go func() {
+			r := <-results
+			if r.stream != nil && (winner == nil || r.stream != winner.stream) {
+				r.stream.res.Close()
+			}
+		}()
+	}
+
+	chosenSrc := mainSrc
+	if winner.which == 1 {
+		chosenSrc = backup
+		run.detachTaskRes(task, mainStream.res)
+		mainStream.res.Close()
+	}
+	run.s.log.Info("首分片竞速保留先到的一路（另一路立即取消，重复流量不写缓存）",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"mode", run.sourcesMode, "shard", task.index,
+			"race", true, "winner", raceWhichDesc(winner.which),
+			"bytes", len(winner.prefix), "threshold", threshold,
+			"candidate", truncate(chosenSrc.cand.url, 300))...)
+	if err := run.appendBlock(task, winner.prefix); err != nil {
+		winner.stream.res.Close()
+		run.fail(err)
+		return true
+	}
+	if run.taskReceived(task) >= run.taskLength(task) {
+		winner.stream.res.Close()
+		run.finishTask(task, chosenSrc)
+		return true
+	}
+	readErr := run.readTask(task, winner.stream)
+	winner.stream.res.Close()
+	if readErr == nil {
+		if run.taskReceived(task) >= run.taskLength(task) {
+			run.finishTask(task, chosenSrc)
+			return true
+		}
+		readErr = fmt.Errorf("首分片竞速胜出后未拉满（已收 %d/%d 字节）",
+			run.taskReceived(task), run.taskLength(task))
+	}
+	if run.handleSourceTaskFailure(task, chosenSrc, readErr, false) {
+		return true
+	}
+	run.requeueTask(task)
+	return true
+}
+
+// openRaceStream 为竞速备源开一条 Range 流（用该源自己的候选连接配置；不登记进 task.res，
+// 由竞速流程自己关闭——登记会让 abortAll 与竞速流程重复关闭同一个连接）。
+func (run *chunkDownloadRun) openRaceStream(ctx context.Context, task *chunkTask, src *chunkSource) (*chunkStream, error) {
+	offset := task.start + task.received
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, task.end)
+	res, err := run.s.startUpstream(ctx, run.r, src.cand, run.eff, rangeHeader, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &chunkStream{res: res, body: res.body, wd: res.wd, first: res.first, eof: res.eof}, nil
+}
+
+// readRacePrefix 从一条分片流读出门槛长度的前缀（不写入 task 缓冲；由胜者决定后再提交）。
+func readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
+	buf := make([]byte, 0, int(threshold))
+	if len(stream.first) > 0 {
+		take := int64(len(stream.first))
+		if take > threshold {
+			take = threshold
+		}
+		buf = append(buf, stream.first[:take]...)
+		stream.first = stream.first[take:]
+	}
+	if int64(len(buf)) >= threshold {
+		return buf, nil
+	}
+	if stream.body == nil {
+		return buf, io.ErrUnexpectedEOF
+	}
+	pr := &progressReader{r: stream.body, wd: stream.wd}
+	for int64(len(buf)) < threshold {
+		readSize := threshold - int64(len(buf))
+		if readSize > chunkReadBufSize {
+			readSize = chunkReadBufSize
+		}
+		tmp := make([]byte, int(readSize))
+		n, err := pr.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+		}
+		if err != nil {
+			if int64(len(buf)) >= threshold {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
+// raceWhichDesc 竞速胜出方的人类可读描述（日志 winner 字段）。
+func raceWhichDesc(which int) string {
+	if which == 1 {
+		return "backup_source"
+	}
+	return "winner_stream"
+}

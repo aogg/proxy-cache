@@ -187,7 +187,7 @@ func TestResolveChunkedDownloadGates(t *testing.T) {
 		{name: "min-size=0 不设门槛", mutate: func(o *config.Options) {
 			full(o)
 			o.ChunkedDownloadMinSize = 0
-		}, res: newRes(200, totalHdr(2<<20, true)), knownTotal: 2 << 20, escalatable: true,
+		}, res: newRes(200, totalHdr(4<<20, true)), knownTotal: 4 << 20, escalatable: true,
 			wantEnabled: true},
 		{name: "胜者非 200", mutate: full,
 			res: newRes(206, totalHdr(total, true)), knownTotal: total, escalatable: true,
@@ -301,13 +301,20 @@ func newMergeTestRun(t *testing.T, end int64, n int) (*chunkDownloadRun, *bytes.
 	s := newSlowTestServer(t, &logBuf)
 	eff := config.Options{Rule: "chunk-merge-test", ChunkedDownloadEnabled: true}
 	run := newChunkDownloadRun(s, httptest.NewRequest(http.MethodGet, "http://example.com/x", nil),
-		candidate{url: "https://mirror.example.com/x"}, eff, dockerLogInfo{}, dockerLogSourceClient,
+		candidate{url: "https://mirror.example.com/x"}, nil, eff, dockerLogInfo{}, dockerLogSourceClient,
 		"x", nil, 0, end, end+1, n, n, false)
-	// 片状态置 running：避免 takeBlock 走「pending → 补 lane」分支去发起网络请求
-	run.mu.Lock()
-	for _, task := range run.tasks {
-		task.state = chunkTaskRunning
+	// 合并语义测试要精确控制「切 n 片」：直接用 planChunkRanges 覆盖分片计划（新的
+	// 生产计划按 shard-size 切片，30 字节这种小数据会收敛成 1 片，无法验证乱序/头阻塞）。
+	ranges := planChunkRanges(0, end, n)
+	tasks := make([]*chunkTask, 0, len(ranges))
+	for i, rg := range ranges {
+		tasks = append(tasks, &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskRunning})
 	}
+	run.mu.Lock()
+	run.tasks = tasks
+	run.assign = len(tasks)
+	run.requeued = nil
+	run.winnerTask = nil
 	run.mu.Unlock()
 	return run, &logBuf
 }
@@ -448,6 +455,10 @@ func chunkEff(mutate func(o *config.Options)) config.Options {
 		ChunkedDownloadMaxConcurrency: 4,
 		ChunkedDownloadMinSize:        1 << 20,
 		ChunkedDownloadAdaptive:       false, // 默认固定路数，保证测试确定性
+		ChunkedDownloadSources:        config.ChunkedDownloadSourcesWinner,
+		ChunkedDownloadShardSize:      3 << 20,
+		ChunkedDownloadFirstShardSize: 3 << 20,
+		ChunkedDownloadPerSource:      1,
 	}
 	if mutate != nil {
 		mutate(&o)
@@ -524,7 +535,7 @@ func writeChunkSlow(w http.ResponseWriter, r *http.Request, data []byte, chunk i
 // 胜者 200 + Accept-Ranges + 体积过门槛 → 真分片接管；除第 0 片（胜者既有连接）外每片一条
 // Range 请求，客户端最终拿到与原始数据逐字节一致的完整 body，且写缓存条件不变。
 func TestChunkedDownloadEndToEnd(t *testing.T) {
-	data := blobPattern(4 << 20) // 4MB
+	data := blobPattern(10 << 20) // 4MB
 	var hits atomic.Int64
 	var ranges rangeRecorder
 	srv := chunkRangeUpstream(t, data, &ranges, &hits, 0, false, 0, 0)
@@ -583,7 +594,7 @@ func TestChunkedDownloadEndToEnd(t *testing.T) {
 // TestChunkedDownloaRangeIgnoredFallback 上游忽略 Range（对分片请求回 200）→ 立即放弃分片
 // 模式、回退胜者单流：客户端仍拿到完整 body（已发字节不回退、不重复）。
 func TestChunkedDownloadRangeIgnoredFallback(t *testing.T) {
-	data := blobPattern(4 << 20)
+	data := blobPattern(10 << 20)
 	var hits atomic.Int64
 	var ranges rangeRecorder
 	// 胜者慢（保证第 0 片仍在读时其它片的 200 到达）；Range 请求一律回 200 全量
@@ -602,18 +613,19 @@ func TestChunkedDownloadRangeIgnoredFallback(t *testing.T) {
 		t.Fatalf("回退后客户端应拿到完整 body（got %d 字节, want %d）", rec.Body.Len(), len(data))
 	}
 	log := logBuf.String()
-	if !strings.Contains(log, "放弃分片模式并回退胜者单流") {
-		t.Errorf("应记录「上游忽略 Range，放弃分片模式」:\n%s", log)
+	if !strings.Contains(log, "只剔除该源") || !strings.Contains(log, "reason=range_unsupported") {
+		t.Errorf("应记录「上游忽略 Range，只剔除该源」:\n%s", log)
 	}
 	if !strings.Contains(log, "分片模式已回退胜者单流") {
 		t.Errorf("应记录回退动作:\n%s", log)
 	}
 }
 
-// TestChunkedDownloadChunkFailure 分片请求持续返回 500 → 重试耗尽后按「commit 后失败」
-// 语义终止：返回错误、已发字节不回退、不写缓存。
-func TestChunkedDownloadChunkFailure(t *testing.T) {
-	data := blobPattern(2 << 20)
+// TestChunkedDownloadSingleBadSourceFallsBack 单源分片持续 500：只剔除该源（不因一个源坏
+// 整体失败），可用源归零后回退胜者单流把剩余字节续完——客户端仍拿到完整 body，写缓存条件
+// 不变（这是多源分片「一个源坏不拖垮整体」的核心语义）。
+func TestChunkedDownloadSingleBadSourceFallsBack(t *testing.T) {
+	data := blobPattern(10 << 20)
 	var hits atomic.Int64
 	var ranges rangeRecorder
 	srv := chunkRangeUpstream(t, data, &ranges, &hits, http.StatusInternalServerError, false, 0, 0)
@@ -629,8 +641,61 @@ func TestChunkedDownloadChunkFailure(t *testing.T) {
 
 	var finalized bool
 	rec, _, committed, err := runStreamFetch(t, s, eff, slowPath, "", func(ent *cache.Entry) { finalized = true })
+	if err != nil {
+		t.Fatalf("单源分片坏应回退胜者单流完成，实际: %v", err)
+	}
+	if !committed {
+		t.Fatal("流式回源应已 commit")
+	}
+	if !finalized {
+		t.Error("回退后完整交付应照常写缓存（条件不变）")
+	}
+	if !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatalf("回退后客户端应拿到完整 body（got %d 字节, want %d）", rec.Body.Len(), len(data))
+	}
+	log := logBuf.String()
+	if !strings.Contains(log, "多源分片剔除一个源") || !strings.Contains(log, "reason=bad_content_range") {
+		t.Errorf("应记录源被剔除（reason=bad_content_range）:\n%s", log)
+	}
+	if !strings.Contains(log, "分片模式已回退胜者单流") {
+		t.Errorf("应记录回退胜者单流:\n%s", log)
+	}
+}
+
+// TestChunkedDownloadChunkFailureFatal 胜者既有连接中途截断 + 所有 Range 源 500：
+// 没有任何源能续上剩余区间 → 按「commit 后失败」语义终止：返回错误、已发字节不回退、
+// 不写缓存（带空洞的流绝不能当成功）。
+func TestChunkedDownloadChunkFailureFatal(t *testing.T) {
+	data := blobPattern(10 << 20)
+	var hits atomic.Int64
+	// 无 Range 请求：声明完整 Content-Length 但只写一半（胜者单流中途 EOF）；
+	// 带 Range 请求：一律 500（没有任何源能续传）。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Range") != "" {
+			http.Error(w, "range rejected", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data[:len(data)/2])
+	}))
+	t.Cleanup(srv.Close)
+
+	var logBuf bytes.Buffer
+	s := newSlowTestServer(t, &logBuf)
+	eff := chunkEff(func(o *config.Options) {
+		o.ChunkedDownloadMinSize = 1 << 20
+		o.ChunkedDownloadConcurrency = 2
+		o.ChunkedDownloadMaxConcurrency = 2
+	})
+	eff.URLRedirect = []config.URLRedirectItem{{Template: srv.URL + "/$1"}}
+
+	var finalized bool
+	rec, _, committed, err := runStreamFetch(t, s, eff, slowPath, "", func(ent *cache.Entry) { finalized = true })
 	if err == nil {
-		t.Fatal("分片重试耗尽必须返回错误（不能把带空洞的流当成功）")
+		t.Fatal("所有源都无法续上剩余区间时必须返回错误（不能把带空洞的流当成功）")
 	}
 	if !committed {
 		t.Fatal("错误发生在 commit 之后（已写响应头），committed 应为 true")
@@ -645,15 +710,15 @@ func TestChunkedDownloadChunkFailure(t *testing.T) {
 		t.Errorf("已发字节不应超过对象总长（got %d）", rec.Body.Len())
 	}
 	log := logBuf.String()
-	if !strings.Contains(log, "分片重试耗尽") {
-		t.Errorf("应记录分片重试耗尽:\n%s", log)
+	if !strings.Contains(log, "真分片下载失败") {
+		t.Errorf("应记录按 commit 后失败终止:\n%s", log)
 	}
 }
 
 // TestChunkedDownloadMutualExclusion 与慢速升级/时间驱动补充互斥：分片接管时，
 // 第二个候选（慢速升级/补充源本来会用的那一路）零请求。
 func TestChunkedDownloadMutualExclusion(t *testing.T) {
-	data := blobPattern(4 << 20)
+	data := blobPattern(10 << 20)
 	var winnerHits, otherHits atomic.Int64
 	var ranges rangeRecorder
 	// 胜者：慢（64KB/3ms），声明 Accept-Ranges；Range 请求同源同（快）内容
@@ -712,7 +777,7 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 // TestChunkedDownloadClientDisconnect 客户端断开即停：写响应体失败后立即终止全部分片
 // （关闭上游连接），返回 errClientDisconnected，不再写缓存。
 func TestChunkedDownloadClientDisconnect(t *testing.T) {
-	data := blobPattern(4 << 20)
+	data := blobPattern(10 << 20)
 	var hits atomic.Int64
 	var ranges rangeRecorder
 	// 上游限速：给客户端断开留出足够窗口（首块之后立刻断开）

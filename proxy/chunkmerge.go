@@ -58,6 +58,15 @@ var errChunkAborted = errors.New("分片下载已终止")
 // errChunkAbandoned 该片已作废（回退单流后其余片全部作废，不允许再被合并游标选中）。
 var errChunkAbandoned = errors.New("分片已作废")
 
+// errChunkYield 后片 lane 主动让路：合并游标所在的片还没有 lane 在拉，而本 lane 正在拉
+// 一个更靠后的片——继续占着并发会形成「后片把缓冲填满、前片没人拉」的死锁。让路 = 本片
+// 重新排队（已收字节保留），由 laneExit 补出的新 lane 优先领取游标所在的片。
+var errChunkYield = errors.New("分片让路给游标所在的片")
+
+// errChunkGuardMismatch 非胜者源的分片前 64KB 与胜者源同偏移字节不一致（内容一致性红线：
+// 该源内容与胜者不同，该片作废并换源，绝不能拼进客户端流或缓存）。
+var errChunkGuardMismatch = errors.New("跨源对账不一致")
+
 // errChunkFallbackPending 「Range 被忽略，需要立即回退胜者单流」的内部信号：
 // takeBlock 在等待过程中也必须能把这个信号交回合并循环（否则游标会一直等一个永远不会
 // 有数据的片）。它不是失败——合并循环据此调用 activateFallback 后继续。
@@ -106,6 +115,19 @@ type chunkTask struct {
 	// fallbackTail 是否是「回退胜者单流」时追加的单流尾片：它拿到的 200 才是真正
 	// 「上游彻底不支持 Range」的证据（普通分片的 200 只在回退前有意义）。
 	fallbackTail bool
+	// source 当前负责该片的源（多源分片；winner 模式恒为胜者源）；pending 时为 nil。
+	// 源被剔除后由 run 重新分配给其它源。
+	source *chunkSource
+	// guardOnce 保证跨源对账的「胜者源同偏移 guard」只取一次：该片第一次从非胜者源
+	// 拉取时抓取并缓存（失败则标记不可用，只 Warn 不阻断——胜者源本身不可用时的降级）。
+	guardOnce sync.Once
+	// guard 胜者源同偏移的前 64KB 字节（guard 校验用）；guardUnavailable=true 时无效。
+	guard []byte
+	// guardUnavailable 胜者 guard 取不到（胜者不支持 Range / 请求失败）：跳过对账并 Warn。
+	guardUnavailable bool
+	// owned 当前有 lane 持有/正在拉取该片（run.mu 保护）：合并游标需要该片时据此判断
+	// 「是有人在拉」还是「必须补一路/让后片 lane 让路」。领取置 true，重新排队置 false。
+	owned bool
 }
 
 // length 该片的字节数（闭区间）。
@@ -154,8 +176,27 @@ type chunkDownloadRun struct {
 	s *Server
 	// r 客户端请求（建分片 Range 请求时复用请求头白名单 / token dance / 候选级超时）。
 	r *http.Request
-	// cand 胜出候选（分片全部打同一候选 URL —— 同一内容，天然无跨源内容不一致风险）。
+	// cand 胜出候选（winner 模式下分片全部打它；multi 模式下它是 0 号片/回退单流的
+	// 来源，同时也参与常规分片分配）。
 	cand candidate
+	// candidates 展开后的全部候选（多源分片的源池来源；只读）。
+	candidates []candidate
+	// sources 可用源池（winner 模式只有胜者源；multi 模式按候选速度评分排序，
+	// 排除 selfRef / 熔断中 / 已判不支持 Range 的源）。
+	sources []*chunkSource
+	// pool 源选择器（round-robin + 单源在飞上限）。
+	pool *chunkSourcePool
+	// sourcesMode winner / multi（日志与行为分支）。
+	sourcesMode string
+	// perSource 单源在飞分片上限（multi 模式；winner 模式忽略）。
+	perSource int
+	// shardSize / firstShardSize 本次实际分片大小（已钳制到 [3MB,100MB]）。
+	shardSize      int64
+	firstShardSize int64
+	// shardRace 首分片竞速开关（竞速策略A）。
+	shardRace bool
+	// rangeProbe 是否允许 Range 探测（胜者未声明 Range 时用一条 Range 请求实测）。
+	rangeProbe bool
 	// eff 本请求生效配置。
 	eff config.Options
 	// labels docker 日志统一标签（image/digest）。
@@ -184,6 +225,9 @@ type chunkDownloadRun struct {
 	next int64
 	// assign 下一个待分配给 lane 的片下标。
 	assign int
+	// requeued 被重新排队的片（源被剔除/换源后尚未拉完的片）：优先于 assign 领取，
+	// 保证「某源坏掉只把它的分片重新分配给其它源」而不是留下空洞。
+	requeued []*chunkTask
 	// active 当前活跃 lane 数。
 	active int
 	// desired 期望 lane 数（固定并发 = 初始路数；自适应 = 控制器当前路数）。
@@ -204,10 +248,19 @@ type chunkDownloadRun struct {
 	rangeIgnoredBy int
 	// fallbackActive 已进入「回退胜者单流」模式（此后再忽略 Range 只能终止）。
 	fallbackActive bool
+	// needFallback 可用源已全部被剔除（不支持 Range / 连续失败）：合并循环据此立即回退
+	// 胜者单流继续（已发字节不回退、不重复）。
+	needFallback bool
+	// fallbackSrc 回退胜者单流时使用的专用源（胜者候选的连接配置；不在源池里，因此即使
+	// 源池已全被剔除，回退尾片仍能有一条 lane 去拉它）。
+	fallbackSrc *chunkSource
 	// windowStart / windowBytes / windowFailures 自适应窗口统计（每个窗口结算后清零）。
 	windowStart    time.Time
 	windowBytes    int64
 	windowFailures int
+	// guardWarned guard 不可用的 Warn 只输出一次（胜者不支持 Range 时每个分片边界都会
+	// 触发，逐片 Warn 会把日志刷爆）。
+	guardWarned bool
 	// clientGone 客户端断开判定（merge 启动时设置，只有合并循环 goroutine 读它）：
 	// 让 takeBlock 在「等待上游数据」期间也能及时停止，而不是等数据到了才发现要写失败。
 	clientGone func() bool
@@ -215,34 +268,74 @@ type chunkDownloadRun struct {
 
 // newChunkDownloadRun 创建一次分片下载运行态：
 //   - planStart/planEnd 为剩余区间（planEnd = total-1，含）；
-//   - laneCount 初始路数、maxLanes 自适应上限（都已由配置解析钳制到 [2,8]）；
+//   - candidates 为展开后的全部候选（多源源池从这里构建；winner 模式只用胜者）；
+//   - laneCount 初始路数、maxLanes 自适应上限（配置层面已钳制，multi 模式再按
+//     「可用源数 × 单源在飞上限」收窄）；
 //   - adaptive=false 时固定 laneCount 路（不增不减），true 时由 chunkAdaptive 按窗口调整。
 //
-// 分片计划：把 [planStart, planEnd] 均分（末片吸收不整除的尾巴）。自适应开启时按 maxLanes
-// 切片（让「加路」真的有活可干，没加的片由先完成的 lane 按顺序接着拉，绝不闲着）；自适应
-// 关闭时按固定 laneCount 切片（不产生多余的 Range 请求）。
-func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, eff config.Options, labels dockerLogInfo,
-	logSource, target string, winner *probeResult, planStart, planEnd, total int64, laneCount, maxLanes int, adaptiveOn bool) *chunkDownloadRun {
-	// 分片数：自适应开启时按上限切（给「加路」留出可分配的片，否则加到上限也没有活可干）；
-	// 自适应关闭时按固定路数切（不产生多余的 Range 请求）
-	chunkCount := maxLanes
-	if !adaptiveOn {
-		chunkCount = laneCount
+// 分片计划（不再「按并发数均分」）：把 [planStart, planEnd] 按 shard-size 切成多个任务
+// （首片用 first-shard-size），lane 从任务队列领取——任务数可上百，但未领取的任务不分配
+// 任何缓冲（内存上界 = 实际在飞 lane 数 × 1MB）。
+func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates []candidate, eff config.Options,
+	labels dockerLogInfo, logSource, target string, winner *probeResult,
+	planStart, planEnd, total int64, laneCount, maxLanes int, adaptiveOn bool) *chunkDownloadRun {
+	sourcesMode := config.ChunkedDownloadSourcesWinner
+	if eff.ChunkedSourcesMulti() {
+		sourcesMode = config.ChunkedDownloadSourcesMulti
 	}
-	if chunkCount < 1 {
-		chunkCount = 1
+	firstSize, regularSize := resolveChunkShardSizes(eff, total)
+	sources := buildChunkSources(s, candidates, cand, eff)
+	perSource := eff.ChunkedDownloadPerSource
+	if perSource <= 0 {
+		perSource = config.DefaultChunkedDownloadPerSource
 	}
-	ranges := planChunkRanges(planStart, planEnd, chunkCount)
+	if perSource > 4 {
+		perSource = 4
+	}
+	winnerOnly := sourcesMode != config.ChunkedDownloadSourcesMulti
+	// multi 模式：真实并发上限 = min(配置上限, 可用源数 × 单源在飞上限)，初始路数也按
+	// 同一容量收敛；容量只有 1 时关闭自适应（1 路没有「加路」空间，也绝不能把多路压
+	// 在同一源上）。
+	if !winnerOnly {
+		capacity := len(sources) * perSource
+		if capacity < 1 {
+			capacity = 1
+		}
+		if maxLanes > capacity {
+			maxLanes = capacity
+		}
+		if laneCount > capacity {
+			laneCount = capacity
+		}
+		if laneCount < 2 && capacity >= 2 {
+			laneCount = 2
+		}
+		if laneCount < 1 {
+			laneCount = 1
+		}
+		if maxLanes < laneCount {
+			maxLanes = laneCount
+		}
+		if capacity == 1 {
+			adaptiveOn = false
+		}
+	}
+	ranges := planChunkTasks(planStart, planEnd, firstSize, regularSize)
 	tasks := make([]*chunkTask, 0, len(ranges))
 	for i, rg := range ranges {
 		tasks = append(tasks, &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskPending})
 	}
 	run := &chunkDownloadRun{
-		s: s, r: r, cand: cand, eff: eff, labels: labels, logSource: logSource, target: target,
+		s: s, r: r, cand: cand, candidates: candidates, eff: eff, labels: labels,
+		logSource: logSource, target: target,
+		sources: sources, sourcesMode: sourcesMode, perSource: perSource,
+		shardSize: regularSize, firstShardSize: firstSize,
+		shardRace: eff.ChunkedDownloadShardRace, rangeProbe: eff.ChunkedDownloadRangeProbe,
 		planStart: planStart, planEnd: planEnd, total: total,
 		tasks: tasks, next: planStart, desired: laneCount,
 		windowStart: time.Now(), winner: winner,
 	}
+	run.pool = newChunkSourcePool(sources, perSource, winnerOnly)
 	run.cond = sync.NewCond(&run.mu)
 	if len(tasks) > 0 && winner != nil {
 		run.winnerTask = tasks[0]
@@ -251,6 +344,108 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, eff config.
 		run.adaptive = newChunkAdaptive(laneCount, maxLanes, chunkAdaptiveWindow)
 	}
 	return run
+}
+
+// resolveChunkShardSizes 解析本次实际分片大小：
+//   - 常规分片：显式配置 ?? 自动档（按对象总长：<256MB 8MB / <1GB 16MB / <4GB 32MB /
+//     更大 64MB）；结果钳制到 [3MB, 100MB]；
+//   - 首分片：显式配置 ?? 3MB；同样钳制到 [3MB, 100MB]；
+//   - 对象总长不足 3MB 时统一返回单任务大小（planChunkTasks 会收敛为一片）。
+func resolveChunkShardSizes(eff config.Options, total int64) (first, regular int64) {
+	regular = eff.ChunkedDownloadShardSize
+	if regular <= 0 {
+		regular = config.AutoChunkShardSize(total)
+	}
+	regular = config.ClampChunkShardSize(regular)
+	if regular <= 0 {
+		regular = config.ChunkedShardMinSize
+	}
+	first = eff.ChunkedDownloadFirstShardSize
+	if first <= 0 {
+		first = config.DefaultChunkedDownloadFirstShardSize
+	}
+	first = config.ClampChunkShardSize(first)
+	if first <= 0 {
+		first = config.DefaultChunkedDownloadFirstShardSize
+	}
+	return first, regular
+}
+
+// planChunkTasks 把闭区间 [start,end] 切成「首片 firstSize + 后续常规片 shardSize」的
+// 任务列表（纯函数）：
+//   - 首尾相接、互不重叠、正好铺满 [start,end]（区间完整性红线）；
+//   - 每片尽量落在 [3MB, 100MB]：不足 3MB 的尾巴并进前一片；若并进后仍超 100MB，
+//     则从当前片让出 3MB 给尾巴（保证两片都合法）；
+//   - 总长不足 3MB（或不足首片大小）时只产出一片（等于不分片）。
+func planChunkTasks(start, end, firstSize, shardSize int64) []chunkRange {
+	if end < start {
+		return nil
+	}
+	total := end - start + 1
+	minSize := int64(config.ChunkedShardMinSize)
+	maxSize := int64(config.ChunkedShardMaxSize)
+	firstSize = config.ClampChunkShardSize(firstSize)
+	if firstSize <= 0 {
+		firstSize = minSize
+	}
+	shardSize = config.ClampChunkShardSize(shardSize)
+	if shardSize <= 0 {
+		shardSize = minSize
+	}
+	// 小于一片的最小体积：不分片
+	if total <= minSize {
+		return []chunkRange{{start: start, end: end}}
+	}
+	if firstSize >= total {
+		return []chunkRange{{start: start, end: end}}
+	}
+	out := make([]chunkRange, 0, int(total/shardSize)+2)
+	cur := start
+	remaining := total
+	// 首片：按 firstSize 切（仍优先接管胜者既有连接，快速出首字节）
+	size := firstSize
+	out = append(out, chunkRange{start: cur, end: cur + size - 1})
+	cur += size
+	remaining -= size
+	for remaining > 0 {
+		if remaining <= shardSize {
+			if remaining >= minSize {
+				out = append(out, chunkRange{start: cur, end: cur + remaining - 1})
+				return out
+			}
+			// 尾巴不足 3MB：尽量并进上一片；并进会超 100MB 时从上一片让出 3MB。
+			need := minSize - remaining
+			prev := &out[len(out)-1]
+			if prev.end-prev.start+1+remaining <= maxSize {
+				prev.end = end
+				return out
+			}
+			prev.end -= need
+			cur = prev.end + 1
+			out = append(out, chunkRange{start: cur, end: end})
+			return out
+		}
+		size = shardSize
+		tail := remaining - size
+		if tail > 0 && tail < minSize {
+			// 尾巴不足 3MB：本片吃掉尾巴（总量不超 100MB 时），否则让出 3MB 给尾巴。
+			if remaining <= maxSize {
+				size = remaining
+			} else {
+				size = remaining - minSize
+				if size > maxSize {
+					size = maxSize
+				}
+				if size < minSize {
+					size = remaining
+				}
+			}
+		}
+		out = append(out, chunkRange{start: cur, end: cur + size - 1})
+		cur += size
+		remaining -= size
+	}
+	return out
 }
 
 // completedLocked 游标是否已越过计划终点（m.mu 下调用）：越过即本次分片下载完整交付，
@@ -318,9 +513,10 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 		if run.completedLocked() {
 			return nil, nil
 		}
-		// Range 被忽略且尚未回退：必须把信号交回合并循环（在等待循环内也检查，否则游标
-		// 会一直等一个再也不会有数据的片）
-		if run.rangeIgnored && !run.fallbackActive {
+		// 可用源全部剔除且尚未回退：必须把信号交回合并循环（在等待循环内也检查，否则
+		// 游标会一直等一个再也不会有数据的片）。注意不能用 rangeIgnored 做全局回退信号：
+		// multi 模式下单个源忽略 Range 只应剔除该源，其它源还要继续拉。
+		if run.needFallback && !run.fallbackActive {
 			return nil, errChunkFallbackPending
 		}
 		task := run.taskAtLocked(run.next)
@@ -333,7 +529,6 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 			task.buf = task.buf[1:]
 			task.bufBytes -= len(head)
 			run.next += int64(len(head))
-			run.windowBytes += int64(len(head))
 			run.cond.Broadcast() // 释放缓冲空间：唤醒等空间的读取协程
 			return head, nil
 		}
@@ -352,53 +547,148 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 	}
 }
 
-// ensureLanes 在对齐期望路数上补齐 lane（自适应加路 / 尾片补拉）。
+// ensureLanes 在对齐期望路数上补齐 lane（自适应加路 / 尾片补拉 / 源剔除后重分配）。
 func (run *chunkDownloadRun) ensureLanes() {
 	run.mu.Lock()
 	run.ensureLanesLocked()
 	run.mu.Unlock()
 }
 
+// laneLimitLocked 返回当前允许的 lane 总数：multi 模式 = min(desired,
+// 可用源数 × 单源在飞上限)；源被剔除后这个值会自动收缩（保证路数收敛到
+// 「源数 × 单源上限」以内，绝不出现多路全压一个源）。
+func (run *chunkDownloadRun) laneLimitLocked() int {
+	limit := run.desired
+	// 回退单流后：源池可能已全空，但胜者单流/尾片仍必须有一条 lane 去拉（不参与
+	// 「源数 × 单源上限」的容量收窄）。
+	if run.fallbackActive {
+		return limit
+	}
+	if run.pool == nil || run.pool.winnerOnly {
+		return limit
+	}
+	if capacity := run.pool.capacityLocked(); capacity > 0 && limit > capacity {
+		limit = capacity
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	return limit
+}
+
 // ensureLanesLocked 按 desired 补齐 lane（run.mu 下调用；spawn 出的协程会先等锁）。
 //
-// lane 数量上限 = min(desired, 剩余未分配的片数)；已无未分配片时不补。补齐动作只增加
-// 并发，绝不重复分配同一片（assign 单调递增）。
+// lane 数量上限 = min(desired, 源池容量, 剩余可领取的任务数)；已无任务时不补。
+// 每个 lane 绑定一个源，单源在飞数由源池的 per-source 上限保证。
 func (run *chunkDownloadRun) ensureLanesLocked() {
 	if run.aborted || run.completedLocked() {
 		return
 	}
-	for run.active < run.desired && run.assign < len(run.tasks) {
-		run.spawnLaneLocked()
+	limit := run.laneLimitLocked()
+	if run.desired > limit {
+		run.desired = limit
+	}
+	if run.adaptive != nil && run.adaptive.lanes > limit {
+		run.adaptive.lanes = limit
+	}
+	for run.active < run.desired {
+		if !run.hasTaskLocked() {
+			return
+		}
+		src := run.pool.pickLocked()
+		if run.fallbackActive {
+			src = run.fallbackSrc
+		}
+		if src == nil {
+			return
+		}
+		task := run.popTaskLocked()
+		if task == nil {
+			return
+		}
+		src.active++
+		run.active++
+		task.source = src
+		task.state = chunkTaskRunning
+		// 0 号片的首次尝试接管胜者既有连接（性能红线：第 0 段立刻出数，绝不等 K 路都连上）
+		useWinner := src.isWinner && run.winner != nil && task.index == 0
+		run.s.log.Debug("真分片下载 lane 已启动",
+			run.labels.attrs(dockerLogSourceClient, "rule", run.eff.Rule,
+				"candidate", truncate(src.cand.url, 300), "index", task.index,
+				"range_start", task.start, "range_end", task.end,
+				"concurrency", run.desired, "active", run.active,
+				"per_source", run.perSource)...)
+		go func(task *chunkTask, src *chunkSource, useWinner bool) {
+			run.lane(task, src, useWinner)
+			run.laneExit(src)
+		}(task, src, useWinner)
 	}
 }
 
-// spawnLaneLocked 分配下一片并启动一个 lane 协程（run.mu 下调用）。
-func (run *chunkDownloadRun) spawnLaneLocked() {
-	idx := run.assign
-	run.assign++
-	if idx >= len(run.tasks) {
-		return
+// hasTaskLocked 是否还有可领取的任务（重新排队的优先）。
+func (run *chunkDownloadRun) hasTaskLocked() bool {
+	return len(run.requeued) > 0 || run.assign < len(run.tasks)
+}
+
+// popTaskLocked 领取下一个任务：重新排队的片里优先取**起始偏移最小**的（尽量先补上游标
+// 所在的片，避免后片占着 lane/缓冲把前片饿死）；没有重新排队才按任务计划顺序领取。
+func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
+	if len(run.requeued) > 0 {
+		best := -1
+		for i, t := range run.requeued {
+			if t.abandoned || t.state == chunkTaskDone {
+				continue
+			}
+			if best < 0 || t.start < run.requeued[best].start {
+				best = i
+			}
+		}
+		if best >= 0 {
+			task := run.requeued[best]
+			run.requeued = append(run.requeued[:best], run.requeued[best+1:]...)
+			task.owned = true
+			return task
+		}
+		run.requeued = run.requeued[:0]
 	}
-	task := run.tasks[idx]
-	task.state = chunkTaskRunning
-	// 0 号片的首次尝试接管胜者既有连接（性能红线：第 0 段立刻出数，绝不等 K 路都连上）
-	useWinner := idx == 0 && run.winner != nil
-	run.active++
-	run.s.log.Debug("真分片下载 lane 已启动",
-		run.labels.attrs(dockerLogSourceClient, "rule", run.eff.Rule,
-			"candidate", truncate(run.cand.url, 300), "index", idx,
-			"range_start", task.start, "range_end", task.end,
-			"concurrency", run.desired, "active", run.active)...)
-	go func() {
-		run.lane(task, useWinner)
-		run.laneExit()
-	}()
+	if run.assign >= len(run.tasks) {
+		return nil
+	}
+	task := run.tasks[run.assign]
+	run.assign++
+	task.owned = true
+	return task
+}
+
+// cursorNeedsLaneLocked 游标所在的片是否「还没人拉」：用于后片 lane 主动让路。
+func (run *chunkDownloadRun) cursorNeedsLaneLocked() bool {
+	if run.completedLocked() {
+		return false
+	}
+	t := run.taskAtLocked(run.next)
+	return t != nil && !t.abandoned && !t.owned && t.state == chunkTaskPending
+}
+
+// shouldYieldForCursor 本 lane 是否该让路：游标所在的片没人拉，而本 lane 拉的是更靠后的片。
+func (run *chunkDownloadRun) shouldYieldForCursor(task *chunkTask) bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.aborted || run.fallbackActive || task == nil || task.abandoned {
+		return false
+	}
+	if task.start <= run.next {
+		return false
+	}
+	return run.cursorNeedsLaneLocked()
 }
 
 // laneExit lane 收尾：活跃数减一后按需补路（别的 lane 可能已经退出，尾片需要有人拉）。
-func (run *chunkDownloadRun) laneExit() {
+func (run *chunkDownloadRun) laneExit(src *chunkSource) {
 	run.mu.Lock()
 	run.active--
+	if src != nil && src.active > 0 {
+		src.active--
+	}
 	run.ensureLanesLocked()
 	run.mu.Unlock()
 	run.broadcast()
@@ -444,14 +734,15 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 			run.abortAll("客户端已断开，终止全部分片请求")
 			return fmt.Errorf("%w: 分片下载期间客户端断开", errClientDisconnected)
 		}
-		// 上游忽略 Range（某片回 200）：立即放弃分片模式，按「胜者单流」把剩余字节续完
-		if run.rangeIgnoredPending() {
-			run.activateFallback()
+		// 可用源全部剔除（都不支持 Range / 全部失败）：立即放弃分片模式，按「胜者单流」
+		// 把剩余字节续完。单源忽略 Range 只剔除该源，不触发整体回退。
+		if run.needFallbackPending() {
+			run.activateFallback("no_usable_source")
 		}
 		block, err := run.takeBlock()
 		if errors.Is(err, errChunkFallbackPending) {
-			// 上游忽略 Range：立即放弃分片模式，按「胜者单流」把剩余字节续完
-			run.activateFallback()
+			// 上游忽略 Range / 无可用源：立即放弃分片模式，按「胜者单流」把剩余字节续完
+			run.activateFallback("no_usable_source")
 			continue
 		}
 		if err != nil {
@@ -463,6 +754,8 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 		}
 		if block != nil {
 			write(block)
+			// 自适应窗口按「已写给客户端的字节」统计（重复的竞速流量不计入有效吞吐）
+			run.noteWritten(int64(len(block)))
 			// 数据持续到达时也要按时结算自适应窗口（懒结算会让「加路增益」测不到），
 			// 进度日志与单源读循环同节拍（回调内部按 progress-interval 自行节流）
 			if run.adaptive != nil {
@@ -479,6 +772,17 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 		run.periodic(now)
 		progress(now, run.liveLanes())
 	}
+}
+
+// noteWritten 把「已写给客户端」的字节数计入自适应窗口（重复的竞速流量不写客户端、
+// 不计入有效吞吐；全局限速若统计实际网络接收量也不受影响——那是另一个维度）。
+func (run *chunkDownloadRun) noteWritten(n int64) {
+	if n <= 0 {
+		return
+	}
+	run.mu.Lock()
+	run.windowBytes += n
+	run.mu.Unlock()
 }
 
 // periodic 周期任务（合并循环每次无数据可写时调用一次，约 200ms 一次）：
@@ -509,6 +813,11 @@ func (run *chunkDownloadRun) settleWindow(now time.Time, logIt bool) {
 	before := run.adaptive.lanes
 	dec := run.adaptive.observe(bytes, elapsed, failures)
 	run.desired = run.adaptive.lanes
+	if limit := run.laneLimitLocked(); run.desired > limit {
+		// 源被剔除后容量收缩：自适应即使想加路也不能超过「可用源数 × 单源上限」
+		run.desired = limit
+		run.adaptive.lanes = limit
+	}
 	after := run.desired
 	run.mu.Unlock()
 	if !logIt {
@@ -541,6 +850,23 @@ func (run *chunkDownloadRun) rangeIgnoredPending() bool {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	return run.rangeIgnored && !run.fallbackActive
+}
+
+// needFallbackPending 可用源是否已全部剔除且尚未回退胜者单流。
+func (run *chunkDownloadRun) needFallbackPending() bool {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.needFallback && !run.fallbackActive
+}
+
+// usableRangeSources 当前仍可承担 Range 分片的源数（日志用）。
+func (run *chunkDownloadRun) usableRangeSources() int {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.pool == nil {
+		return 0
+	}
+	return run.pool.usableLocked()
 }
 
 // abortAll 终止本流并关闭全部分片上游连接（客户端断开 / 失败 / 放弃时调用一次）：

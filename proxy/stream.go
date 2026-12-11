@@ -269,10 +269,16 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		s.log.Info("真分片下载接管本流（慢速升级与时间驱动多源补充一律不启用）",
 			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 				"reason", multiSourceReasonChunkedTakeover,
+				"mode", chunkSourcesModeDesc(eff),
 				"total", knownTotalAt, "total_source", totalSourceAt,
 				"concurrency", eff.ChunkedDownloadConcurrency,
 				"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
+				"per_source", eff.ChunkedDownloadPerSource,
 				"adaptive", eff.ChunkedDownloadAdaptive,
+				"shard_size", eff.ChunkedDownloadShardSize,
+				"first_shard", eff.ChunkedDownloadFirstShardSize,
+				"race", eff.ChunkedDownloadShardRace,
+				"range_probe", chunkGate.rangeProbe,
 				"min_size", eff.ChunkedDownloadMinSize,
 				"candidates", len(candidates))...)
 	} else if chunkGate.reason != chunkReasonDisabled {
@@ -518,17 +524,24 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			// 候选速度采样器在分片模式下一律不采样：聚合吞吐是 K 条连接之和，喂给
 			// 「按单连接速率排序候选」的速度记忆会系统性高估该候选（见 candidatespeed.go）
 			sampler = nil
-			run := newChunkDownloadRun(s, r, s.winnerCandidate(candidates, res.url), eff, labels,
+			run := newChunkDownloadRun(s, r, s.winnerCandidate(candidates, res.url), candidates, eff, labels,
 				dockerLogSourceClient, target, res, chunkStart, knownTotalAt-1, knownTotalAt,
 				eff.ChunkedDownloadConcurrency, eff.ChunkedDownloadMaxConcurrency, eff.ChunkedDownloadAdaptive)
 			chunkedRanges := len(run.tasks)
-			s.log.Info("真分片下载开始（同一候选 URL 内 Range 分片并发，按偏移有序合并）",
+			s.log.Info("真分片下载开始（Range 分片并发，按偏移有序合并）",
 				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 					"reason", multiSourceReasonChunkedTakeover,
+					"mode", run.sourcesMode,
 					"total", knownTotalAt, "offset", chunkStart,
 					"chunks", chunkedRanges,
-					"concurrency", eff.ChunkedDownloadConcurrency,
-					"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
+					"concurrency", run.desired,
+					"max_concurrency", chunkMaxLanesOf(run),
+					"usable_sources", chunkUsableSourcesOf(run),
+					"per_source", run.perSource,
+					"shard_size", run.shardSize,
+					"first_shard", run.firstShardSize,
+					"race", run.shardRace,
+					"range_probe", run.rangeProbe,
 					"adaptive", eff.ChunkedDownloadAdaptive,
 					"bytes", total)...)
 			chunkRunRef = run

@@ -186,7 +186,7 @@ var logKeyZh = map[string]string{
 	"cooldown":             "冷却时长",
 	"until":                "冷却截止",
 
-	// 真分片下载（chunked-download-*，同一候选 URL 内 Range 分片并发 + 自适应并发）
+	// 真分片下载（chunked-download-*，Range 分片并发 + 自适应并发 + 多源分片）
 	"lanes":           "并发路数",
 	"max_concurrency": "并发上限",
 	"adaptive":        "自适应开关",
@@ -196,6 +196,20 @@ var logKeyZh = map[string]string{
 	"attempts":        "尝试次数",
 	"window_bytes":    "窗口字节",
 	"winner_stream":   "胜者单流",
+	"mode":            "模式",
+	"usable_sources":  "可用源数",
+	"per_source":      "单源并发上限",
+	"shard_size":      "分片大小",
+	"first_shard":     "首片大小",
+	"race":            "竞速开关",
+	"range_probe":     "Range 探测",
+	"range_supported": "支持区间",
+	"guard":           "对账结果",
+	"guard_bytes":     "对账字节",
+	"shard":           "分片序号",
+	"winner":          "胜出方",
+	"threshold":       "门槛字节",
+	"skipped_breaker": "跳过熔断源数",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。
