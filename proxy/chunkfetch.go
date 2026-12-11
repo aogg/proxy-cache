@@ -521,6 +521,12 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		if run.isAborted() {
 			return
 		}
+		// 该片绑定的源已在「预探测按实测吞吐收敛」中被剔除：立刻把片（从 received 续拉）
+		// 交还队列给快源，绝不在被判慢的源上继续占带宽（也不发新的 Range 请求）。
+		if run.taskSourcePruned(task) {
+			run.requeueTask(task)
+			return
+		}
 		// 首分片竞速（chunked-download-shard-race）：先由 chunkrace.go 决定保留哪一路；
 		// handled=true 表示本任务已被竞速流程处理（完成/失败/重新排队）。
 		if attempt == 0 && useWinner && run.shardRace {
@@ -583,11 +589,15 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				run.handleSourceTaskFailure(task, src, verr, chunkFailureBadRange)
 				return
 			}
-			// 跨源内容对账：非胜者源拉取的该片前 64KB 必须与胜者同偏移字节逐字节一致
-			if received == 0 && !src.isWinner {
-				guard := run.taskGuard(task)
-				if len(guard) > 0 && !task.guardUnavailable {
-					if gerr := run.feedGuardPrefix(task, stream, guard); gerr != nil {
+			// 跨源内容对账（内容一致性红线）：非胜者源从**任何偏移**续拉时，接下来这段
+			// 64KB 都必须与「胜者源同偏移」字节逐字节一致。
+			//   - received==0：offset = 片起点，guard 取 [start, start+64KB)；
+			//   - received>0（源被剔除/失败后换源续拉）：offset = start+received，guard 必须
+			//     按这个偏移取——绝不能拿片起点 guard 去比片中部字节（错位 1 字节就误判）。
+			if !src.isWinner {
+				guard, guardOK := run.taskGuardAt(task, offset)
+				if guardOK && len(guard) > 0 {
+					if gerr := run.feedGuardPrefix(task, stream, offset, guard); gerr != nil {
 						run.detachTaskRes(task, stream.res)
 						stream.res.Close()
 						kind, sourceFault := guardErrorVerdict(gerr)
@@ -602,7 +612,7 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 							run.s.log.Warn("多源分片跨源对账不一致，判该源坏并换源重拉该片",
 								run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 									"candidate", truncate(src.cand.url, 300),
-									"shard", task.index, "range_start", task.start,
+									"shard", task.index, "range_start", offset,
 									"guard_bytes", len(guard), "guard", "mismatch",
 									"reason", chunkSourceReasonGuardMismatch, "err", gerr)...)
 						}
@@ -655,7 +665,7 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		if errors.Is(readErr, errChunkAborted) || errors.Is(readErr, errChunkAbandoned) {
 			return
 		}
-		if errors.Is(readErr, errChunkYield) {
+		if errors.Is(readErr, errChunkYield) || errors.Is(readErr, errChunkSourcePruned) {
 			run.requeueTask(task)
 			return
 		}
@@ -758,15 +768,15 @@ func (run *chunkDownloadRun) guardScopeError(task *chunkTask) error {
 	return nil
 }
 
-// feedGuardPrefix 从该源流里读出「该片前 64KB」并与胜者 guard 逐字节比较：
+// feedGuardPrefix 从该源流里读出「offset 起的这段 guard 字节」并与胜者同偏移字节逐字节比较：
 // 一致才把这段字节写入分片缓冲；不一致返回 errChunkGuardMismatch（调用方判源坏、换源）。
 // 读出的前缀若超过 guard 长度（探测首块较大），剩余部分保留在 stream.first 供 readTask 续读。
 //
-// 对齐前提（调用方保证）：只有 received==0 时才调用，且该次 Range 请求的起点 = 该片
-// 起点（fetchTask 里 offset = start + received = start），因此本函数读到的正是
-// [task.start, task.start+len(guard)) —— 与 taskGuard 取的「胜者同偏移 guard」逐字节同源。
-// 一旦这个前提被破坏（received>0）就不做对账（绝不拿不同偏移的字节乱比）。
-func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStream, guard []byte) error {
+// 对齐前提（调用方保证）：本次 Range 请求的起点 = offset（fetchTask 里 offset = start +
+// received），因此本函数读到的正是 [offset, offset+len(guard)) —— 与 taskGuardAt 按同一
+// offset 取的胜者字节逐字节同源。received>0（换源续拉）同样成立，且**必须**按 offset 取
+// guard：拿片起点 guard 去比片中部字节，错位 1 字节就会误判该源内容不一致。
+func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStream, offset int64, guard []byte) error {
 	need := len(guard)
 	if need == 0 {
 		return nil
@@ -803,8 +813,8 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 				if err := run.guardScopeError(task); err != nil {
 					return err
 				}
-				return fmt.Errorf("分片 [%d-%d] 对账前缀读取失败（已收 %d/%d 字节）: %w",
-					task.start, task.end, len(prefix), need, rerr)
+				return fmt.Errorf("分片 [%d-%d] 偏移 %d 对账前缀读取失败（已收 %d/%d 字节）: %w",
+					task.start, task.end, offset, len(prefix), need, rerr)
 			}
 		}
 	}
@@ -812,15 +822,16 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 		if err := run.guardScopeError(task); err != nil {
 			return err
 		}
-		return fmt.Errorf("分片 [%d-%d] 对账前缀不足（已收 %d/%d 字节）", task.start, task.end, len(prefix), need)
+		return fmt.Errorf("分片 [%d-%d] 偏移 %d 对账前缀不足（已收 %d/%d 字节）",
+			task.start, task.end, offset, len(prefix), need)
 	}
 	// 比较之前再确认一次范围：读满 64KB 期间可能已经被并发作废
 	if err := run.guardScopeError(task); err != nil {
 		return err
 	}
-	if !guardMatches(task, prefix) {
-		return fmt.Errorf("%w: 分片 [%d-%d] 前 %d 字节与胜者源不一致",
-			errChunkGuardMismatch, task.start, task.end, need)
+	if !guardMatchesBytes(guard, prefix) {
+		return fmt.Errorf("%w: 分片 [%d-%d] 偏移 %d 起 %d 字节与胜者源不一致",
+			errChunkGuardMismatch, task.start, task.end, offset, need)
 	}
 	if err := run.appendBlock(task, prefix); err != nil {
 		// 写入缓冲被拒绝（本流已终止 / 该片已作废）：同属「与源无关」，绝不判源坏
@@ -850,6 +861,11 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 		// 该片已作废（回退胜者单流后其余片全部作废）：立即收手，绝不再读
 		if run.taskAbandoned(task) {
 			return errChunkAbandoned
+		}
+		// 该片绑定的源已被预探测收敛剔除（实测太慢）：立即收手，把片从 received 交还队列，
+		// 由快源接着拉——绝不在被判慢的源上继续读。
+		if run.taskSourcePruned(task) {
+			return errChunkSourcePruned
 		}
 		// 后片让路（见 errChunkYield）：游标片没人拉时不能死等缓冲空间
 		if run.shouldYieldForCursor(task) {
@@ -923,7 +939,7 @@ func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStrea
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	lastTouch := time.Now()
-	for !run.aborted && !task.abandoned && task.bufBytes >= chunkBufferLimit {
+	for !run.aborted && !task.abandoned && !run.taskSourcePrunedLocked(task) && task.bufBytes >= chunkBufferLimit {
 		// 缓冲满且游标所在的片没人拉：立刻让路（否则后片占着 lane 与前片缓冲互相等死）
 		if task.start > run.next && run.cursorNeedsLaneLocked() {
 			return false

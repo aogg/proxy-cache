@@ -335,13 +335,19 @@ fallback-direct: true
 #   多源加速 = 多个候选源从**同一偏移**赛跑、谁快用谁（带宽被平分，只增加容错、不增加吞吐）；
 #   真分片   = 把剩余区间按 shard-size 切成多个任务，由 lane 队列领取；每个任务发一条
 #            `Range: bytes=start-end`，服务端按绝对偏移严格有序合并输出。
-#   sources: winner（现行为）= 全部分片打同一个胜出候选 URL；sources: multi（多源分片）=
-#            分片按 round-robin 分配到不同候选镜像源，单源在飞不超过 per-source。
+#   sources: multi（默认，多源分片）= 预探测按实测吞吐收敛源池后，把分片分配到不同候选
+#            镜像源，单源在飞不超过 per-source；sources: winner（旧行为）= 全部分片打同一
+#            个胜出候选 URL，显式写 winner 仍可回退。
 #
-# 为什么默认 sources: winner：本机实测不同镜像源差异极大（558MB 层：daocloud 源开 8 路
+# 为什么默认 sources: multi：本机实测不同镜像源差异极大（558MB 层：daocloud 源开 8 路
 # 同源分片只有约 86KB/s，1panel 单路约 250-300KB/s，kspeeder 冷读约 470KB/s）——把多路
-# 压在同一源上会互相拖慢，所以多源分片默认单源只跑 1 片、全局上限被「源数 × per-source」
-# 收窄；是否把默认切到 multi 等待压测结论。
+# 压在同一源上会互相拖慢，所以多源分片单源只跑 1 片、全局上限被「源数 × per-source」收窄。
+# 2026-12-11 进一步实测（真实 277MB docker layer、11 个候选源、90 秒窗口）：
+#   * 11 个源一起上：1.37MB/s、105KB/s、178KB/s（忽高忽低）；
+#   * 只留 3 个真正可用的源（1panel / kspeeder / v2raya）+ 4MB 分片：439KB/s、449KB/s
+#     （两次几乎一样，稳定）；3MB 分片反而更差（分片太多，预探测/guard 开销占比高）。
+#   结论：源池里混入慢源会被**有序输出的头阻塞**放大，因此 multi 默认按预探测实测吞吐
+#   只保留前 N 个源（chunked-download-max-sources，默认 3），剔除 < 最快源 50% 的源。
 #
 # 生效条件（全部满足才启用；缺一即退回旧行为，不会报错）：
 #   ① GET；② 客户端未带 Range（带 Range 的请求只允许返回请求区间，分片会越过区间）；
@@ -354,14 +360,16 @@ fallback-direct: true
 #
 # 分片计划（区间完整性红线：首尾相接、无空洞、无重复、覆盖 [起点, 总长-1]）：
 #   - 首片 chunked-download-first-shard-size（默认 3MB；默认仍优先接管胜者既有连接以最快
-#     出首字节），其余按 chunked-download-shard-size（0=自动：<256MB 用 8MB、<1GB 用 16MB、
-#     <4GB 用 32MB、更大用 64MB）；实际每片保证 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）；
+#     出首字节），其余按 chunked-download-shard-size（0=自动：<1GB 用 4MB、<4GB 用 8MB、
+#     更大用 16MB）；实际每片保证 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）；
 #   - 任务数可能上百，但**未领取的任务不分配缓冲**：内存上界 = 实际在飞 lane 数 × 1MB。
 #
-# 多源内容一致性（红线）：非胜者源拉某片时，该片前 64KB（不足取整片）先与「胜者源同偏移
-# 的 64KB」逐字节对账（胜者 guard 用一条独立 64KB Range 取得并缓存，每个分片边界一次）；
-# 不一致立即判该源坏、该片作废并换源，坏字节绝不进入客户端流与缓存。胜者本身取不到 guard
-# （不支持 Range/请求失败）时跳过对账但输出一次 Warn；写缓存前的 sha256/长度强校验不变。
+# 多源内容一致性（红线）：非胜者源拉某片时，该片**接下来这段 64KB**（不足取整片）先与
+# 「胜者源**同偏移**的 64KB」逐字节对账；换源续拉（received>0）时同样按 start+received
+# 这个偏移取证，绝不拿片起点字节去比片中部（错位 1 字节就判不一致）。guard 按偏移缓存
+# （每片最多 2 个偏移）。不一致立即判该源坏、该片从 received 续拉给其它源，坏字节绝不
+# 进入客户端流与缓存。胜者本身取不到 guard（不支持 Range/请求失败）时跳过对账但输出一次
+# Warn；写缓存前的 sha256/长度强校验不变。
 #
 # 互斥（硬性）：本流由分片调度器接管时，慢速升级（slow-download-speed）与时间驱动多源
 # 补充（blob-concurrency-interval）**一律不启用**——绝不允许两套并发同时拉同一段字节。
@@ -375,6 +383,17 @@ fallback-direct: true
 #     连接还活着就直接读到对象末尾，否则用胜者 URL 发一条 Range 单流接着读；回退后仍失败
 #     → 终止本次响应（已发字节保留，半截数据绝不入库）；
 #   - 客户端断开 → 立即关闭全部分片上游连接（断开即停，不再继续读上游填缓存）。
+#
+# 源池预探测与按吞吐收敛（chunked-download-sources: multi 时自动进行）：
+#   commit 之后、首片已在出数的前提下，**并行**对每个非胜者源做一次 64KB Range 预探测：
+#     * 能力筛查：206 + 合法 Content-Range + 64KB 能读齐，否则直接剔除（不计自适应失败）；
+#     * 吞吐测速：记录「从发起请求（含建连/TLS）到读满 64KB 的 wall time」换算 probeBps；
+#     * 全部探测结束后按 probeBps 从高到低只保留前 N 个非胜者源（胜者源始终保留，不占这
+#       N 个名额），并把吞吐 < 最快源 50% 的源直接剔除（reason=slow_probe）；
+#     * 被剔除源上尚未收满的分片 requeue，下次从 received 续拉给快源，绝不重放；
+#     * 探测期间（最长 3s）该源不分配给分片 lane，全部结束后立即按排名放行。
+#   日志「多源分片源池按实测吞吐收敛」带 selected(保留源数)/removed_sources(剔除源数)/
+#   max_sources/fastest_bps/threshold_bps/probe_bps(每个源的实测吞吐)/requeued。
 #
 # 分片竞速（chunked-download-shard-race: true，手工记录「竞速策略A」最小版）：
 #   首分片在主源之外再起 1 个备源并行拉同一区间（两路各读到片内 5%，至少 64KB 作为判定
@@ -395,11 +414,14 @@ fallback-direct: true
 # chunked-download-concurrency    初始分片并发路数（默认 4，取值 [2, 40]，越界启动报错；
 #                                 显式 0 = 沿用默认 4）
 # chunked-download-max-concurrency 自适应并发上限（默认 16，取值 [2, 40]，且不得小于初始
-#                                 路数；多源模式下真实上限还会被「源数 × per-source」收窄）
+#                                 路数；多源模式下真实上限还会被「源数 × per-source」收窄；
+#                                 winner 模式（只有胜者源）的实际生效上限仍钳到 8）
 # chunked-download-min-size       启用分片的最小对象体积（默认 64MB；0 = 不设门槛；
 #                                 另受 3MB 分片硬下限约束）
 # chunked-download-adaptive       自适应并发开关（默认 true；false = 固定初始路数）
-# chunked-download-sources        分片来源模式（默认 winner；multi = 多源分片）
+# chunked-download-sources        分片来源模式（默认 multi 多源分片；winner = 旧行为）
+# chunked-download-max-sources    multi 源池按实测吞吐收敛后的源数上限（默认 3，允许 [1,8]；
+#                                 胜者源始终保留、不占这 N 个名额）
 # chunked-download-shard-size     常规分片大小（0 = 自动档；显式值必须在 [3MB,100MB]）
 # chunked-download-first-shard-size 首分片大小（默认 3MB；必须在 [3MB,100MB]）
 # chunked-download-per-source     单源最多同时在飞的分片数（默认 1，允许 [1,4]）
@@ -411,7 +433,8 @@ fallback-direct: true
 #     content_length_unknown / chunked_too_small / chunked_shard_too_small /
 #     upstream_no_range / no_winner_candidate / already_complete / remaining_too_small；
 #   - 源被剔除的 reason：range_unsupported / guard_mismatch / bad_content_range /
-#     html_page / read_failure / breaker_cooldown；
+#     html_page / read_failure / connect_failure / breaker_cooldown / slow_probe（预探测
+#     实测吞吐低于门槛或排名在前 N 之外）；
 #   - 进度日志「流式透传进度」的 sources 字段在分片模式下 = 当前活跃分片路数；
 #   - 自适应每次结算输出「真分片下载自适应并发决策」，带 window_bytes(窗口字节)/
 #     window_speed(窗口速率)/gain(吞吐增益)/failures(失败次数)/lanes(结算后路数) 与 reason：
@@ -424,7 +447,8 @@ fallback-direct: true
 #chunked-download-max-concurrency: 16
 #chunked-download-min-size: 64MB
 #chunked-download-adaptive: true
-#chunked-download-sources: winner
+#chunked-download-sources: multi
+#chunked-download-max-sources: 3
 #chunked-download-shard-size: 0
 #chunked-download-first-shard-size: 3MB
 #chunked-download-per-source: 1
@@ -664,7 +688,8 @@ domain-rules:
     # chunked-download-max-concurrency: 16    # 该规则自适应并发上限（[2,40]，且 >= 初始路数）
     # chunked-download-min-size: 64MB         # 该规则的体积门槛（0 = 不设门槛）
     # chunked-download-adaptive: true         # 该规则是否启用自适应并发（false = 固定初始路数）
-    # chunked-download-sources: multi         # 该规则的分片来源（winner / multi）
+    # chunked-download-sources: multi         # 该规则的分片来源（multi 默认 / winner 旧行为）
+    # chunked-download-max-sources: 3         # 该规则源池按实测吞吐收敛后的源数上限（[1,8]）
     # chunked-download-shard-size: 8MB        # 该规则常规分片大小（0 = 自动档；[3MB,100MB]）
     # chunked-download-first-shard-size: 3MB  # 该规则首片大小（[3MB,100MB]）
     # chunked-download-per-source: 2          # 该规则单源在飞上限（[1,4]）

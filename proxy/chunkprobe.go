@@ -1,27 +1,28 @@
-// chunkprobe.go —— 多源分片的「源池轻量 Range 预探测」。
+// chunkprobe.go —— 多源分片的「源池轻量 Range 预探测 + 按实测吞吐收敛」。
 //
-// 实测动机（2026-12-11，真实 277MB docker layer，11 个镜像候选，multi 模式）：开头 1 秒
-// 内连续剔除 7 个坏源（401 / 403 / 525 / DNS 失败 / 忽略 Range），这些源并不是「慢慢变坏」，
-// 而是**一开始就没有分片能力**。让分片 lane 逐个去撞它们，代价是：每个坏源都要占一路 lane
-// 去做一次注定失败的请求，而好源那几路本来可以立刻跑满。
+// 实测动机（2026-12-11，真实 277MB docker layer，11 个镜像候选，multi 模式）：
+//  1. 开头 1 秒内连续剔除 7 个坏源（401 / 403 / 525 / DNS 失败 / 忽略 Range），这些源不是
+//     「慢慢变坏」，而是**一开始就没有分片能力**——让分片 lane 逐个去撞它们，代价是每个坏源
+//     都占一路 lane 做一次注定失败的请求；
+//  2. 剩下的源差别极大：11 个源一起上时吞吐在 105KB/s ~ 1.37MB/s 之间乱跳，只保留 3 个真正
+//     可用的源（1panel / kspeeder / v2raya）+ 4MB 分片则稳定 439~449KB/s。**源池里混入慢源
+//     会被有序输出的头阻塞放大**——游标卡在慢源那片，后面各片最多各存 1MB 然后全部停摆。
 //
-// 本文件做的事：commit 之后、首片已经在出数的前提下，**并行**对源池里每个非胜者源做一次
-// 「64KB Range」轻量探测（短超时），只验证三件事：
-//  1. 能建连、能拿到响应头（DNS / 连接 / TLS / 代理都通）；
-//  2. 响应是 206 且 Content-Range 与请求区间完全一致（不忽略 Range）；
-//  3. 这段 64KB 能真的读齐（不是「头快身断」或 HTML 反爬页）。
+// 本文件做两件事（都在 commit 之后、首片已经在出数的前提下异步进行，绝不阻塞首片）：
+//   - 能力筛查：对每个非胜者源做一次「64KB Range」轻量探测（短超时），验证能建连、206 +
+//     合法 Content-Range、64KB 能真的读齐；失败源直接剔除、不进源池。探测**永远不计入自适应
+//     窗口失败**（它是「筛掉没有分片能力的源」，不是「当前网络退化的证据」）。
+//   - 吞吐测速：预探测同时记录「从发起请求（含建连/TLS）到读满 64KB 的 wall time」，换算
+//     probeBps；全部探测结束后按 probeBps 收敛源池（chunked-download-max-sources，默认 3）：
+//     只保留排名前 N 个非胜者源（胜者源始终保留、不占这 N 个名额），并把吞吐低于「最快源
+//     50%」的源直接剔除。被剔除源上尚未收满的分片从 received 续拉给快源，绝不重放。
 //
-// 探测失败的源直接剔除、不进源池；探测**永远不计入自适应窗口失败**（它是「筛掉没有分片
-// 能力的源」，不是「当前网络退化的证据」，见 chunkSourceFailure）。
+// 探测期间不超发：被探测的源在 chunkSourceProbeHoldMax（3s）内不分配给分片 lane（避免
+// 64KB 探测与分片请求同时压同一个镜像源）；单个源探测一结束即可领片，全部结束后立即
+// 解除占用（finalizeProbeSelection 清 probeUntil），按排名放行。
 //
-// 绝不阻塞首片出数：
-//   - 0 号片照旧接管胜者既有连接，预探测只针对非胜者源；
-//   - 探测期间该源暂不分配给分片 lane（避免 64KB 探测与分片同时压同一个镜像源），但这个
-//     「占用」有硬上限 chunkSourceProbeHoldMax：到点后无论探测是否结束都恢复可分配，
-//     绝不让一个卡住的探测把并发爬坡拖住。
-//
-// 内容一致性不在预探测里判断：跨源字节仍由 fetchTask 的 64KB guard 逐字节对账 + 写缓存前
-// 的 sha256/长度强校验兜底（预探测只做「能力筛查」，不降低红线）。
+// 内容一致性不在预探测里判断：跨源字节仍由 fetchTask 的「按偏移 guard」逐字节对账 + 写缓存
+// 前的 sha256/长度强校验兜底（预探测只做能力与速度筛查，不降低红线）。
 
 package proxy
 
@@ -29,8 +30,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"proxy-cache/config"
 )
 
 const (
@@ -42,21 +47,36 @@ const (
 	chunkSourceProbeBytes = int64(chunkGuardBytes)
 	// chunkSourceProbeHoldMax 预探测「占用源选择」的最长时间：探测期间该源暂不分配给分片
 	// lane，超过这个时间一律恢复可分配（探测本身继续跑，失败照旧剔除）。
-	chunkSourceProbeHoldMax = time.Second
+	// 3s：源池收敛必须等探测出结果，1s 太短会让未探测完的源被大量派片（实测吞吐因此乱跳）；
+	// 但它只影响「源选择」，首片照旧由胜者既有连接立刻出数，绝不阻塞首字节。
+	chunkSourceProbeHoldMax = 3 * time.Second
+	// chunkSourceProbeMinRatio 吞吐门槛比例：低于「最快源 probeBps 的 50%」的源直接剔除
+	//（即使还没到 N 个上限）。半速源在有序输出里已经足以让游标长期等它。
+	chunkSourceProbeMinRatio = 0.5
 )
 
 // sourceProbeOutcome 一次源预探测的结果：ok=true 表示该源可承担分片；否则 reason 为剔除
-// 原因枚举（chunkSourceReason*），err 为具体错误（日志用）。
+// 原因枚举（chunkSourceReason*），err 为具体错误（日志用）。bps 为实测吞吐（B/s）。
 type sourceProbeOutcome struct {
-	ok     bool
-	reason string
-	err    error
+	ok      bool
+	reason  string
+	err     error
+	bps     float64
+	elapsed time.Duration
+}
+
+// probeBpsLabel 把实测吞吐格式化为人类可读速率（日志字段；无样本输出 "-"）。
+func probeBpsLabel(bps float64) string {
+	if bps <= 0 {
+		return "-"
+	}
+	return humanBytes(int64(bps)) + "/s"
 }
 
 // startSourcePreprobe 启动源池预探测（异步，绝不阻塞首片出数）。返回的 stop 函数会先取消
 // 全部探测再等 goroutine 收手——调用方（merge）defer 它，保证不泄漏请求。
 //
-// 只在 multi 模式 + 有多个源时启用；winner 模式（现有行为）完全不受影响。
+// 只在 multi 模式 + 有多个源时启用；winner 模式（现行为）完全不受影响。
 func (run *chunkDownloadRun) startSourcePreprobe() func() {
 	noop := func() {}
 	if run == nil || run.pool == nil || run.pool.winnerOnly || !run.eff.ChunkedSourcesMulti() {
@@ -68,10 +88,8 @@ func (run *chunkDownloadRun) startSourcePreprobe() func() {
 		if src.removed || src.isWinner || src.probing {
 			continue
 		}
-		// 已经在被 lane 使用的源不重复探测（它的成败由 lane 自己反馈，别重复打同一源）
-		if src.active > 0 {
-			continue
-		}
+		// 已由其它 lane 在使用（active>0）的源同样要探测：它的实测吞吐（含当前争用）正是
+		// 源池排名需要的依据，探测本身只有 64KB，不会显著影响该 lane。
 		src.probing = true
 		targets = append(targets, src)
 	}
@@ -92,10 +110,14 @@ func (run *chunkDownloadRun) startSourcePreprobe() func() {
 			defer wg.Done()
 			out := run.probeSource(ctx, src)
 			run.mu.Lock()
-			src.probing = false
+			if out.ok && out.bps > 0 {
+				src.probeBps = out.bps
+				src.probed = true
+			}
+			// 注意：这里**不**解除 probing——全部探测结束后由 finalizeProbeSelection 统一
+			// 按排名放行（「预探测完成后再按排名放行」，避免慢源在收敛完成前抢到分片）。
 			run.mu.Unlock()
 			if out.ok || ctx.Err() != nil {
-				run.broadcast()
 				return
 			}
 			run.markSourceBadPreprobe(src, out.reason, out.err)
@@ -103,13 +125,19 @@ func (run *chunkDownloadRun) startSourcePreprobe() func() {
 			run.ensureLanes()
 		}()
 	}
-	run.s.log.Debug("多源分片源池预探测已启动（每源 64KB Range + 短超时；失败源直接不进源池）",
+	run.s.log.Debug("多源分片源池预探测已启动（每源 64KB Range + 短超时 + 实测吞吐排名；失败源直接不进源池）",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 			"sources", len(targets), "per_source", run.perSource,
+			"max_sources", run.maxSources,
 			"mode", run.sourcesMode, "hold_max", chunkSourceProbeHoldMax.String())...)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
+		// 全部探测结束：按实测吞吐收敛源池并立即解除「未探测完不派片」的占用。
+		// 已取消（merge 退出）时不再做选择——没有后续分片要拉了。
+		if ctx.Err() == nil {
+			run.finalizeProbeSelection()
+		}
 		close(done)
 	}()
 	return func() {
@@ -118,10 +146,112 @@ func (run *chunkDownloadRun) startSourcePreprobe() func() {
 	}
 }
 
-// probeSource 对一个源做一次轻量 Range 预探测（64KB / 短超时）。
+// finalizeProbeSelection 预探测全部结束后按实测吞吐收敛源池（chunked-download-max-sources）：
+//
+//   - 只对「有 probeBps 结论的非胜者源」排名（胜者源始终保留、不占 N 个名额——它的既有连接
+//     负责 0 号片，即使它比其它源慢也仍要留一路立即出首片）；
+//   - 吞吐低于「最快源 probeBps × 50%」的源直接剔除（即使还没到 N 个上限）：慢源会被有序
+//     输出的头阻塞放大，混在源池里只会让吞吐忽高忽低；
+//   - 其余按 probeBps 从高到低只保留前 N 个；
+//   - 被剔除源上「已派且尚未收满」的分片放回队列，从 received 续拉给快源，绝不重放；
+//   - 放行：probeUntil 清零，让保留的源立刻可以领片（不必再等 3s 占用窗口）。
+//
+// 剔除走 markSourceBadLocked 的同一套语义：立即收缩容量、不计自适应窗口失败（源能跑只是
+// 慢，不是网络退化的证据）。
+func (run *chunkDownloadRun) finalizeProbeSelection() {
+	if run == nil || run.pool == nil {
+		return
+	}
+	type probeStat struct {
+		src *chunkSource
+		bps float64
+	}
+	var stats []probeStat
+	run.mu.Lock()
+	// 探测已结束：立刻解除占用，按排名放行保留的源（探测期间未探测完的源一律不派片）
+	for _, src := range run.pool.sources {
+		src.probing = false
+		if src.removed || src.isWinner || !src.probed || src.probeBps <= 0 {
+			continue
+		}
+		stats = append(stats, probeStat{src: src, bps: src.probeBps})
+	}
+	run.pool.probeUntil = time.Time{}
+	// 同速按 URL 稳定排序：测试与日志可复现（不依赖 goroutine 完成顺序）
+	sort.SliceStable(stats, func(i, j int) bool {
+		if stats[i].bps != stats[j].bps {
+			return stats[i].bps > stats[j].bps
+		}
+		return stats[i].src.cand.url < stats[j].src.cand.url
+	})
+	fastest := 0.0
+	if len(stats) > 0 {
+		fastest = stats[0].bps
+	}
+	limit := run.maxSources
+	if limit < config.ChunkedDownloadMaxSourcesMin {
+		limit = config.DefaultChunkedDownloadMaxSources
+	}
+	threshold := fastest * chunkSourceProbeMinRatio
+	kept := 0
+	var removedStats []probeStat
+	for _, st := range stats {
+		if kept < limit && st.bps >= threshold {
+			kept++
+			continue
+		}
+		removedStats = append(removedStats, st)
+	}
+	run.mu.Unlock()
+	// 逐个剔除（在锁外走标准剔除路径：日志带 reason=slow_probe、立即收缩容量、不计窗口）
+	for _, st := range removedStats {
+		run.markSourceBad(st.src, chunkSourceFailure{reason: chunkSourceReasonSlowProbe},
+			fmt.Errorf("预探测实测 %s 低于门槛 %s（或排名在前 %d 个之外）",
+				probeBpsLabel(st.bps), probeBpsLabel(threshold), limit))
+	}
+	run.mu.Lock()
+	// 被剔除源上「已派且尚未收满」的分片：此刻未被 lane 持有的直接 requeue（从 received 续拉）；
+	// 正被 lane 读取的由那条 lane 自己发现源已被剔除后交还队列。
+	requeued := run.requeueTasksOnRemovedSourcesLocked()
+	usable, capacity := 0, 0
+	if run.pool != nil {
+		usable = run.pool.usableLocked()
+		capacity = run.pool.capacityLocked()
+	}
+	lanes := run.desired
+	run.mu.Unlock()
+	run.broadcast()
+	// 立即按排名放行：源池收敛前分片只能压在胜者源上，收敛完成后必须马上把快源的 lane
+	// 拉起来（否则要等某条 lane 退出或周期节拍，白白浪费几秒带宽）。
+	run.ensureLanes()
+	if len(stats) == 0 && len(removedStats) == 0 {
+		return
+	}
+	// 每个源的实测吞吐一并输出（排障时直接看「留下了谁、为什么剔掉谁」）
+	parts := make([]string, 0, len(stats))
+	for _, st := range stats {
+		parts = append(parts, truncate(st.src.cand.url, 80)+"="+probeBpsLabel(st.bps))
+	}
+	run.s.log.Info("多源分片源池按实测吞吐收敛",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"mode", run.sourcesMode,
+			"selected", kept, "removed_sources", len(removedStats),
+			"max_sources", limit,
+			"fastest_bps", probeBpsLabel(fastest),
+			"threshold_bps", probeBpsLabel(threshold),
+			"probe_bps", strings.Join(parts, "; "),
+			"requeued", requeued,
+			"usable_sources", usable, "capacity", capacity, "lanes", lanes,
+			"winner", truncate(run.cand.url, 300))...)
+}
+
+// probeSource 对一个源做一次轻量 Range 预探测（64KB / 短超时），并实测吞吐。
 //
 // 复用 startUpstream（请求头白名单 / 该源自己的代理与 TLS / docker token dance / 看门狗），
 // 绝不另造一套回源逻辑；区间起点取分片计划起点，和真正要拉的分片同偏移。
+//
+// probeBps = 64KB / 「从发起请求到读满 64KB 的 wall time」：**含建连与 TLS**，反映真实首包
+// 成本——这正是它比「声明长度/耗时」之类估算更可信的地方（实测慢源光 TLS 握手就要 3.5s）。
 func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSource) sourceProbeOutcome {
 	start := run.planStart
 	end := start + chunkSourceProbeBytes - 1
@@ -133,6 +263,7 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 	}
 	ctx, cancel := context.WithTimeout(parent, chunkSourceProbeTimeout)
 	defer cancel()
+	begin := time.Now()
 	res, err := run.s.startUpstream(ctx, run.r, src.cand, run.eff,
 		fmt.Sprintf("bytes=%d-%d", start, end), nil, nil)
 	if err != nil {
@@ -175,17 +306,24 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 			}
 		}
 	}
+	elapsed := time.Since(begin)
 	if got < need {
 		if ctx.Err() != nil {
 			return sourceProbeOutcome{
-				reason: chunkSourceReasonConnectFailure,
-				err:    fmt.Errorf("预探测 %s 内未拿到 %d 字节（已收 %d）", chunkSourceProbeTimeout, need, got),
+				reason:  chunkSourceReasonConnectFailure,
+				elapsed: elapsed,
+				err:     fmt.Errorf("预探测 %s 内未拿到 %d 字节（已收 %d）", chunkSourceProbeTimeout, need, got),
 			}
 		}
 		return sourceProbeOutcome{
-			reason: chunkSourceReasonBadRange,
-			err:    fmt.Errorf("预探测区间字节不足（已收 %d/%d 字节）", got, need),
+			reason:  chunkSourceReasonBadRange,
+			elapsed: elapsed,
+			err:     fmt.Errorf("预探测区间字节不足（已收 %d/%d 字节）", got, need),
 		}
 	}
-	return sourceProbeOutcome{ok: true}
+	bps := 0.0
+	if elapsed > 0 {
+		bps = float64(need) / elapsed.Seconds()
+	}
+	return sourceProbeOutcome{ok: true, bps: bps, elapsed: elapsed}
 }

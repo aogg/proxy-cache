@@ -1,12 +1,12 @@
 package config
 
 // config_chunked_test.go —— 真分片下载配置（chunked-download-*）的缺省值、校验与覆盖解析：
-//   - 缺省值：开启 / 4 路 / 上限 16 / 64MB / 自适应开 / winner / 自动分片大小 / 首片 3MB /
-//     单源 1 路 / 竞速关 / Range 探测开；
+//   - 缺省值：开启 / 4 路 / 上限 16 / 64MB / 自适应开 / **multi** / 自动分片大小 / 首片 3MB /
+//     单源 1 路 / 竞速关 / Range 探测开 / **源数上限 3**；
 //   - 校验：并发路数 [2,40]、上限不小于初始路数、分片大小 [3MB,100MB]、来源模式
-//     winner|multi、单源上限 [1,4]、体积门槛非负；规则级同款校验；
+//     winner|multi、单源上限 [1,4]、源数上限 [1,8]、体积门槛非负；规则级同款校验；
 //   - 解析：全局值进入 Options；规则级覆盖全局；「规则初始路数 8 + 全局上限 4」跨层级
-//     组合被钳制；自动分片大小的四档边界与硬上下限。
+//     组合被钳制；自动分片大小的三档边界（<1GB 4MB / <4GB 8MB / 更大 16MB）与硬上下限。
 
 import (
 	"os"
@@ -40,8 +40,11 @@ func TestChunkedDownloadDefaults(t *testing.T) {
 	if !c.GlobalChunkedDownloadAdaptive() {
 		t.Error("chunked-download-adaptive 缺省应为 true（自适应开启）")
 	}
-	if got := c.GlobalChunkedDownloadSources(); got != ChunkedDownloadSourcesWinner {
-		t.Errorf("chunked-download-sources 缺省 = %q, want %q", got, ChunkedDownloadSourcesWinner)
+	if got := c.GlobalChunkedDownloadSources(); got != ChunkedDownloadSourcesMulti {
+		t.Errorf("chunked-download-sources 缺省 = %q, want %q（最终默认启用多源分片）", got, ChunkedDownloadSourcesMulti)
+	}
+	if got := c.GlobalChunkedDownloadMaxSources(); got != DefaultChunkedDownloadMaxSources {
+		t.Errorf("chunked-download-max-sources 缺省 = %d, want %d", got, DefaultChunkedDownloadMaxSources)
 	}
 	if got := c.GlobalChunkedDownloadShardSize(); got != DefaultChunkedDownloadShardSize {
 		t.Errorf("chunked-download-shard-size 缺省 = %d, want 0（自动档）", got)
@@ -71,23 +74,28 @@ func TestChunkedDownloadDefaults(t *testing.T) {
 	if DefaultChunkedDownloadFirstShardSize != ChunkedShardMinSize {
 		t.Errorf("缺省首片 = %d, want 3MB", DefaultChunkedDownloadFirstShardSize)
 	}
+	if DefaultChunkedDownloadMaxSources != 3 {
+		t.Errorf("缺省源数上限 = %d, want 3", DefaultChunkedDownloadMaxSources)
+	}
+	if DefaultChunkedDownloadSources != ChunkedDownloadSourcesMulti {
+		t.Errorf("缺省来源模式 = %q, want multi", DefaultChunkedDownloadSources)
+	}
 }
 
-// TestAutoChunkShardSize 验证自动分片大小的四档（<256MB 8MB / <1GB 16MB / <4GB 32MB /
-// 更大 64MB）与 [3MB,100MB] 硬钳制。
+// TestAutoChunkShardSize 验证自动分片大小的三档（<1GB 4MB / <4GB 8MB / 更大 16MB）与
+// [3MB,100MB] 硬钳制（最终方案：小分片 + 少源，实测最稳）。
 func TestAutoChunkShardSize(t *testing.T) {
 	cases := []struct {
 		total int64
 		want  int64
 	}{
-		{10 << 20, 8 << 20},
-		{255 << 20, 8 << 20},
-		{256 << 20, 16 << 20},
-		{1<<30 - 1, 16 << 20},
-		{1 << 30, 32 << 20},
-		{4<<30 - 1, 32 << 20},
-		{4 << 30, 64 << 20},
-		{200 << 30, 64 << 20},
+		{10 << 20, 4 << 20},
+		{255 << 20, 4 << 20},
+		{1<<30 - 1, 4 << 20},
+		{1 << 30, 8 << 20},
+		{4<<30 - 1, 8 << 20},
+		{4 << 30, 16 << 20},
+		{200 << 30, 16 << 20},
 	}
 	for _, tt := range cases {
 		if got := AutoChunkShardSize(tt.total); got != tt.want {
@@ -143,6 +151,11 @@ func TestChunkedDownloadValidate(t *testing.T) {
 			wantErr: "chunked-download-per-source"},
 		{name: "单源上限高于 4 报错", mutate: func(c *Config) { c.ChunkedDownloadPerSource = intPtr(5) },
 			wantErr: "chunked-download-per-source"},
+		{name: "源数上限为 0 合法（沿用默认）", mutate: func(c *Config) { c.ChunkedDownloadMaxSources = intPtr(0) }},
+		{name: "源数上限低于 1 报错", mutate: func(c *Config) { c.ChunkedDownloadMaxSources = intPtr(-1) },
+			wantErr: "chunked-download-max-sources"},
+		{name: "源数上限高于 8 报错", mutate: func(c *Config) { c.ChunkedDownloadMaxSources = intPtr(9) },
+			wantErr: "chunked-download-max-sources"},
 		{name: "合法区间通过", mutate: func(c *Config) {
 			c.ChunkedDownloadEnabled = boolPtr(true)
 			c.ChunkedDownloadConcurrency = intPtr(2)
@@ -150,6 +163,7 @@ func TestChunkedDownloadValidate(t *testing.T) {
 			c.ChunkedDownloadMinSize = bytesPtr(0)
 			c.ChunkedDownloadAdaptive = boolPtr(false)
 			c.ChunkedDownloadSources = strPtr("multi")
+			c.ChunkedDownloadMaxSources = intPtr(8)
 			c.ChunkedDownloadShardSize = bytesPtr(8 << 20)
 			c.ChunkedDownloadFirstShardSize = bytesPtr(3 << 20)
 			c.ChunkedDownloadPerSource = intPtr(2)
@@ -203,6 +217,7 @@ func TestResolveChunkedDownloadOptions(t *testing.T) {
 	c.ChunkedDownloadMinSize = bytesPtr(128 << 20)
 	c.ChunkedDownloadAdaptive = boolPtr(true)
 	c.ChunkedDownloadSources = strPtr("multi")
+	c.ChunkedDownloadMaxSources = intPtr(4)
 	c.ChunkedDownloadShardSize = bytesPtr(8 << 20)
 	c.ChunkedDownloadFirstShardSize = bytesPtr(3 << 20)
 	c.ChunkedDownloadPerSource = intPtr(2)
@@ -215,6 +230,7 @@ func TestResolveChunkedDownloadOptions(t *testing.T) {
 	if !o.ChunkedDownloadEnabled || o.ChunkedDownloadConcurrency != 4 ||
 		o.ChunkedDownloadMaxConcurrency != 16 || o.ChunkedDownloadMinSize != 128<<20 ||
 		!o.ChunkedDownloadAdaptive || o.ChunkedDownloadSources != "multi" ||
+		o.ChunkedDownloadMaxSources != 4 ||
 		o.ChunkedDownloadShardSize != 8<<20 || o.ChunkedDownloadFirstShardSize != 3<<20 ||
 		o.ChunkedDownloadPerSource != 2 || !o.ChunkedDownloadShardRace || o.ChunkedDownloadRangeProbe {
 		t.Fatalf("全局值未按预期进入 Options: %+v", o)
@@ -229,6 +245,7 @@ func TestResolveChunkedDownloadOptions(t *testing.T) {
 		ChunkedDownloadMinSize:        bytesPtr(0),
 		ChunkedDownloadAdaptive:       boolPtr(false),
 		ChunkedDownloadSources:        strPtr("winner"),
+		ChunkedDownloadMaxSources:     intPtr(2),
 		ChunkedDownloadShardSize:      bytesPtr(16 << 20),
 		ChunkedDownloadFirstShardSize: bytesPtr(4 << 20),
 		ChunkedDownloadPerSource:      intPtr(1),
@@ -241,7 +258,8 @@ func TestResolveChunkedDownloadOptions(t *testing.T) {
 	o = c.ResolveOptions("chunked-rule.example.com", "https://example.com/x", true)
 	if o.ChunkedDownloadEnabled || o.ChunkedDownloadConcurrency != 2 ||
 		o.ChunkedDownloadMaxConcurrency != 2 || o.ChunkedDownloadMinSize != 0 || o.ChunkedDownloadAdaptive ||
-		o.ChunkedDownloadSources != "winner" || o.ChunkedDownloadShardSize != 16<<20 ||
+		o.ChunkedDownloadSources != "winner" || o.ChunkedDownloadMaxSources != 2 ||
+		o.ChunkedDownloadShardSize != 16<<20 ||
 		o.ChunkedDownloadFirstShardSize != 4<<20 || o.ChunkedDownloadPerSource != 1 ||
 		o.ChunkedDownloadShardRace || !o.ChunkedDownloadRangeProbe {
 		t.Fatalf("规则覆盖未生效: %+v", o)
@@ -273,6 +291,7 @@ chunked-download-max-concurrency: 6
 chunked-download-min-size: 128MB
 chunked-download-adaptive: false
 chunked-download-sources: multi
+chunked-download-max-sources: 5
 chunked-download-shard-size: 8MB
 chunked-download-first-shard-size: 3MB
 chunked-download-per-source: 2
@@ -287,6 +306,7 @@ domain-rules:
     chunked-download-min-size: 0
     chunked-download-adaptive: true
     chunked-download-sources: winner
+    chunked-download-max-sources: 2
     chunked-download-shard-size: 16MB
     chunked-download-first-shard-size: 4MB
     chunked-download-per-source: 1
@@ -303,6 +323,7 @@ domain-rules:
 	if !c.GlobalChunkedDownloadEnabled() || c.GlobalChunkedDownloadConcurrency() != 2 ||
 		c.GlobalChunkedDownloadMaxConcurrency() != 6 || c.GlobalChunkedDownloadMinSize() != 128<<20 ||
 		c.GlobalChunkedDownloadAdaptive() || c.GlobalChunkedDownloadSources() != "multi" ||
+		c.GlobalChunkedDownloadMaxSources() != 5 ||
 		c.GlobalChunkedDownloadShardSize() != 8<<20 || c.GlobalChunkedDownloadFirstShardSize() != 3<<20 ||
 		c.GlobalChunkedDownloadPerSource() != 2 || !c.GlobalChunkedDownloadShardRace() ||
 		c.GlobalChunkedDownloadRangeProbe() {
@@ -324,6 +345,7 @@ domain-rules:
 		r.ChunkedDownloadMinSize == nil || *r.ChunkedDownloadMinSize != 0 ||
 		r.ChunkedDownloadAdaptive == nil || !*r.ChunkedDownloadAdaptive ||
 		r.ChunkedDownloadSources == nil || *r.ChunkedDownloadSources != "winner" ||
+		r.ChunkedDownloadMaxSources == nil || *r.ChunkedDownloadMaxSources != 2 ||
 		r.ChunkedDownloadShardSize == nil || *r.ChunkedDownloadShardSize != 16<<20 ||
 		r.ChunkedDownloadFirstShardSize == nil || *r.ChunkedDownloadFirstShardSize != 4<<20 ||
 		r.ChunkedDownloadPerSource == nil || *r.ChunkedDownloadPerSource != 1 ||
@@ -349,6 +371,7 @@ func TestChunkedDownloadExampleDocumented(t *testing.T) {
 		"chunked-download-min-size",
 		"chunked-download-adaptive",
 		"chunked-download-sources",
+		"chunked-download-max-sources",
 		"chunked-download-shard-size",
 		"chunked-download-first-shard-size",
 		"chunked-download-per-source",

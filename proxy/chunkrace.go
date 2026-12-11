@@ -151,13 +151,13 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 		return true
 	}
 
-	// 备源胜出：先做 guard 对账（前 64KB 必须与胜者同偏移一致），不一致则丢弃备源、等主路。
-	// 对账前提：备源流的起点 = 该片起点（received==0）。received>0 时备源从片中部起跑，
-	// 拿它与「片起点 guard」比必然误判，因此直接跳过对账（内容一致性最终仍由 sha256 兜底）。
+	// 备源胜出：先做 guard 对账（备源流的前 64KB 必须与胜者**同偏移**字节一致），不一致则
+	// 丢弃备源、等主路。竞速只发生在首分片的首次尝试（received==0），对账偏移 = 片起点；
+	// 这里仍按偏移取 guard（taskGuardAt），与换源续拉共用同一套「按偏移对账」逻辑。
 	if winner.which == 1 {
 		_, _, received := run.taskSnapshot(task)
-		guard := run.taskGuard(task)
-		if received == 0 && len(guard) > 0 && !task.guardUnavailable && !guardMatches(task, winner.prefix) {
+		guard, guardOK := run.taskGuardAt(task, task.start)
+		if received == 0 && guardOK && len(guard) > 0 && !run.guardMatchesAt(task, task.start, winner.prefix) {
 			run.s.log.Warn("首分片竞速备源与胜者内容不一致，放弃备源并保留主源",
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 					"candidate", truncate(backup.cand.url, 300),

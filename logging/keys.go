@@ -213,6 +213,14 @@ var logKeyZh = map[string]string{
 	"winner":          "胜出方",
 	"threshold":       "门槛字节",
 	"skipped_breaker": "跳过熔断源数",
+	// 源池按实测吞吐收敛（chunkprobe.go）
+	"selected":        "保留源数",
+	"removed_sources": "剔除源数",
+	"max_sources":     "源数上限",
+	"probe_bps":       "预探测吞吐",
+	"fastest_bps":     "最快源吞吐",
+	"threshold_bps":   "吞吐门槛",
+	"requeued":        "重新入队分片数",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

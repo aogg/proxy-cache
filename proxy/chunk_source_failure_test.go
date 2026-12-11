@@ -245,19 +245,18 @@ func TestFeedGuardPrefixAbandonedNotSourceBad(t *testing.T) {
 	backup := run.sources[1]
 	data := blobPattern(chunkGuardBytes)
 	task := run.tasks[1]
-	task.guard = append([]byte(nil), data...)
+	guard := append([]byte(nil), data...)
 	stream := &chunkStream{first: append([]byte(nil), data...)}
 
 	// 基线：字节完全一致 → 对账通过
-	if err := run.feedGuardPrefix(task, stream, task.guard); err != nil {
+	if err := run.feedGuardPrefix(task, stream, task.start, guard); err != nil {
 		t.Fatalf("对齐且内容一致时对账应通过，得到 %v", err)
 	}
 
 	// 任务被并发作废（回退胜者单流）：即使字节完全一致也必须返回 errChunkAbandoned
 	task2 := &chunkTask{index: 2, start: 0, end: int64(chunkGuardBytes) - 1, state: chunkTaskRunning, abandoned: true}
-	task2.guard = append([]byte(nil), data...)
 	stream2 := &chunkStream{first: append([]byte(nil), data...)}
-	err := run.feedGuardPrefix(task2, stream2, task2.guard)
+	err := run.feedGuardPrefix(task2, stream2, task2.start, guard)
 	if !errors.Is(err, errChunkAbandoned) {
 		t.Fatalf("已作废的分片对账应返回 errChunkAbandoned，得到 %v", err)
 	}
@@ -279,8 +278,7 @@ func TestFeedGuardPrefixAbandonedNotSourceBad(t *testing.T) {
 	run.aborted = true
 	run.mu.Unlock()
 	task3 := &chunkTask{index: 3, start: 0, end: int64(chunkGuardBytes) - 1, state: chunkTaskRunning}
-	task3.guard = append([]byte(nil), data...)
-	if err := run.feedGuardPrefix(task3, &chunkStream{first: append([]byte(nil), data...)}, task3.guard); !errors.Is(err, errChunkAborted) {
+	if err := run.feedGuardPrefix(task3, &chunkStream{first: append([]byte(nil), data...)}, task3.start, guard); !errors.Is(err, errChunkAborted) {
 		t.Fatalf("已终止的流对账应返回 errChunkAborted，得到 %v", err)
 	}
 }
@@ -293,11 +291,11 @@ func TestFeedGuardPrefixComparesFromShardStart(t *testing.T) {
 	data := blobPattern(chunkGuardBytes + 8)
 	const shardStart = int64(4096)
 	task := &chunkTask{index: 1, start: shardStart, end: shardStart + int64(chunkGuardBytes) - 1, state: chunkTaskRunning}
-	task.guard = append([]byte(nil), data[:chunkGuardBytes]...)
+	guard := append([]byte(nil), data[:chunkGuardBytes]...)
 
 	// 对齐：流从片起点开始 → 一致，且这 64KB 被写入分片缓冲
 	stream := &chunkStream{first: append([]byte(nil), data[:chunkGuardBytes]...)}
-	if err := run.feedGuardPrefix(task, stream, task.guard); err != nil {
+	if err := run.feedGuardPrefix(task, stream, task.start, guard); err != nil {
 		t.Fatalf("从片起点开始时对账应通过，得到 %v", err)
 	}
 	if got := run.taskReceived(task); got != int64(chunkGuardBytes) {
@@ -306,9 +304,8 @@ func TestFeedGuardPrefixComparesFromShardStart(t *testing.T) {
 
 	// 错位一个字节（不是从片起点读）→ 必须判不一致
 	task2 := &chunkTask{index: 2, start: shardStart, end: shardStart + int64(chunkGuardBytes) - 1, state: chunkTaskRunning}
-	task2.guard = append([]byte(nil), data[:chunkGuardBytes]...)
 	stream2 := &chunkStream{first: append([]byte(nil), data[1:1+chunkGuardBytes]...)}
-	err := run.feedGuardPrefix(task2, stream2, task2.guard)
+	err := run.feedGuardPrefix(task2, stream2, task2.start, guard)
 	if !errors.Is(err, errChunkGuardMismatch) {
 		t.Fatalf("错位（非片起点）必须判 errChunkGuardMismatch，得到 %v", err)
 	}

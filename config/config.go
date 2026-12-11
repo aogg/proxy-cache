@@ -198,12 +198,24 @@ const (
 	// 按 2s 滑动窗口比较「加一路后的聚合吞吐增益」与失败率：连续两个窗口增益低于 10%
 	// 就不再加路，出现失败/TLS 错误回退一路（下限 2、上限 max-concurrency）。
 	DefaultChunkedDownloadAdaptive = true
-	// DefaultChunkedDownloadSources 分片来源模式缺省值：winner（现有行为——全部分片
-	// 打同一个胜出候选 URL）。multi = 多源分片：不同分片可以来自不同候选镜像源。
-	DefaultChunkedDownloadSources = "winner"
+	// DefaultChunkedDownloadSources 分片来源模式缺省值：multi（多源分片——不同分片可以
+	// 来自不同候选镜像源，源池由预探测按实测吞吐收敛）。winner = 旧行为（全部分片打同一
+	// 个胜出候选 URL），显式写 winner 仍可回退。
+	// 依据 2026-12-11 实测（真实 277MB docker layer、11 个候选源）：3 个可用源 + 4MB 分片
+	// 稳定 439~449KB/s；11 个源一起上则吞吐忽高忽低（1.37MB/s 与 105KB/s）。多源分片的
+	// 价值在「稳定」——聚合带宽来自多个可用源并行，不押注某一个镜像站。
+	DefaultChunkedDownloadSources = ChunkedDownloadSourcesMulti
 	// ChunkedDownloadSourcesWinner / ChunkedDownloadSourcesMulti 分片来源模式的两个合法值。
 	ChunkedDownloadSourcesWinner = "winner"
 	ChunkedDownloadSourcesMulti  = "multi"
+	// DefaultChunkedDownloadMaxSources 多源分片源池收敛后的源数上限缺省值：3。
+	// 预探测结束后按实测吞吐（probeBps）从高到低只保留前 N 个非胜者源（胜者源始终保留、
+	// 不占这 N 个名额），并把吞吐低于「最快源 50%」的源直接剔除。依据同一组实测：
+	// 11 个候选源里只有 3 个真正可用，混入慢源会被有序输出的头阻塞放大。
+	DefaultChunkedDownloadMaxSources = 3
+	// ChunkedDownloadMaxSourcesMin / ChunkedDownloadMaxSourcesMax 源数上限的取值范围 [1, 8]。
+	ChunkedDownloadMaxSourcesMin = 1
+	ChunkedDownloadMaxSourcesMax = 8
 	// ChunkedShardMinSize 分片大小的硬下限：3MB（小于它不分片——多付一次 Range 请求与
 	// 建连成本，收益为负；手工记录明确要求「分片大小最少 3m」）。
 	ChunkedShardMinSize = 3 << 20
@@ -229,17 +241,19 @@ const (
 )
 
 // AutoChunkShardSize 返回自动档的常规分片大小（显式配置 0 时使用）：
-// 对象 <256MB 用 8MB，<1GB 用 16MB，<4GB 用 32MB，更大用 64MB；结果始终钳制在
+// 对象 <1GB 用 4MB，<4GB 用 8MB，更大用 16MB；结果始终钳制在
 // [ChunkedShardMinSize, ChunkedShardMaxSize] 内（手工记录：最少 3MB、最大 100MB）。
+//
+// 档位下调的依据（2026-12-11 实测，11 个候选源）：4MB 分片 + 3 个可用源的聚合吞吐
+// 439~449KB/s 且两次几乎一致；3MB 分片反而更差（379KB/s、207KB/s）——分片太多，预探测 /
+// guard 开销与有序输出的头阻塞占比变高。1GB 以下取 4MB，正是「小分片 + 少源」的稳定区。
 func AutoChunkShardSize(total int64) int64 {
-	size := int64(64 << 20)
+	size := int64(16 << 20)
 	switch {
-	case total < 256<<20:
-		size = 8 << 20
 	case total < 1<<30:
-		size = 16 << 20
+		size = 4 << 20
 	case total < 4<<30:
-		size = 32 << 20
+		size = 8 << 20
 	}
 	return ClampChunkShardSize(size)
 }
@@ -746,6 +760,10 @@ type DomainRule struct {
 	// ChunkedDownloadRangeProbe 该规则是否启用 Range 探测（语义同全局
 	// chunked-download-range-probe）。nil（未配置）沿用全局。
 	ChunkedDownloadRangeProbe *bool `yaml:"chunked-download-range-probe"`
+	// ChunkedDownloadMaxSources 该规则多源分片的源数上限（语义同全局
+	// chunked-download-max-sources）。nil（未配置）沿用全局；0 = 沿用全局默认 3；
+	// 取值范围 [1, 8]（越界为配置错误）。
+	ChunkedDownloadMaxSources *int `yaml:"chunked-download-max-sources"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
 	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
@@ -986,6 +1004,8 @@ type Config struct {
 	// 取值范围 [2, 40]，且不得小于 chunked-download-concurrency。
 	// 多源分片模式下真实上限 = min(本值, 可用源数 × chunked-download-per-source)，
 	// 自适应仍从初始路数开始加；单源在飞数绝不能超过 per-source。
+	// **winner 模式**（只有胜者源，16 路会全压同一 URL）的实际生效上限仍钳到 8，与旧版
+	// 默认 8 的行为一致（见 proxy 包 chunkmerge.go 的 chunkWinnerMaxLanes）。
 	ChunkedDownloadMaxConcurrency *int `yaml:"chunked-download-max-concurrency"`
 	// ChunkedDownloadMinSize 启用分片下载的最小对象体积（字节）：默认 64MB
 	//（DefaultChunkedDownloadMinSize）；显式 0 = 不设体积门槛；负数为配置错误。
@@ -999,14 +1019,21 @@ type Config struct {
 	// 错误回退一路并进入冷却（有迟滞防震荡）。下限 2 路、上限 max-concurrency
 	//（且不超过「可用源数 × per-source」）。显式 false = 固定初始路数（不增不减）。
 	ChunkedDownloadAdaptive *bool `yaml:"chunked-download-adaptive"`
-	// ChunkedDownloadSources 分片来源模式：winner（默认，现有行为——全部分片打同一个
-	// 胜出候选 URL）/ multi（多源分片：分片按 round-robin 分配到不同候选源，单源在飞
-	// 不超过 chunked-download-per-source）。nil（未配置）= winner。
+	// ChunkedDownloadSources 分片来源模式：multi（默认——多源分片：预探测按实测吞吐收敛
+	// 源池后，分片分配到不同候选源，单源在飞不超过 chunked-download-per-source）/
+	// winner（旧行为——全部分片打同一个胜出候选 URL）。nil（未配置）= multi。
 	// 实测不同镜像源差异极大（558MB 层：daocloud 8 路同源约 86KB/s、1panel 单路约
-	// 250-300KB/s、kspeeder 冷读约 470KB/s），因此 multi 才可能真正叠加吞吐。
+	// 250-300KB/s、kspeeder 冷读约 470KB/s），multi 才能叠加吞吐；2026-12-11 进一步实测
+	// 「源池里混入慢源会被有序输出的头阻塞放大」，因此 multi 默认还会按预探测吞吐收敛。
 	ChunkedDownloadSources *string `yaml:"chunked-download-sources"`
+	// ChunkedDownloadMaxSources 多源分片源池按实测吞吐收敛后的源数上限：默认 3
+	//（DefaultChunkedDownloadMaxSources），允许 [1, 8]。
+	// 预探测全部完成后，按 probeBps 从高到低只保留前 N 个非胜者源（胜者源始终保留、不占
+	// 这 N 个名额），并把吞吐低于「最快源 50%」的源直接剔除；被剔除源上尚未收满的分片
+	// 从已收字节（received）续拉给快源，绝不重放。11 个候选中通常只留 3 个可用快源。
+	ChunkedDownloadMaxSources *int `yaml:"chunked-download-max-sources"`
 	// ChunkedDownloadShardSize 常规分片大小（字节）：nil / 0 = 自动档
-	//（<256MB 用 8MB，<1GB 用 16MB，<4GB 用 32MB，更大用 64MB；见 AutoChunkShardSize）；
+	//（<1GB 用 4MB，<4GB 用 8MB，更大用 16MB；见 AutoChunkShardSize）；
 	// 显式值必须落在 [3MB, 100MB]（越界启动报错，避免把对象切得过碎或单片过大）。
 	ChunkedDownloadShardSize *Bytes `yaml:"chunked-download-shard-size"`
 	// ChunkedDownloadFirstShardSize 首分片大小（字节）：默认 3MB
@@ -1224,8 +1251,11 @@ type Options struct {
 	ChunkedDownloadMinSize int64
 	// ChunkedDownloadAdaptive 是否启用自适应并发（false = 固定 ChunkedDownloadConcurrency 路）。
 	ChunkedDownloadAdaptive bool
-	// ChunkedDownloadSources 分片来源模式：winner（默认，现有行为）/ multi（多源分片）。
+	// ChunkedDownloadSources 分片来源模式：multi（默认，多源分片）/ winner（旧行为）。
 	ChunkedDownloadSources string
+	// ChunkedDownloadMaxSources 多源分片源池按实测吞吐收敛后的源数上限（[1, 8]，
+	// 默认 3；胜者源始终保留、不占这 N 个名额）。
+	ChunkedDownloadMaxSources int
 	// ChunkedDownloadShardSize 常规分片大小（0 = 自动档，按对象总长解析；否则已钳制到
 	// [3MB, 100MB]）。
 	ChunkedDownloadShardSize int64
@@ -1495,7 +1525,7 @@ func (c *Config) Validate() error {
 	// 配置错误（0 = 不设门槛）；并发不得超过并发上限；分片大小/来源模式/单源上限同校验。
 	if err := validateChunkedDownload("", c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency,
 		c.ChunkedDownloadMinSize, c.ChunkedDownloadShardSize, c.ChunkedDownloadFirstShardSize,
-		c.ChunkedDownloadSources, c.ChunkedDownloadPerSource); err != nil {
+		c.ChunkedDownloadSources, c.ChunkedDownloadPerSource, c.ChunkedDownloadMaxSources); err != nil {
 		return err
 	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
@@ -1665,7 +1695,7 @@ func (c *Config) Validate() error {
 		if err := validateChunkedDownload(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
 			r.ChunkedDownloadConcurrency, r.ChunkedDownloadMaxConcurrency, r.ChunkedDownloadMinSize,
 			r.ChunkedDownloadShardSize, r.ChunkedDownloadFirstShardSize,
-			r.ChunkedDownloadSources, r.ChunkedDownloadPerSource); err != nil {
+			r.ChunkedDownloadSources, r.ChunkedDownloadPerSource, r.ChunkedDownloadMaxSources); err != nil {
 			return err
 		}
 	}
@@ -1781,10 +1811,11 @@ func validateBlobConcurrencyInterval(where string, d *Duration) error {
 //   - 来源模式（chunked-download-sources）：仅 winner / multi（大小写不敏感），空串视为
 //     未配置。
 //   - 单源在飞上限（chunked-download-per-source）：非 0 必须在 [1, 4]。
+//   - 源数上限（chunked-download-max-sources）：0 = 沿用默认 3；非 0 必须在 [1, 8]。
 //
 // where 非空时（规则级）作为错误前缀，便于定位是第几条 domain-rule。
 func validateChunkedDownload(where string, concurrency, maxConcurrency *int, minSize, shardSize,
-	firstShardSize *Bytes, sources *string, perSource *int) error {
+	firstShardSize *Bytes, sources *string, perSource, maxSources *int) error {
 	key := func(k string) string {
 		if where != "" {
 			return where + " " + k
@@ -1851,6 +1882,12 @@ func validateChunkedDownload(where string, concurrency, maxConcurrency *int, min
 	if perSource != nil && *perSource != 0 && (*perSource < 1 || *perSource > 4) {
 		return fmt.Errorf("%s 的取值范围是 [1, 4]（单源在飞分片数；实测多路压同一源会互相拖慢），当前为 %d",
 			key("chunked-download-per-source"), *perSource)
+	}
+	if maxSources != nil && *maxSources != 0 &&
+		(*maxSources < ChunkedDownloadMaxSourcesMin || *maxSources > ChunkedDownloadMaxSourcesMax) {
+		return fmt.Errorf("%s 的取值范围是 [%d, %d]（预探测按实测吞吐收敛后的源数上限；0 = 沿用默认 %d），当前为 %d",
+			key("chunked-download-max-sources"), ChunkedDownloadMaxSourcesMin,
+			ChunkedDownloadMaxSourcesMax, DefaultChunkedDownloadMaxSources, *maxSources)
 	}
 	return nil
 }
@@ -2107,8 +2144,9 @@ func (c *Config) GlobalChunkedDownloadConcurrency() int {
 	return lanes
 }
 
-// GlobalChunkedDownloadMaxConcurrency 返回全局自适应并发上限生效值（已钳制到 [2, 8]）：
-// nil / 0 = 缺省 8（DefaultChunkedDownloadMaxConcurrency）。
+// GlobalChunkedDownloadMaxConcurrency 返回全局自适应并发上限生效值（已钳制到 [2, 40]）：
+// nil / 0 = 缺省 16（DefaultChunkedDownloadMaxConcurrency）；winner 模式的实际上限
+// 还会在 proxy 包被钳到 8（只有胜者源，16 路会全压同一 URL）。
 func (c *Config) GlobalChunkedDownloadMaxConcurrency() int {
 	_, maxLanes := resolveChunkedLanes(c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency)
 	return maxLanes
@@ -2142,7 +2180,7 @@ func normalizeChunkedSources(v string) string {
 }
 
 // GlobalChunkedDownloadSources 返回全局分片来源模式生效值：
-// nil / 空 = winner（DefaultChunkedDownloadSources）。
+// nil / 空 = multi（DefaultChunkedDownloadSources，多源分片为最终默认）。
 func (c *Config) GlobalChunkedDownloadSources() string {
 	if c.ChunkedDownloadSources == nil {
 		return DefaultChunkedDownloadSources
@@ -2181,6 +2219,21 @@ func (c *Config) GlobalChunkedDownloadPerSource() int {
 		return 4
 	}
 	return *c.ChunkedDownloadPerSource
+}
+
+// GlobalChunkedDownloadMaxSources 返回全局多源分片源数上限生效值：
+// nil / 0 = 3（DefaultChunkedDownloadMaxSources）；显式值钳制到 [1, 8]。
+func (c *Config) GlobalChunkedDownloadMaxSources() int {
+	if c.ChunkedDownloadMaxSources == nil || *c.ChunkedDownloadMaxSources <= 0 {
+		return DefaultChunkedDownloadMaxSources
+	}
+	if *c.ChunkedDownloadMaxSources < ChunkedDownloadMaxSourcesMin {
+		return ChunkedDownloadMaxSourcesMin
+	}
+	if *c.ChunkedDownloadMaxSources > ChunkedDownloadMaxSourcesMax {
+		return ChunkedDownloadMaxSourcesMax
+	}
+	return *c.ChunkedDownloadMaxSources
 }
 
 // GlobalChunkedDownloadShardRace 返回全局首分片竞速开关生效值：
@@ -2408,6 +2461,7 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		ChunkedDownloadMinSize:        c.GlobalChunkedDownloadMinSize(),
 		ChunkedDownloadAdaptive:       c.GlobalChunkedDownloadAdaptive(),
 		ChunkedDownloadSources:        c.GlobalChunkedDownloadSources(),
+		ChunkedDownloadMaxSources:     c.GlobalChunkedDownloadMaxSources(),
 		ChunkedDownloadShardSize:      c.GlobalChunkedDownloadShardSize(),
 		ChunkedDownloadFirstShardSize: c.GlobalChunkedDownloadFirstShardSize(),
 		ChunkedDownloadPerSource:      c.GlobalChunkedDownloadPerSource(),
@@ -2554,6 +2608,15 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		}
 		if r.ChunkedDownloadSources != nil {
 			o.ChunkedDownloadSources = normalizeChunkedSources(*r.ChunkedDownloadSources)
+		}
+		if r.ChunkedDownloadMaxSources != nil && *r.ChunkedDownloadMaxSources > 0 {
+			o.ChunkedDownloadMaxSources = *r.ChunkedDownloadMaxSources
+			if o.ChunkedDownloadMaxSources < ChunkedDownloadMaxSourcesMin {
+				o.ChunkedDownloadMaxSources = ChunkedDownloadMaxSourcesMin
+			}
+			if o.ChunkedDownloadMaxSources > ChunkedDownloadMaxSourcesMax {
+				o.ChunkedDownloadMaxSources = ChunkedDownloadMaxSourcesMax
+			}
 		}
 		if r.ChunkedDownloadShardSize != nil {
 			o.ChunkedDownloadShardSize = ClampChunkShardSize(r.ChunkedDownloadShardSize.Int64())

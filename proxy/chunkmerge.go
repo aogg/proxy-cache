@@ -50,6 +50,11 @@ const (
 	// chunkWatchdogTouch 背压暂停期间重置 read-timeout 看门狗的最小间隔：暂停是「我们主动
 	// 不收」而不是「上游静默」，绝不能让看门狗把活着的连接砍掉（真断流会在下次 Read 暴露）。
 	chunkWatchdogTouch = time.Second
+	// chunkWinnerMaxLanes winner 模式的并发上限硬钳制：8。
+	// winner 模式只有胜者源（全部分片打同一 URL），配置缺省 max-concurrency=16 若直接生效
+	// 就是「默认 16 路压同一 URL」——与旧版默认 8 的行为不一致（旧版缺省上限就是 8）。
+	// 多源分片（multi）不受本钳制：它的真实上限由「源数 × per-source」决定。
+	chunkWinnerMaxLanes = 8
 )
 
 // errChunkAborted 本流已被终止（客户端断开 / 分片失败 / Range 被忽略后放弃）。
@@ -66,6 +71,10 @@ var errChunkYield = errors.New("分片让路给游标所在的片")
 // errChunkGuardMismatch 非胜者源的分片前 64KB 与胜者源同偏移字节不一致（内容一致性红线：
 // 该源内容与胜者不同，该片作废并换源，绝不能拼进客户端流或缓存）。
 var errChunkGuardMismatch = errors.New("跨源对账不一致")
+
+// errChunkSourcePruned 该片当前绑定的源已在「预探测按实测吞吐收敛」中被剔除：本 lane 立即
+// 收手把该片（从 received 续拉）交还队列，由快源接着拉——绝不在被判慢的源上继续占带宽。
+var errChunkSourcePruned = errors.New("源已被预探测收敛剔除")
 
 // errChunkFallbackPending 「Range 被忽略，需要立即回退胜者单流」的内部信号：
 // takeBlock 在等待过程中也必须能把这个信号交回合并循环（否则游标会一直等一个永远不会
@@ -118,13 +127,12 @@ type chunkTask struct {
 	// source 当前负责该片的源（多源分片；winner 模式恒为胜者源）；pending 时为 nil。
 	// 源被剔除后由 run 重新分配给其它源。
 	source *chunkSource
-	// guardOnce 保证跨源对账的「胜者源同偏移 guard」只取一次：该片第一次从非胜者源
-	// 拉取时抓取并缓存（失败则标记不可用，只 Warn 不阻断——胜者源本身不可用时的降级）。
-	guardOnce sync.Once
-	// guard 胜者源同偏移的前 64KB 字节（guard 校验用）；guardUnavailable=true 时无效。
-	guard []byte
-	// guardUnavailable 胜者 guard 取不到（胜者不支持 Range / 请求失败）：跳过对账并 Warn。
-	guardUnavailable bool
+	// guardMu 保护 guardCache（每片最多 chunkGuardCacheSlots 个偏移；换源续拉时不同 lane
+	// 会按不同偏移取 guard，必须按偏移缓存而不是「每片一次」）。
+	guardMu sync.Mutex
+	// guardCache 按绝对偏移缓存的胜者源 guard 字节（最多 chunkGuardCacheSlots 项，FIFO
+	// 覆盖最早项）：received>0 换源续拉时按 start+received 取 guard，绝不拿片起点字节乱比。
+	guardCache []chunkGuardEntry
 	// owned 当前有 lane 持有/正在拉取该片（run.mu 保护）：合并游标需要该片时据此判断
 	// 「是有人在拉」还是「必须补一路/让后片 lane 让路」。领取置 true，重新排队置 false。
 	owned bool
@@ -190,6 +198,9 @@ type chunkDownloadRun struct {
 	sourcesMode string
 	// perSource 单源在飞分片上限（multi 模式；winner 模式忽略）。
 	perSource int
+	// maxSources 多源分片源池收敛后的源数上限（chunked-download-max-sources，胜者源始终
+	// 保留、不占这 N 个名额）：预探测全部结束后按 probeBps 排名只留前 N 个（见 chunkprobe.go）。
+	maxSources int
 	// shardSize / firstShardSize 本次实际分片大小（已钳制到 [3MB,100MB]）。
 	shardSize      int64
 	firstShardSize int64
@@ -293,6 +304,17 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		perSource = 4
 	}
 	winnerOnly := sourcesMode != config.ChunkedDownloadSourcesMulti
+	// winner 模式：只有胜者源（全部分片打同一 URL），实际并发上限钳到 chunkWinnerMaxLanes
+	//（8）——配置缺省 16 是给多源分片的，直接用到 winner 模式会变成「16 路压同一 URL」，
+	// 与旧版行为不一致（旧版缺省上限就是 8）。显式配置更小的上限仍然生效。
+	if winnerOnly {
+		if maxLanes > chunkWinnerMaxLanes {
+			maxLanes = chunkWinnerMaxLanes
+		}
+		if laneCount > maxLanes {
+			laneCount = maxLanes
+		}
+	}
 	// multi 模式：真实并发上限 = min(配置上限, 可用源数 × 单源在飞上限)，初始路数也按
 	// 同一容量收敛；容量只有 1 时关闭自适应（1 路没有「加路」空间，也绝不能把多路压
 	// 在同一源上）。
@@ -325,11 +347,22 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	for i, rg := range ranges {
 		tasks = append(tasks, &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskPending})
 	}
+	maxSources := eff.ChunkedDownloadMaxSources
+	if maxSources <= 0 {
+		maxSources = config.DefaultChunkedDownloadMaxSources
+	}
+	if maxSources < config.ChunkedDownloadMaxSourcesMin {
+		maxSources = config.ChunkedDownloadMaxSourcesMin
+	}
+	if maxSources > config.ChunkedDownloadMaxSourcesMax {
+		maxSources = config.ChunkedDownloadMaxSourcesMax
+	}
 	run := &chunkDownloadRun{
 		s: s, r: r, cand: cand, candidates: candidates, eff: eff, labels: labels,
 		logSource: logSource, target: target,
 		sources: sources, sourcesMode: sourcesMode, perSource: perSource,
-		shardSize: regularSize, firstShardSize: firstSize,
+		maxSources: maxSources,
+		shardSize:  regularSize, firstShardSize: firstSize,
 		shardRace: eff.ChunkedDownloadShardRace, rangeProbe: eff.ChunkedDownloadRangeProbe,
 		planStart: planStart, planEnd: planEnd, total: total,
 		tasks: tasks, next: planStart, desired: laneCount,
@@ -347,8 +380,8 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 }
 
 // resolveChunkShardSizes 解析本次实际分片大小：
-//   - 常规分片：显式配置 ?? 自动档（按对象总长：<256MB 8MB / <1GB 16MB / <4GB 32MB /
-//     更大 64MB）；结果钳制到 [3MB, 100MB]；
+//   - 常规分片：显式配置 ?? 自动档（按对象总长：<1GB 4MB / <4GB 8MB / 更大 16MB）；
+//     结果钳制到 [3MB, 100MB]；
 //   - 首分片：显式配置 ?? 3MB；同样钳制到 [3MB, 100MB]；
 //   - 对象总长不足 3MB 时统一返回单任务大小（planChunkTasks 会收敛为一片）。
 func resolveChunkShardSizes(eff config.Options, total int64) (first, regular int64) {
@@ -619,6 +652,11 @@ func (run *chunkDownloadRun) clampLanesLocked() {
 // 每个 lane 绑定一个源，单源在飞数由源池的 per-source 上限保证。
 func (run *chunkDownloadRun) ensureLanesLocked() {
 	if run.aborted || run.completedLocked() {
+		return
+	}
+	// 只有 merge 主循环启动后（clientGone 已设置）才 spawn lane：没有消费者时开 lane 只会
+	// 空转甚至泄漏 goroutine（单元测试直接构造 run 而不跑 merge，也必须保持零网络行为）。
+	if run.clientGone == nil {
 		return
 	}
 	run.clampLanesLocked()

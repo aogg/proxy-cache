@@ -51,6 +51,10 @@ const (
 	chunkSourceReasonConnectFailure = "connect_failure"
 	// chunkSourceReasonBreaker 候选速度熔断冷却中（构建源池时排除）。
 	chunkSourceReasonBreaker = "breaker_cooldown"
+	// chunkSourceReasonSlowProbe 预探测实测吞吐低于「最快源 50%」或排名在前 N 之外：该源
+	// 能承担分片但太慢，会被有序输出的头阻塞放大（实测 11 源混跑吞吐在 105KB/s~1.37MB/s
+	// 之间乱跳），因此从源池剔除、只保留实测最快的 N 个。
+	chunkSourceReasonSlowProbe = "slow_probe"
 )
 
 // chunkSourceFailure 一次源失败对「源池」与「自适应窗口」的影响分类。
@@ -110,6 +114,11 @@ type chunkSource struct {
 	// probing 该源正在被源池预探测（chunkprobe.go）：占用期内不分配给分片 lane，
 	// 避免 64KB 探测与分片请求同时压在同一个镜像源上（run.mu 保护）。
 	probing bool
+	// probeBps 预探测实测吞吐（B/s）：从发起请求（含建连/TLS）到读满 64KB 的 wall time
+	// 换算而来，反映真实首包成本。0 = 未探测（胜者源不探测，它的既有连接正在出首片）。
+	probeBps float64
+	// probed 预探测已给出吞吐结论（无论该源随后是否被保留/剔除）；false = 没有样本。
+	probed bool
 }
 
 // chunkSourcePool 多源分片的源选择器（run.mu 保护：与 lane 计数同锁）。
@@ -386,14 +395,18 @@ func (run *chunkDownloadRun) requeueTask(task *chunkTask) {
 		return
 	}
 	run.mu.Lock()
-	if run.aborted || task.abandoned || task.state == chunkTaskDone {
-		run.mu.Unlock()
+	run.requeueTaskLocked(task)
+	run.mu.Unlock()
+}
+
+// requeueTaskLocked requeueTask 的持锁版（run.mu 下调用；源剔除 / 预探测收敛路径用）。
+func (run *chunkDownloadRun) requeueTaskLocked(task *chunkTask) {
+	if run.aborted || task == nil || task.abandoned || task.state == chunkTaskDone {
 		return
 	}
 	// 已经在该队列里就不重复入队（源剔除与重试路径可能重复调用）
 	for _, t := range run.requeued {
 		if t == task {
-			run.mu.Unlock()
 			return
 		}
 	}
@@ -402,74 +415,183 @@ func (run *chunkDownloadRun) requeueTask(task *chunkTask) {
 	task.owned = false
 	run.requeued = append(run.requeued, task)
 	run.cond.Broadcast()
-	run.mu.Unlock()
 }
 
-// taskGuard 取该片「胜者源同偏移」的 guard 字节（每个分片边界一次，成功后缓存）：
-//   - 只在第一次需要时抓取；失败置 guardUnavailable 并 Warn（跳过对账，不阻断下载——
-//     胜者源本身不支持 Range 时仍要能靠其它源完成）；
-//   - guard 用胜者候选的连接配置（http-proxy/insecure/auth/超时）发一条 64KB Range 请求，
-//     返回 206 + 合法 Content-Range + 完整字节才缓存。
-func (run *chunkDownloadRun) taskGuard(task *chunkTask) []byte {
-	task.guardOnce.Do(func() {
-		n := task.length()
-		if n > chunkGuardBytes {
-			n = chunkGuardBytes
+// requeueTasksOnRemovedSourcesLocked 把「已派给被剔除源、尚未收满」的分片放回队列
+// （run.mu 下调用）：下一次领取从 task.received 续拉（Range 起点 = start+received），
+// 已收字节绝不重放。
+//
+// 正在被某条 lane 读取/持有的片（owned / res != nil）不在这里动：那条 lane 的读循环会
+// 发现源已被剔除后自己 requeue（见 chunkfetch.go 的 errChunkSourcePruned）——否则两条
+// lane 会同时往同一片缓冲追加字节（重复字节 = 内容错位）。
+//
+// 只处理「预探测按实测吞吐收敛」剔除的源（reason=slow_probe）：其它剔除（忽略 Range /
+// 内容不一致 / 读失败）由撞上的那条 lane 自己 requeue，不能在这里抢——尤其回退胜者单流
+// 场景下胜者源会被标记剔除，但它的单流尾片必须继续按序交付。
+//
+// 返回本次真正入队的分片数（日志/测试用）。
+func (run *chunkDownloadRun) requeueTasksOnRemovedSourcesLocked() int {
+	n := 0
+	for _, t := range run.tasks {
+		if t == nil || t.abandoned || t.state == chunkTaskDone || t.state == chunkTaskFailed {
+			continue
 		}
-		if n <= 0 {
-			return
+		if !run.taskSourcePrunedLocked(t) {
+			continue
 		}
-		end := task.start + n - 1
-		res, err := run.s.startUpstream(run.r.Context(), run.r, run.cand, run.eff,
-			fmt.Sprintf("bytes=%d-%d", task.start, end), nil, nil)
-		if err != nil {
-			task.guardUnavailable = true
-			run.warnGuardUnavailable(task, end, n, err)
-			return
+		if t.owned || t.res != nil {
+			continue
 		}
-		defer res.Close()
-		if verr := validateChunkRange(res.status, res.header, task.start, end, run.total); verr != nil {
-			task.guardUnavailable = true
-			run.warnGuardUnavailable(task, end, n, verr)
-			return
+		before := len(run.requeued)
+		run.requeueTaskLocked(t)
+		if len(run.requeued) != before {
+			n++
 		}
-		buf := make([]byte, 0, n)
-		if len(res.first) > 0 {
-			take := len(res.first)
-			if int64(take) > n {
-				take = int(n)
-			}
-			buf = append(buf, res.first[:take]...)
+	}
+	return n
+}
+
+// sourceRemovedLocked 该源是否已被剔除（run.mu 下）。
+func (run *chunkDownloadRun) sourceRemovedLocked(src *chunkSource) bool {
+	return src != nil && src.removed
+}
+
+// taskSourcePruned 该片当前绑定的源是否已在「预探测按实测吞吐收敛」中被剔除（读循环据此
+// 收手并交还队列）。
+//
+// 只认 reason=slow_probe：其它剔除（忽略 Range / 内容不一致 / 读失败）由撞上的那条 lane
+// 自己处理；尤其回退胜者单流后胜者源也会被标记剔除，但它的单流尾片必须继续交付——绝不能
+// 因为源被剔除就把胜者单流也交还队列（队列里已无源可派，会死等）。
+func (run *chunkDownloadRun) taskSourcePruned(task *chunkTask) bool {
+	if task == nil {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.taskSourcePrunedLocked(task)
+}
+
+// taskSourcePrunedLocked 持锁版（run.mu 下调用；语义见 taskSourcePruned）。
+func (run *chunkDownloadRun) taskSourcePrunedLocked(task *chunkTask) bool {
+	return task != nil && task.source != nil && task.source.removeReason == chunkSourceReasonSlowProbe
+}
+
+// chunkGuardCacheSlots 每片最多缓存的 guard 偏移数：换源续拉时最多记住 2 个偏移的胜者
+// 字节（每片 2×64KB 上界，几十片也就几 MB）。超过上限时新偏移覆盖最早缓存项——对账永不
+// 跳过（只是可能多取一次网络）。
+const chunkGuardCacheSlots = 2
+
+// chunkGuardEntry 某片在某个绝对偏移上的胜者源 guard 缓存项。
+type chunkGuardEntry struct {
+	// offset 该 guard 对应的绝对偏移（分片请求的 Range 起点 / 续拉偏移）。
+	offset int64
+	// data 胜者源在 [offset, offset+len(data)) 的字节（guard 校验用）。
+	data []byte
+	// unavailable 该偏移的 guard 取不到（胜者不支持 Range / 请求失败）：跳过对账并放行。
+	unavailable bool
+}
+
+// taskGuardAt 取该片在绝对偏移 offset 处的「胜者源同偏移」guard 字节（按偏移缓存）：
+//   - 同一偏移只取一次（成功后缓存）；换源续拉时 offset = start+received，因此必须按偏移
+//     取，绝不拿片起点 guard 去比片中部字节（错位一个字节就会误判该源内容不一致）；
+//   - 每片最多缓存 chunkGuardCacheSlots 个偏移，新偏移覆盖最早的缓存项；
+//   - 取不到时 Warn 一次（每流一次）并返回 ok=false：跳过对账、不阻断下载（胜者本身不支持
+//     Range 时仍要能靠其它源完成），内容一致性最终仍由 sha256/长度强校验兜底。
+//
+// 返回值 data 只读共享，调用方不得修改。
+func (run *chunkDownloadRun) taskGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
+	if task == nil {
+		return nil, false
+	}
+	task.guardMu.Lock()
+	for _, e := range task.guardCache {
+		if e.offset == offset {
+			data, ok := e.data, !e.unavailable
+			task.guardMu.Unlock()
+			return data, ok
 		}
-		for int64(len(buf)) < n && res.body != nil {
-			need := n - int64(len(buf))
-			if need > chunkReadBufSize {
-				need = chunkReadBufSize
-			}
-			tmp := make([]byte, int(need))
-			m, rerr := io.ReadFull(res.body, tmp)
-			if m > 0 {
-				buf = append(buf, tmp[:m]...)
-			}
-			if rerr != nil {
-				break
-			}
+	}
+	task.guardMu.Unlock()
+	data, ok := run.fetchGuardAt(task, offset)
+	task.guardMu.Lock()
+	// 换源并发时可能已有别的 lane 缓存了同一偏移：直接采用缓存，避免重复项占满槽位
+	for _, e := range task.guardCache {
+		if e.offset == offset {
+			data, ok = e.data, !e.unavailable
+			task.guardMu.Unlock()
+			return data, ok
 		}
-		if int64(len(buf)) < n {
-			task.guardUnavailable = true
-			run.warnGuardUnavailable(task, end, n,
-				fmt.Errorf("guard 字节不足（已收 %d/%d）", len(buf), n))
-			return
+	}
+	if len(task.guardCache) >= chunkGuardCacheSlots {
+		// 覆盖最早的缓存项（FIFO）：槽位固定，内存上界与换源次数无关
+		task.guardCache = task.guardCache[1:]
+	}
+	task.guardCache = append(task.guardCache, chunkGuardEntry{offset: offset, data: data, unavailable: !ok})
+	task.guardMu.Unlock()
+	return data, ok
+}
+
+// fetchGuardAt 向胜者候选发一条 Range 取 offset 处的 guard 字节（不缓存、不持锁）：
+//   - 长度 = min(64KB, 该片剩余字节)：片尾不足 64KB 时只取剩余部分；
+//   - 复用胜者候选的连接配置（http-proxy/insecure/auth/超时），绝不另造回源逻辑；
+//   - 必须 206 + 合法 Content-Range + 完整字节才可用，否则 Warn 并返回 ok=false。
+func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
+	run.mu.Lock()
+	start, end := task.start, task.end
+	run.mu.Unlock()
+	if offset < start || offset > end {
+		return nil, false
+	}
+	n := end - offset + 1
+	if n > chunkGuardBytes {
+		n = chunkGuardBytes
+	}
+	guardEnd := offset + n - 1
+	res, err := run.s.startUpstream(run.r.Context(), run.r, run.cand, run.eff,
+		fmt.Sprintf("bytes=%d-%d", offset, guardEnd), nil, nil)
+	if err != nil {
+		run.warnGuardUnavailable(task, offset, guardEnd, n, err)
+		return nil, false
+	}
+	defer res.Close()
+	if verr := validateChunkRange(res.status, res.header, offset, guardEnd, run.total); verr != nil {
+		run.warnGuardUnavailable(task, offset, guardEnd, n, verr)
+		return nil, false
+	}
+	buf := make([]byte, 0, n)
+	if len(res.first) > 0 {
+		take := len(res.first)
+		if int64(take) > n {
+			take = int(n)
 		}
-		task.guard = buf
-	})
-	return task.guard
+		buf = append(buf, res.first[:take]...)
+	}
+	for int64(len(buf)) < n && res.body != nil {
+		need := n - int64(len(buf))
+		if need > chunkReadBufSize {
+			need = chunkReadBufSize
+		}
+		tmp := make([]byte, int(need))
+		m, rerr := io.ReadFull(res.body, tmp)
+		if m > 0 {
+			buf = append(buf, tmp[:m]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if int64(len(buf)) < n {
+		run.warnGuardUnavailable(task, offset, guardEnd, n,
+			fmt.Errorf("guard 字节不足（已收 %d/%d）", len(buf), n))
+		return nil, false
+	}
+	return buf, true
 }
 
 // warnGuardUnavailable guard 不可用时只输出一次 Warn（每次下载一次）：胜者不支持 Range
 // 时每个分片边界都会触发，逐片输出会把日志刷爆；但必须让运维知道「本流只做了
 // Content-Range 校验、没有跨源内容对账」。
-func (run *chunkDownloadRun) warnGuardUnavailable(task *chunkTask, end int64, n int64, cause error) {
+func (run *chunkDownloadRun) warnGuardUnavailable(task *chunkTask, offset, end, n int64, cause error) {
 	run.mu.Lock()
 	first := !run.guardWarned
 	run.guardWarned = true
@@ -477,24 +599,37 @@ func (run *chunkDownloadRun) warnGuardUnavailable(task *chunkTask, end int64, n 
 	if !first {
 		return
 	}
-	run.s.log.Warn("多源分片取不到胜者同偏移 guard，跳过跨源对账（只保留 Content-Range + 最终 sha256 校验）",
+	shard := 0
+	if task != nil {
+		shard = task.index
+	}
+	run.s.log.Warn("多源分片取胜者同偏移 guard 失败，跳过跨源对账（只保留 Content-Range + 最终 sha256 校验）",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 			"candidate", truncate(run.cand.url, 300),
-			"shard", task.index, "range_start", task.start, "range_end", end,
+			"shard", shard, "range_start", offset, "range_end", end,
 			"guard_bytes", n, "guard", "unavailable", "err", cause)...)
 }
 
-// guardMatches 把某源读到的片首字节与胜者 guard 逐字节比较。
-// guard 不可用 / 为空时返回 true（跳过对账，Warn 已在 taskGuard 里输出）。
-func guardMatches(task *chunkTask, prefix []byte) bool {
-	if task == nil || len(task.guard) == 0 || task.guardUnavailable {
+// guardMatchesBytes 把某源读到的片首字节与胜者 guard 逐字节比较（纯函数，可单测）：
+// guard 为空（不可用）时返回 true —— 跳过对账，Warn 已在 taskGuardAt 里输出。
+// 前缀不足 guard 长度一律判不一致（短读不能当成「内容相同」）。
+func guardMatchesBytes(guard, prefix []byte) bool {
+	if len(guard) == 0 {
 		return true
 	}
-	n := len(task.guard)
-	if len(prefix) < n {
+	if len(prefix) < len(guard) {
 		return false
 	}
-	return bytes.Equal(prefix[:n], task.guard)
+	return bytes.Equal(prefix[:len(guard)], guard)
+}
+
+// guardMatchesAt 按绝对偏移取胜者 guard 并比较（竞速路径用；guard 不可用时返回 true）。
+func (run *chunkDownloadRun) guardMatchesAt(task *chunkTask, offset int64, prefix []byte) bool {
+	data, ok := run.taskGuardAt(task, offset)
+	if !ok || len(data) == 0 {
+		return true
+	}
+	return guardMatchesBytes(data, prefix)
 }
 
 // sourceStatsLocked 统计当前源池状态（日志/测试用）：可用源数、已剔除源数。
@@ -511,6 +646,3 @@ func (run *chunkDownloadRun) sourceStatsLocked() (usable, removed int) {
 	}
 	return usable, removed
 }
-
-// guardCache 说明：guard 缓存挂在 chunkTask 上（每片一个 sync.Once），不额外维护
-// map——分片边界几十上百个，每片 64KB 的上界只在真正从非胜者源拉取时才分配。
