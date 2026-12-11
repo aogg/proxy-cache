@@ -493,6 +493,13 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 			run.mu.Unlock()
 			return
 		}
+		// 本源刚被判慢（chunkslow.go 的慢源冷却）：本 lane 立即让位退出，让 laneExit 补出的
+		// 新 lane 按轮询挑别的源接管——绝不能同一条 lane 立刻把同一片领回来继续被同一个
+		// 慢源钉住（这是「换源」真正生效的关键一环）。
+		if run.sourceSlowCoolingLocked(src, time.Now()) {
+			run.mu.Unlock()
+			return
+		}
 		// 已被要求减少路数（active > desired）：本协程退出，让多余并发收敛
 		if run.active > run.desired || !run.hasTaskLocked() {
 			run.mu.Unlock()
@@ -651,7 +658,7 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			}
 			continue
 		}
-		readErr := run.readTask(task, stream)
+		readErr := run.readTask(task, src, stream)
 		run.detachTaskRes(task, stream.res)
 		stream.res.Close()
 		if readErr == nil {
@@ -667,6 +674,18 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		}
 		if errors.Is(readErr, errChunkYield) || errors.Is(readErr, errChunkSourcePruned) {
 			run.requeueTask(task)
+			return
+		}
+		// 慢分片看门狗：上游中途变慢 → 关闭该连接、该源记一次 slowHits、该片从
+		// start+received 换源续拉（绝不重放已收字节）。达到阈值（2 次）的源被剔除
+		// （reason=slow_source，不计窗口失败），其未收满分片全部重新排队。
+		if errors.Is(readErr, errChunkSlowShard) {
+			var slowErr *chunkSlowShardError
+			var obs *chunkSlowObservation
+			if errors.As(readErr, &slowErr) && slowErr != nil {
+				obs = &slowErr.obs
+			}
+			run.handleSlowShard(task, src, obs)
 			return
 		}
 		if run.handleSourceTaskFailure(task, src, readErr, chunkFailureRead) {
@@ -845,8 +864,12 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 //
 // 背压暂停期间会周期性重置该连接的 read-timeout 看门狗：这是「我们主动不收」而不是
 // 「上游静默」，绝不能让看门狗把活着的连接砍掉（真断流会在下一次 Read 暴露）。
-func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) error {
+//
+// 同时在这里跑**慢分片看门狗**（chunkslow.go）：按 2s 窗口统计本片从上游收到的字节数，
+// 上游中途变慢时返回 errChunkSlowShard，由 fetchTask 关闭连接、按 start+received 换源续拉。
+func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream *chunkStream) error {
 	// 探测阶段已读到的首块：先入缓冲（新发起的 Range 请求才有；胜者连接无）
+	probeBytes := int64(len(stream.first))
 	if len(stream.first) > 0 {
 		if err := run.appendBlock(task, stream.first); err != nil {
 			return err
@@ -857,6 +880,8 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 	}
 	pr := &progressReader{r: stream.body, wd: stream.wd}
 	buf := make([]byte, chunkReadBufSize)
+	// 慢分片看门狗状态：只统计**本次尝试**（重试/换源后重新开一个窗口）
+	watch := newChunkSlowWatch(time.Now(), probeBytes)
 	for {
 		// 该片已作废（回退胜者单流后其余片全部作废）：立即收手，绝不再读
 		if run.taskAbandoned(task) {
@@ -871,8 +896,10 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 		if run.shouldYieldForCursor(task) {
 			return errChunkYield
 		}
-		// 背压：缓冲满就暂停读该路（内存上界 = 路数×1MB）
-		if !run.waitBufferSpace(task, stream) {
+		// 背压：缓冲满就暂停读该路（内存上界 = 路数×1MB）。
+		// 等待时长必须从慢分片看门狗的窗口里剔除：这段是「我们主动不收」（游标被别的片
+		// 钉住），不是「上游变慢」——不剔除会把健康的快源误判成慢源并剔除。
+		if ok, waited := run.waitBufferSpace(task, stream); !ok {
 			if run.taskAbandoned(task) {
 				return errChunkAbandoned
 			}
@@ -880,6 +907,8 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 				return errChunkAborted
 			}
 			return errChunkYield
+		} else if waited > 0 {
+			watch.skip(waited)
 		}
 		received, length := run.taskProgress(task)
 		if received >= length {
@@ -898,6 +927,7 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 			if err := run.appendBlock(task, buf[:n]); err != nil {
 				return err
 			}
+			watch.note(int64(n))
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -912,6 +942,11 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, stream *chunkStream) erro
 			}
 			return fmt.Errorf("分片读取失败（偏移 %d）: %w", run.taskStart(task)+run.taskReceived(task), rerr)
 		}
+		// 慢分片看门狗（2s 窗口）：上游中途变慢 → 返回 errChunkSlowShard，fetchTask 关闭
+		// 这条连接并把该片从 start+received 换源续拉（已收字节绝不重放）
+		if slowErr := run.slowShardCheck(task, src, watch, time.Now()); slowErr != nil {
+			return slowErr
+		}
 	}
 }
 
@@ -924,8 +959,13 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 		return errChunkAbandoned
 	}
 	err := task.appendLocked(p)
-	if err == nil && task.received >= task.length() {
-		task.state = chunkTaskDone
+	if err == nil {
+		// 全局聚合速率的采样源（慢分片看门狗）：这里累加的是「真的从上游收到的字节」，
+		// 与「写给客户端的字节」（自适应窗口口径）是两个维度，不能混用。
+		run.recvTotal += int64(len(p))
+		if task.received >= task.length() {
+			task.state = chunkTaskDone
+		}
 	}
 	run.mu.Unlock()
 	run.broadcast()
@@ -934,15 +974,18 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 
 // waitBufferSpace 背压等待：该片缓冲达到 chunkBufferLimit 时阻塞，直到合并循环消费释放
 // 空间或本流被终止。暂停期间按 chunkWatchdogTouch 节拍重置看门狗（见 readTask 注释）。
-// 返回值 false = 本流已终止，调用方必须立即收手。
-func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStream) bool {
+//
+// 返回值 (false, waited) = 本流已终止/需要让路，调用方必须立即收手；waited 为本次在背压上
+// 花掉的时长——readTask 会把它从慢分片看门狗的窗口里剔除（「我们主动不收」不等于「上游慢」）。
+func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStream) (bool, time.Duration) {
+	begin := time.Now()
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	lastTouch := time.Now()
 	for !run.aborted && !task.abandoned && !run.taskSourcePrunedLocked(task) && task.bufBytes >= chunkBufferLimit {
 		// 缓冲满且游标所在的片没人拉：立刻让路（否则后片占着 lane 与前片缓冲互相等死）
 		if task.start > run.next && run.cursorNeedsLaneLocked() {
-			return false
+			return false, time.Since(begin)
 		}
 		run.cond.Wait()
 		if time.Since(lastTouch) >= chunkWatchdogTouch {
@@ -952,7 +995,7 @@ func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStrea
 			lastTouch = time.Now()
 		}
 	}
-	return !run.aborted
+	return !run.aborted, time.Since(begin)
 }
 
 // markTaskDone 把该片标记为「已读完」（只有 received 已覆盖整片才成立）。

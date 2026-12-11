@@ -55,6 +55,10 @@ const (
 	// 能承担分片但太慢，会被有序输出的头阻塞放大（实测 11 源混跑吞吐在 105KB/s~1.37MB/s
 	// 之间乱跳），因此从源池剔除、只保留实测最快的 N 个。
 	chunkSourceReasonSlowProbe = "slow_probe"
+	// chunkSourceReasonSlowSource 下载**中途**被慢分片看门狗判定为慢源（同一源累计被判慢
+	// chunkSlowSourceLimit 次）：该源已派出的分片一律从 received 续拉给其它源。它不计自适应
+	// 窗口失败（慢 ≠ 网络退化），也绝不触发并发回退。
+	chunkSourceReasonSlowSource = "slow_source"
 )
 
 // chunkSourceFailure 一次源失败对「源池」与「自适应窗口」的影响分类。
@@ -119,6 +123,13 @@ type chunkSource struct {
 	probeBps float64
 	// probed 预探测已给出吞吐结论（无论该源随后是否被保留/剔除）；false = 没有样本。
 	probed bool
+	// slowHits 该源被慢分片看门狗判定为「中途变慢」的累计次数（chunkslow.go）：同一源
+	// 累计达到 chunkSlowSourceLimit（2）次即从可用源池剔除（reason=slow_source）。成功交付
+	// 一片**不**清零——「两次变慢的源」正是实测里吞吐波动 7 倍的元凶，必须换掉。
+	slowHits int
+	// slowUntil 慢源冷却截止时刻：刚被判慢的源在这之前排到队尾，它的 lane 主动让位，
+	// 避免同一条 lane 立刻把同一片领回来继续被同一个慢源钉住（run.mu 保护）。
+	slowUntil time.Time
 }
 
 // chunkSourcePool 多源分片的源选择器（run.mu 保护：与 lane 计数同锁）。
@@ -175,6 +186,13 @@ func (p *chunkSourcePool) capacityLocked() int {
 
 // pickLocked round-robin 选一个可用且未达单源上限的源；没有则返回 nil。
 // winnerOnly 模式只返回胜者源（且不检查 active 上限）。
+//
+// 慢源冷却期内的源一律跳过（chunkslow.go）：刚被判慢的源**绝不**在冷却期内被重新派片，
+// 否则「换源」会退化成「同一条 lane 立刻把同一片领回来继续被同一个慢源钉住」（实测就这样
+// 让一次换源变成 2 个 5s 的慢窗口）。选不到源时宁可暂时不补 lane：已有 lane 拉完当前片后
+// 会按「重新排队优先、起始偏移最小优先」把该片接走；万一所有 lane 都退了，合并循环的
+// takeBlock 每 200ms 还会调一次 ensureLanesLocked，冷却一过就补上，因此最多只是延迟
+// chunkSlowSourceCooldown，绝不空转（有界，不是 livelock）。
 func (p *chunkSourcePool) pickLocked() *chunkSource {
 	if p == nil || len(p.sources) == 0 {
 		return nil
@@ -196,6 +214,10 @@ func (p *chunkSourcePool) pickLocked() *chunkSource {
 		}
 		// 预探测占用期内的源暂不分配（到点即恢复，绝不无限期阻塞分片 lane）
 		if s.probing && now.Before(p.probeUntil) {
+			continue
+		}
+		// 慢源冷却期内的源不分配（见函数头注释）
+		if !s.slowUntil.IsZero() && now.Before(s.slowUntil) {
 			continue
 		}
 		if s.active >= p.perSource {
@@ -472,8 +494,23 @@ func (run *chunkDownloadRun) taskSourcePruned(task *chunkTask) bool {
 }
 
 // taskSourcePrunedLocked 持锁版（run.mu 下调用；语义见 taskSourcePruned）。
+//
+// 认两种剔除原因：
+//   - slow_probe：预探测按实测吞吐收敛时的剔除；
+//   - slow_source：慢分片看门狗在运行期判定的慢源剔除（下载中途变慢）。
+//
+// 两种都是「这个源不该再承担分片」，所以它上面的 lane 必须立刻收手把片交还队列——否则
+// 被判慢的源会继续占着游标所在的片，白等几十秒（正是本次要修的问题）。
 func (run *chunkDownloadRun) taskSourcePrunedLocked(task *chunkTask) bool {
-	return task != nil && task.source != nil && task.source.removeReason == chunkSourceReasonSlowProbe
+	if task == nil || task.source == nil {
+		return false
+	}
+	switch task.source.removeReason {
+	case chunkSourceReasonSlowProbe, chunkSourceReasonSlowSource:
+		return true
+	default:
+		return false
+	}
 }
 
 // chunkGuardCacheSlots 每片最多缓存的 guard 偏移数：换源续拉时最多记住 2 个偏移的胜者

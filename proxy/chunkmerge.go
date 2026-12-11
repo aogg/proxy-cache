@@ -115,6 +115,10 @@ type chunkTask struct {
 	err error
 	// attempts 已失败的尝试次数（达 chunkMaxAttempts 即终态失败）。
 	attempts int
+	// slowRequeues 该片因「慢」被看门狗换源的次数（chunkslow.go）：达到
+	// chunkSlowShardMaxRequeues 后看门狗对该片收手，回到既有失败/重试/回退语义——
+	// 这是「所有源都慢」时不 livelock 的唯一保证。
+	slowRequeues int
 	// usedWinner 是否已用胜者既有连接拉过该片（只有 0 号片会置 true，保证只接管一次）。
 	usedWinner bool
 	// res 当前活体上游连接（断开终止 / 回退单流据此关闭；pending 时为 nil）。
@@ -272,6 +276,13 @@ type chunkDownloadRun struct {
 	// guardWarned guard 不可用的 Warn 只输出一次（胜者不支持 Range 时每个分片边界都会
 	// 触发，逐片 Warn 会把日志刷爆）。
 	guardWarned bool
+	// recvTotal 全部分片从上游读入缓冲的累计字节数（慢分片看门狗的「全局聚合速率」采样源；
+	// appendBlock 里累加，chunkslow.go 的 globalAggBpsLocked 读取）。
+	recvTotal int64
+	// aggSampleAt / aggSampleBytes / aggBps 全局聚合速率的滑动采样（chunkslow.go）。
+	aggSampleAt    time.Time
+	aggSampleBytes int64
+	aggBps         float64
 	// clientGone 客户端断开判定（merge 启动时设置，只有合并循环 goroutine 读它）：
 	// 让 takeBlock 在「等待上游数据」期间也能及时停止，而不是等数据到了才发现要写失败。
 	clientGone func() bool

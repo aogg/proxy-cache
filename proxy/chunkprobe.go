@@ -53,6 +53,12 @@ const (
 	// chunkSourceProbeMinRatio 吞吐门槛比例：低于「最快源 probeBps 的 50%」的源直接剔除
 	//（即使还没到 N 个上限）。半速源在有序输出里已经足以让游标长期等它。
 	chunkSourceProbeMinRatio = 0.5
+	// chunkSourceProbeFastestMinBps 比例剔除的**可信下限**：最快源 probeBps 低于 100KB/s 时
+	// 说明这一轮 64KB 探测的结论被「并发探测 + TLS 建连」的固定成本主导（实测在 25~53KB/s
+	// 之间），此时按 50% 比例剔除会砍掉真正能跑 200KB/s+ 的源（实测曾收敛到只剩 1 个慢源、
+	// 窗口只有 57KB/s）。因此最快源不到这个值时**跳过 50% 比例剔除**，只保留 top-N 上限
+	//（能力通过的源不足 N 个时全保留）。
+	chunkSourceProbeFastestMinBps = 100 << 10
 )
 
 // sourceProbeOutcome 一次源预探测的结果：ok=true 表示该源可承担分片；否则 reason 为剔除
@@ -193,10 +199,17 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 		limit = config.DefaultChunkedDownloadMaxSources
 	}
 	threshold := fastest * chunkSourceProbeMinRatio
+	// 探测噪声容错：最快源都不到 100KB/s → 本轮探测结论不可信（64KB 的 wall time 被并发
+	// 探测 + TLS 建连主导），跳过 50% 比例剔除，只保留 top-N 上限。
+	thresholdSkipped := fastest < chunkSourceProbeFastestMinBps
+	if thresholdSkipped {
+		threshold = 0
+	}
 	kept := 0
 	var removedStats []probeStat
 	for _, st := range stats {
-		if kept < limit && st.bps >= threshold {
+		// threshold<=0（跳过比例剔除）时只受 top-N 上限约束：能力通过的源不足 N 个 → 全保留
+		if kept < limit && (threshold <= 0 || st.bps >= threshold) {
 			kept++
 			continue
 		}
@@ -205,9 +218,13 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 	run.mu.Unlock()
 	// 逐个剔除（在锁外走标准剔除路径：日志带 reason=slow_probe、立即收缩容量、不计窗口）
 	for _, st := range removedStats {
-		run.markSourceBad(st.src, chunkSourceFailure{reason: chunkSourceReasonSlowProbe},
-			fmt.Errorf("预探测实测 %s 低于门槛 %s（或排名在前 %d 个之外）",
-				probeBpsLabel(st.bps), probeBpsLabel(threshold), limit))
+		cause := fmt.Errorf("预探测实测 %s 低于门槛 %s（或排名在前 %d 个之外）",
+			probeBpsLabel(st.bps), probeBpsLabel(threshold), limit)
+		if thresholdSkipped {
+			cause = fmt.Errorf("预探测实测 %s 排名在前 %d 个之外（本轮最快源 %s < %s，已跳过 50%% 比例剔除）",
+				probeBpsLabel(st.bps), limit, probeBpsLabel(fastest), probeBpsLabel(chunkSourceProbeFastestMinBps))
+		}
+		run.markSourceBad(st.src, chunkSourceFailure{reason: chunkSourceReasonSlowProbe}, cause)
 	}
 	run.mu.Lock()
 	// 被剔除源上「已派且尚未收满」的分片：此刻未被 lane 持有的直接 requeue（从 received 续拉）；
@@ -239,6 +256,7 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 			"max_sources", limit,
 			"fastest_bps", probeBpsLabel(fastest),
 			"threshold_bps", probeBpsLabel(threshold),
+			"threshold_applied", !thresholdSkipped,
 			"probe_bps", strings.Join(parts, "; "),
 			"requeued", requeued,
 			"usable_sources", usable, "capacity", capacity, "lanes", lanes,

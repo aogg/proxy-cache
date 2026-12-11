@@ -221,6 +221,14 @@ var logKeyZh = map[string]string{
 	"fastest_bps":     "最快源吞吐",
 	"threshold_bps":   "吞吐门槛",
 	"requeued":        "重新入队分片数",
+	// 预探测阈值容错（chunkprobe.go）：最快源 <100KB/s 时跳过 50% 比例剔除
+	"threshold_applied": "是否应用比例门槛",
+	// 慢分片看门狗（chunkslow.go）：下载中途源变慢 → 按偏移续拉换源
+	"window_bps":      "窗口接收速率",
+	"agg_bps":         "全局聚合速率",
+	"attempt_elapsed": "本次尝试时长",
+	"attempt_bytes":   "本次尝试字节",
+	"slow_hits":       "判慢次数",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

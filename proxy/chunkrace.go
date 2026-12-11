@@ -216,7 +216,7 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 		run.finishTask(task, chosenSrc)
 		return true
 	}
-	readErr := run.readTask(task, winner.stream)
+	readErr := run.readTask(task, chosenSrc, winner.stream)
 	winner.stream.res.Close()
 	if readErr == nil {
 		if run.taskReceived(task) >= run.taskLength(task) {
@@ -232,6 +232,16 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 	}
 	if errors.Is(readErr, errChunkYield) {
 		run.requeueTask(task)
+		return true
+	}
+	// 慢分片看门狗（chunkslow.go）：竞速胜出的一路中途变慢，同样按「换源续拉」处理
+	if errors.Is(readErr, errChunkSlowShard) {
+		var slowErr *chunkSlowShardError
+		var obs *chunkSlowObservation
+		if errors.As(readErr, &slowErr) && slowErr != nil {
+			obs = &slowErr.obs
+		}
+		run.handleSlowShard(task, chosenSrc, obs)
 		return true
 	}
 	if run.handleSourceTaskFailure(task, chosenSrc, readErr, chunkFailureRead) {
