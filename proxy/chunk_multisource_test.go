@@ -95,7 +95,7 @@ func TestChunkSourcePoolRoundRobinCap(t *testing.T) {
 		{cand: candidate{url: "https://b.example/x"}},
 		{cand: candidate{url: "https://c.example/x"}},
 	}
-	p := newChunkSourcePool(sources, 1, false)
+	p := newChunkSourcePool(sources, 1, 1, false, 0, false)
 	got := make([]int, 0, 3)
 	for i := 0; i < 3; i++ {
 		s := p.pickLocked()
@@ -156,24 +156,25 @@ func TestChunkMultiSourceLaneCapacity(t *testing.T) {
 	if run.sourcesMode != config.ChunkedDownloadSourcesMulti {
 		t.Fatalf("sourcesMode = %q, want multi", run.sourcesMode)
 	}
-	if run.desired != 2 {
-		t.Fatalf("2 源 × per-source 1 的初始路数应为 2，得到 %d", run.desired)
+	// P0-4：快层单源上限默认 4 → 2 源容量 = 8，初始/上限都被钳到容量 8（配置初始 8）
+	if run.desired != 8 {
+		t.Fatalf("2 源 × 快层单源 4 的初始路数应为 min(8, 8) = 8，得到 %d", run.desired)
 	}
-	if run.adaptive == nil || run.adaptive.maxLanes != 2 {
-		t.Fatalf("最大路数应被收窄到 2，得到 %+v", run.adaptive)
+	if run.adaptive == nil || run.adaptive.maxLanes != 8 {
+		t.Fatalf("最大路数应被容量 8 收窄，得到 %+v", run.adaptive)
 	}
 	if got := len(run.tasks); got != 4 {
 		t.Fatalf("12MB/3MB 应有 4 个分片任务，得到 %d", got)
 	}
-	// 剔除一个源：容量降为 1，路数应立刻收敛到 1（markSourceBadLocked 内就已钳制，
-	// 不必等 ensureLanes；ensureLanes 只是再确认一次）
+	// 剔除一个源：快层容量降为 1 × 4 = 4，路数应立刻收敛到 4（markSourceBadLocked 内
+	// 就已钳制，不必等 ensureLanes；ensureLanes 只是再确认一次）
 	run.markSourceBad(run.sources[1], chunkFailureRead, nil)
 	run.ensureLanes()
 	run.mu.Lock()
 	desired, lanes := run.desired, run.adaptive.lanes
 	run.mu.Unlock()
-	if desired != 1 || lanes != 1 {
-		t.Fatalf("剔除一个源后路数应收敛到 1，得到 desired=%d lanes=%d", desired, lanes)
+	if desired != 4 || lanes != 4 {
+		t.Fatalf("剔除一个源后路数应收敛到 4（1 源 × 快层 4），得到 desired=%d lanes=%d", desired, lanes)
 	}
 }
 
@@ -280,6 +281,7 @@ func multiSourceEff(mutate func(o *config.Options)) config.Options {
 	eff := chunkEff(func(o *config.Options) {
 		o.ChunkedDownloadSources = config.ChunkedDownloadSourcesMulti
 		o.ChunkedDownloadPerSource = 1
+		o.ChunkedDownloadFastPerSource = 1 // 端到端用例按旧口径断言单源在飞 ≤1
 		o.ChunkedDownloadConcurrency = 4
 		o.ChunkedDownloadMaxConcurrency = 4
 		o.ChunkedDownloadShardSize = 3 << 20

@@ -73,6 +73,14 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 进程级在飞分片账本（P0-3；手工记录「最大并发下载中的分片数不能高于 40」）：
+	// 启动时按生效配置一次性设定（env PROXY_CACHE_CHUNK_MAX_INFLIGHT > chunked-download-
+	// max-inflight > 默认 40；0 = 只记账不限制，作为回滚阶梯的一级）。
+	maxInflight := cfg.GlobalChunkedDownloadMaxInflight()
+	proxy.ConfigureChunkQuota(maxInflight)
+	logger.Info("进程级在飞分片账本已配置",
+		"max_inflight", maxInflight, "unlimited", maxInflight == 0)
+
 	// 缓存管理器：按目录复用 Cache 实例（全局目录 + 各规则独立目录），janitor 随信号 ctx 取消退出
 	cacheMgr := cache.NewManager(ctx)
 	// 启动预热：一次性创建全部可能被写入的缓存目录并启动各自后台清理，失败直接终止启动
@@ -210,7 +218,9 @@ func loadConfig(path string, logger *slog.Logger) (*config.Config, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			logger.Warn("配置文件不存在，使用内置默认配置启动", "path", path)
 			def := config.Default()
-			def.ApplyEnvOverrides() // 无配置文件时 LOG_TYPE 同样生效
+			if eerr := def.ApplyEnvOverrides(); eerr != nil { // 无配置文件时环境变量覆盖同样生效
+				return nil, eerr
+			}
 			if verr := def.Validate(); verr != nil {
 				return nil, verr
 			}

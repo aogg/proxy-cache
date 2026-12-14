@@ -88,8 +88,10 @@ func TestChunkProbeSelectTopNAndThreshold(t *testing.T) {
 
 	run.mu.Lock()
 	winnerRemoved := run.sources[0].removed
+	tiers := map[string]chunkSourceTier{}
 	removedReasons := map[string]string{}
 	for _, src := range run.sources[1:] {
+		tiers[src.cand.url] = src.tier
 		removedReasons[src.cand.url] = src.removeReason
 	}
 	usable, capacity := run.pool.usableLocked(), run.pool.capacityLocked()
@@ -114,15 +116,18 @@ func TestChunkProbeSelectTopNAndThreshold(t *testing.T) {
 	if !hold.IsZero() {
 		t.Fatalf("收敛后应立即放行（probeUntil 清零），得到 %s", hold)
 	}
-	// 中速源按排名剔除、慢源按 50% 阈值剔除：两者 reason 都是 slow_probe
+	// P0-4：中速源按排名、慢源按 50% 阈值 → 都**降为 slow 层**（不再剔除，保留连接元数据）
 	for _, u := range []string{urls[4], urls[5]} {
-		if removedReasons[u] != chunkSourceReasonSlowProbe {
-			t.Errorf("源 %s 应被剔除且 reason=%s，得到 %q", u, chunkSourceReasonSlowProbe, removedReasons[u])
+		if tiers[u] != chunkSourceTierSlow {
+			t.Errorf("源 %s 应降为 slow 层，得到 tier=%v reason=%q", u, tiers[u], removedReasons[u])
+		}
+		if removedReasons[u] != "" {
+			t.Errorf("降层不是剔除：源 %s 不应有 removeReason，得到 %q", u, removedReasons[u])
 		}
 	}
 	for _, u := range []string{urls[1], urls[2], urls[3]} {
-		if removedReasons[u] != "" {
-			t.Errorf("快源 %s 不应被剔除，得到 reason=%q", u, removedReasons[u])
+		if tiers[u] != chunkSourceTierFast {
+			t.Errorf("快源 %s 应留在 fast 层，得到 tier=%v", u, tiers[u])
 		}
 	}
 	// 剔除不计入自适应窗口失败（源能跑只是慢，不是网络退化）
@@ -134,20 +139,22 @@ func TestChunkProbeSelectTopNAndThreshold(t *testing.T) {
 	}
 	log := logBuf.String()
 	for _, want := range []string{
-		"多源分片源池按实测吞吐收敛",
+		"多源分片源池按实测吞吐收敛（快/慢分层）",
 		"selected=3",
-		"removed_sources=2",
+		"slow_sources=2",
+		"slow_tier_enabled=false",
 		"max_sources=3",
 		"threshold_bps=524288B", // 512KB/s（humanBytes 在 <1MB 时按字节输出）
 		"fastest_bps=1MB/s",
 		"probe_bps=",
-		"reason=slow_probe",
-		"window_failure=false",
+		"source_tier=", // 分层摘要（值含 "=" 会被 slog 加引号）
+		"per_source_fast=1", "usable_sources=4",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("收敛日志应包含 %q:\n%s", want, log)
 		}
 	}
+	_ = log
 }
 
 // TestChunkProbeThresholdOnly 只有 50% 阈值生效（源数没到上限也被剪掉）：
@@ -169,18 +176,18 @@ func TestChunkProbeThresholdOnly(t *testing.T) {
 	half := sourceByURL(t, run, urls[2])
 	run.mu.Lock()
 	fastRemoved, halfRemoved := fast.removed, half.removed
-	halfReason := half.removeReason
+	halfTier, fastTier := half.tier, fast.tier
 	usable := run.pool.usableLocked()
 	run.mu.Unlock()
-	if fastRemoved || !halfRemoved {
-		t.Fatalf("只留最快源：快源 removed=%v（want false）、半速源 removed=%v（want true）",
+	if fastRemoved || halfRemoved {
+		t.Fatalf("P0-4 降层不是剔除：快源 removed=%v、半速源 removed=%v（都应为 false）",
 			fastRemoved, halfRemoved)
 	}
-	if halfReason != chunkSourceReasonSlowProbe {
-		t.Fatalf("半速源 reason = %q, want %q", halfReason, chunkSourceReasonSlowProbe)
+	if fastTier != chunkSourceTierFast || halfTier != chunkSourceTierSlow {
+		t.Fatalf("半速源应降为 slow 层、快源留在 fast 层，得到 fast=%v half=%v", fastTier, halfTier)
 	}
 	if usable != 2 {
-		t.Fatalf("收敛后应为 1 胜者 + 1 快源（容量 2），得到 usable=%d", usable)
+		t.Fatalf("收敛后应为 1 胜者 + 1 快源（容量 2；慢层默认关闭不计容量），得到 usable=%d", usable)
 	}
 }
 
@@ -259,7 +266,8 @@ func TestChunkProbePruneRequeuesInFlightTask(t *testing.T) {
 	run.finalizeProbeSelection()
 
 	run.mu.Lock()
-	removed := slow.removed
+	// P0-4：慢源被降为 slow 层（不再 removed），但慢层默认关闭 → 已派给它的片必须 requeue
+	downgraded := slow.tier == chunkSourceTierSlow && !slow.removed
 	inQueue := false
 	for _, q := range run.requeued {
 		if q == task {
@@ -269,8 +277,8 @@ func TestChunkProbePruneRequeuesInFlightTask(t *testing.T) {
 	state, received, source := task.state, task.received, task.source
 	next := run.popTaskLocked()
 	run.mu.Unlock()
-	if !removed {
-		t.Fatal("慢源应被剔除")
+	if !downgraded {
+		t.Fatal("慢源应被降为 slow 层（不是剔除）")
 	}
 	if !inQueue || state != chunkTaskPending || source != nil {
 		t.Fatalf("未收满的分片应 requeue 成 pending 且解绑源（inQueue=%v state=%d source=%v）",

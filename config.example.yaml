@@ -400,15 +400,39 @@ fallback-direct: true
 #   门槛），先推进到门槛的保留、另一路立即取消；备源胜出还要先过 guard 对账。重复流量只
 #   计入带宽，绝不写缓存，只以先到者为准；默认关闭。
 #
+# 快/慢源分层（P0-4，默认慢层关闭）：
+#   预探测收敛不再「剔除慢源」，而是降为 slow 层（保留连接元数据，默认不派片；慢层开关
+#   打开后才按准入公式放行）。能力问题（忽略 Range / HTML / 建连失败 / guard 不一致）仍
+#   直接封禁（banned），语义不变。
+#   慢层准入（必须全部成立）：快层所有源都达 chunked-download-fast-per-source + 进程级账本
+#   有余票 + 非首片 + 非游标正在等的片 + 慢源自身 probeBps ≥ 64KB/s；慢层总在飞不超过
+#   chunked-download-slow-tier-max-lanes。默认 false（需 5.6 的四组对照实测证明收益）。
+#   快层 per-source 可放大：chunked-download-fast-per-source 默认 4（修 multi 模式
+#   「3 源 × per-source=1 = 只有 3 路、打不过 winner 8 路」的天花板），慢层仍硬钉
+#   chunked-download-per-source（默认 1）。
+#
+# 进程级在飞账本（P0-3）：全部 lane + 竞速备源的总票数 ≤ chunked-download-max-inflight
+#   （默认 40，0 = 只记账不限制；env PROXY_CACHE_CHUNK_MAX_INFLIGHT 优先）。拿不到票就
+#   少开一路，绝不阻塞合并游标；竞速备源同样计票（否则账面 40、实际 80）。
+#
 # 自适应并发（chunked-download-adaptive: true）：
-#   每 2s 一个统计窗口（吞吐按「已写给客户端字节」计），比较「加一路后的聚合吞吐增益」——
+#   每 2s 一个统计窗口（吞吐按「从上游接收的字节」计——不是写给客户端的字节，后者混入
+#   头阻塞/客户端慢会越减越慢），比较「加一路后的聚合吞吐增益」——
 #     * 增益 < 10% 连续两个窗口 → 不再加路（冻结，本次下载不再增加并发）；
 #     * 窗口内出现失败（网络错误 / TLS / 区间声明不合规 / 源被剔除）→ 回退一路 + 2 个窗口
 #       冷却（迟滞，防止「减了立刻又加」的震荡）；
-#     * 初始路数 = min(chunked-download-concurrency, 可用源数 × per-source)（multi 模式，
-#       至少 2）、上限 = min(chunked-download-max-concurrency, 可用源数 × per-source)；
-#       winner 模式保持「同一源内 K 路」的现有语义。
+#     * 掉速回退（P0-2）：没失败但聚合速率连续两个窗口低于参考窗口 70% → 回退一路；
+#       掉速与加路增益共用同一冷却，单窗口抖动不算掉速；
+#     * 初始路数 = min(chunked-download-concurrency, 快层源数 × fast-per-source)（multi
+#       模式，至少 2）、上限同容量；winner 模式保持「同一源内 K 路」的现有语义。
 #   关闭自适应 = 固定初始路数（不增不减）。
+#
+# 环境变量覆盖层（P0-6，优先级 env > 规则级 > 全局 > 默认；非法值启动报错）：
+#   PROXY_CACHE_CHUNK_MAX_INFLIGHT / PROXY_CACHE_CHUNK_FAST_PER_SOURCE /
+#   PROXY_CACHE_CHUNK_SLOW_TIER / PROXY_CACHE_CHUNK_SHARD_SIZE /
+#   PROXY_CACHE_CHUNK_FIRST_SHARD_SIZE / PROXY_CACHE_CHUNK_MAX_CONCURRENCY /
+#   PROXY_CACHE_CHUNK_CONCURRENCY / PROXY_CACHE_CHUNK_SOURCES
+#   （SHARD_SIZE/FIRST_SHARD_SIZE 支持 0=自动 或 4MB 这类字节串；SLOW_TIER 为 true/false）。
 #
 # chunked-download-enabled        真分片下载开关（默认 true 开启；显式 false 关闭）
 # chunked-download-concurrency    初始分片并发路数（默认 4，取值 [2, 40]，越界启动报错；
@@ -424,7 +448,14 @@ fallback-direct: true
 #                                 胜者源始终保留、不占这 N 个名额）
 # chunked-download-shard-size     常规分片大小（0 = 自动档；显式值必须在 [3MB,100MB]）
 # chunked-download-first-shard-size 首分片大小（默认 3MB；必须在 [3MB,100MB]）
-# chunked-download-per-source     单源最多同时在飞的分片数（默认 1，允许 [1,4]）
+# chunked-download-per-source     慢层单源最多同时在飞的分片数（默认 1，允许 [1,4]）
+# chunked-download-fast-per-source 快层单源最多同时在飞的分片数（默认 4，允许 [1,8]；
+#                                 这是 multi 模式提速的关键项）
+# chunked-download-slow-tier-enabled 慢层总开关（默认 false；打开后按准入公式放行慢源）
+# chunked-download-slow-tier-max-lanes 慢层总在飞上限（默认 2，允许 [0,8]，0 = 沿用默认 2；
+#                                 关闭慢层请用 chunked-download-slow-tier-enabled: false）
+# chunked-download-max-inflight   进程级在飞分片总数上限（默认 40，0 = 只记账不限制；
+#                                 env PROXY_CACHE_CHUNK_MAX_INFLIGHT 优先；无规则级）
 # chunked-download-shard-race     首分片竞速（默认 false）
 # chunked-download-range-probe    Range 探测（默认 true：不信 Accept-Ranges，实测 206）
 #
@@ -432,14 +463,22 @@ fallback-direct: true
 #   - 未启用的原因（debug 级留痕）：chunked_disabled / not_get / client_range_request /
 #     content_length_unknown / chunked_too_small / chunked_shard_too_small /
 #     upstream_no_range / no_winner_candidate / already_complete / remaining_too_small；
-#   - 源被剔除的 reason：range_unsupported / guard_mismatch / bad_content_range /
-#     html_page / read_failure / connect_failure / breaker_cooldown / slow_probe（预探测
-#     实测吞吐低于门槛或排名在前 N 之外）；
+#   - 源被剔除（banned）的 reason：range_unsupported / guard_mismatch / bad_content_range /
+#     html_page / read_failure / connect_failure / breaker_cooldown / slow_source；
+#     预探测只是把慢源**降为 slow 层**（日志「多源分片源池按实测吞吐收敛（快/慢分层）」，
+#     带 selected/slow_sources/source_tier=fast=N slow=N banned=N）；
 #   - 进度日志「流式透传进度」的 sources 字段在分片模式下 = 当前活跃分片路数；
-#   - 自适应每次结算输出「真分片下载自适应并发决策」，带 window_bytes(窗口字节)/
-#     window_speed(窗口速率)/gain(吞吐增益)/failures(失败次数)/lanes(结算后路数) 与 reason：
+#   - 自适应每次结算输出「真分片下载自适应并发决策」，带 window_bytes(窗口接收字节)/
+#     window_sent_bytes(写给客户端字节)/window_speed(按接收字节算的窗口速率)/gain(增益)/
+#     failures(失败次数)/lanes(结算后路数)/quota_used(账本在飞)/quota_max/
+#     proc_net_recv/proc_net_eff/proc_net_redundant(进程级冗余)/source_tier(源分层)/
+#     slow_tier 与 reason：
 #     window_baseline / add_lane / gain_ok / gain_below_threshold / gain_frozen /
-#     failure_backoff / failure_backoff_floor / cooldown / frozen / lanes_at_max。
+#     failure_backoff / degrade_pending / degrade_backoff / degrade_floor /
+#     degrade_recovered / cooldown / frozen / lanes_at_max；
+#   - 下载完成输出「真分片下载完成（接收/交付/冗余/账本/分层）」一行汇总：layer_net_recv/
+#     layer_net_eff/layer_net_redundant 是**本条下载**口径（并发下载互不污染），
+#     proc_net_recv/proc_net_eff/proc_net_redundant 是进程级口径（含其它并发下载）。
 # 关闭方式：全局 chunked-download-enabled: false，或在需要的规则内写同名键 false
 #（只关个别规则）。关闭后全部路径恢复「单流 / 既有慢速升级与多源补充」旧行为。
 #chunked-download-enabled: true
@@ -452,6 +491,10 @@ fallback-direct: true
 #chunked-download-shard-size: 0
 #chunked-download-first-shard-size: 3MB
 #chunked-download-per-source: 1
+#chunked-download-fast-per-source: 4
+#chunked-download-slow-tier-enabled: false
+#chunked-download-slow-tier-max-lanes: 2
+#chunked-download-max-inflight: 40
 #chunked-download-shard-race: false
 #chunked-download-range-probe: true
 
@@ -692,7 +735,10 @@ domain-rules:
     # chunked-download-max-sources: 3         # 该规则源池按实测吞吐收敛后的源数上限（[1,8]）
     # chunked-download-shard-size: 8MB        # 该规则常规分片大小（0 = 自动档；[3MB,100MB]）
     # chunked-download-first-shard-size: 3MB  # 该规则首片大小（[3MB,100MB]）
-    # chunked-download-per-source: 2          # 该规则单源在飞上限（[1,4]）
+    # chunked-download-per-source: 2          # 该规则慢层单源在飞上限（[1,4]）
+    # chunked-download-fast-per-source: 4     # 该规则快层单源在飞上限（[1,8]）
+    # chunked-download-slow-tier-enabled: false # 该规则是否启用慢源分层（默认 false）
+    # chunked-download-slow-tier-max-lanes: 2  # 该规则慢层总在飞上限（[0,8]；0 = 沿用默认 2）
     # chunked-download-shard-race: true       # 该规则是否启用首片竞速
     # chunked-download-range-probe: true      # 该规则是否启用 Range 探测
     # url-redirect:                          # 该规则专用候选列表（设为 [] 表示该规则直连回源）

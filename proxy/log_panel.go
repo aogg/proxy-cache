@@ -330,6 +330,13 @@ func (s *Server) emitLogPanel(now time.Time, jsonMode bool) {
 }
 
 // buildDownloadBlock 把一个活跃下载条目渲染成面板块，并做「本轮是否有变化」判定。
+//
+// TODO(P0-8 面板增列，本轮只做到日志)：真分片下载（chunkDownloadRun）目前没有像
+// slowMerger 那样的 panelSnapshot，因此面板的「分块远端」列看不到 chunked 模式的内部分片。
+// 后续可新增 chunkDownloadRun.panelSnapshot(now)（同 slowMerger.panelSnapshot 的签名：
+// 锁内复制、锁外格式化），把 net_recv/net_eff/冗余/账本 used/源 tier 一并挂到
+// logging.DownloadBlock（字段已在方案第七章定义）；本轮先把同口径数据打进日志
+// （「真分片下载自适应并发决策」与「真分片下载完成」两行）。
 func (s *Server) buildDownloadBlock(e *progressSummaryEntry, now time.Time) (logging.DownloadBlock, bool) {
 	via, totalSrc, requestID, result, partial, merger, mergerBase, rec := e.panelState()
 	written := e.written.Load()

@@ -97,6 +97,41 @@ var (
 	chunkFailureRead = chunkSourceFailure{reason: chunkSourceReasonReadFailure, window: true}
 )
 
+// chunkSourceTier 源的层级（P0-4 快/慢源分层）：
+//   - fast（零值）：预探测排名靠前且吞吐达标——分片**只从快层派发**；
+//   - slow：能力通过但太慢（低于最快源 50% 或排名在前 N 之外）——保留连接元数据，
+//     只在「快层饱和 + 账本有余票 + 非首片 + 非游标片 + 慢源自身够快」时才允许供数；
+//   - banned：能力问题（忽略 Range / HTML / 建连失败 / guard 不一致 / 运行期判慢剔除），
+//     语义与旧的 removed 完全一致（`removed` 仍是权威判据，tier 只是分类视图）。
+//
+// 注意零值必须是 fast：直接构造的 chunkSource（大量单测 / 回退专用源）不能被误判成慢源。
+type chunkSourceTier int
+
+const (
+	// chunkSourceTierFast 快层（零值）。
+	chunkSourceTierFast chunkSourceTier = iota
+	// chunkSourceTierSlow 慢层（保留但默认不派片，慢层开关打开后才按准入公式放行）。
+	chunkSourceTierSlow
+	// chunkSourceTierBanned 已封禁（能力问题 / 运行期判慢剔除）。
+	chunkSourceTierBanned
+)
+
+// String 层级的人类可读值（日志/面板）。
+func (t chunkSourceTier) String() string {
+	switch t {
+	case chunkSourceTierSlow:
+		return "slow"
+	case chunkSourceTierBanned:
+		return "banned"
+	default:
+		return "fast"
+	}
+}
+
+// chunkSlowTierMinBps 慢层源自身的吞吐下限（P0-4 准入公式的 weightsOK）：低于它说明
+// 连「每个窗口至少交付 64KB」都做不到，放进来只会拖住有序游标。
+const chunkSlowTierMinBps = float64(64 << 10)
+
 // chunkSource 一个可承担分片的源（multi 模式下是某个候选；winner 模式下只有胜者源）。
 type chunkSource struct {
 	// cand 该源的候选对象（携带它自己的 http-proxy / insecure / auth / 超时配置，
@@ -130,16 +165,32 @@ type chunkSource struct {
 	// slowUntil 慢源冷却截止时刻：刚被判慢的源在这之前排到队尾，它的 lane 主动让位，
 	// 避免同一条 lane 立刻把同一片领回来继续被同一个慢源钉住（run.mu 保护）。
 	slowUntil time.Time
+	// tier 该源当前层级（fast/slow/banned；P0-4）。零值 = fast。
+	tier chunkSourceTier
+	// probeRank 预探测的吞吐排名（1 起；0 = 未参与排名/无样本），供日志与面板展示。
+	probeRank int
 }
 
 // chunkSourcePool 多源分片的源选择器（run.mu 保护：与 lane 计数同锁）。
 type chunkSourcePool struct {
 	// sources 源列表（胜者源在 [0]；multi 模式其余按速度评分排序）。
 	sources []*chunkSource
-	// rr round-robin 游标。
+	// rr round-robin 游标（无 probe 样本时的公平兜底，以及同分时的稳定顺序）。
 	rr int
-	// perSource 单源在飞上限（winnerOnly 时忽略）。
+	// perSource 慢层（旧语义）单源在飞上限：chunked-download-per-source（默认 1，[1,4]）。
+	// winnerOnly 时忽略。
 	perSource int
+	// fastPerSource 快层单源在飞上限：chunked-download-fast-per-source（默认 4）。
+	// 这是修 multi 模式「3 源 × 1 = 只有 3 路、打不过 winner 8 路」天花板的关键项；
+	// winnerOnly 时忽略。
+	fastPerSource int
+	// slowTierEnabled 慢层总开关（chunked-download-slow-tier-enabled，默认 false）：
+	// false 时慢层源保留在池里但不派片（容量也不计），行为等价于旧的「剔除慢源」。
+	slowTierEnabled bool
+	// slowMaxLanes 慢层总在飞上限（chunked-download-slow-tier-max-lanes，默认 2；
+	// 0 = 沿用默认 2——run 构造时已把 0 回落为默认值，池内 0 只表示没有慢层容量；
+	// 关闭慢层请用 chunked-download-slow-tier-enabled: false）。
+	slowMaxLanes int
 	// winnerOnly winner 模式：只使用胜者源，且不限制同一源的并发（保持现有行为）。
 	winnerOnly bool
 	// probeUntil 预探测占用期的截止时刻（零值 = 没有探测占用）：在此之前的探测中源不
@@ -149,22 +200,36 @@ type chunkSourcePool struct {
 	// 说明：所有方法都以 “Locked” 结尾，调用方必须持有 run.mu。
 }
 
-// newChunkSourcePool 创建源选择器。
-func newChunkSourcePool(sources []*chunkSource, perSource int, winnerOnly bool) *chunkSourcePool {
-	if perSource < 1 {
-		perSource = 1
+// newChunkSourcePool 创建源选择器（P0-4：快层与慢层各自的上限分开传）。
+func newChunkSourcePool(sources []*chunkSource, fastPerSource, slowPerSource int, slowTierEnabled bool,
+	slowMaxLanes int, winnerOnly bool) *chunkSourcePool {
+	if fastPerSource < 1 {
+		fastPerSource = 1
 	}
-	return &chunkSourcePool{sources: sources, perSource: perSource, winnerOnly: winnerOnly}
+	if slowPerSource < 1 {
+		slowPerSource = 1
+	}
+	if slowMaxLanes < 0 {
+		slowMaxLanes = 0
+	}
+	return &chunkSourcePool{
+		sources:         sources,
+		fastPerSource:   fastPerSource,
+		perSource:       slowPerSource,
+		slowTierEnabled: slowTierEnabled,
+		slowMaxLanes:    slowMaxLanes,
+		winnerOnly:      winnerOnly,
+	}
 }
 
-// usableLocked 当前可用源数（未剔除；winnerOnly 模式下最多 1）。
-func (p *chunkSourcePool) usableLocked() int {
+// fastUsableLocked 快层可派源的个数（未剔除 + tier=fast；winnerOnly 模式下最多 1）。
+func (p *chunkSourcePool) fastUsableLocked() int {
 	if p == nil {
 		return 0
 	}
 	n := 0
 	for _, s := range p.sources {
-		if s.removed {
+		if s.removed || s.tier != chunkSourceTierFast {
 			continue
 		}
 		if p.winnerOnly && !s.isWinner {
@@ -175,58 +240,248 @@ func (p *chunkSourcePool) usableLocked() int {
 	return n
 }
 
-// capacityLocked 当前真实 lane 容量：multi = 可用源数 × 单源上限；winnerOnly = 0
-// （调用方对 winnerOnly 不应用容量收窄，保持现有「同一源内 K 路分片」行为）。
+// slowUsableLocked 慢层可派源的个数（未剔除 + tier=slow）。
+func (p *chunkSourcePool) slowUsableLocked() int {
+	if p == nil {
+		return 0
+	}
+	n := 0
+	for _, s := range p.sources {
+		if s.removed || s.tier != chunkSourceTierSlow {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// slowActiveLocked 慢层当前在飞 lane 数（慢层总上限的判据）。
+func (p *chunkSourcePool) slowActiveLocked() int {
+	if p == nil {
+		return 0
+	}
+	n := 0
+	for _, s := range p.sources {
+		if s.tier == chunkSourceTierSlow {
+			n += s.active
+		}
+	}
+	return n
+}
+
+// usableLocked 当前可派片的源数：快层 + （慢层开关打开时的）慢层。
+// 慢层关闭时慢源不计入——与旧的「慢源被剔除、容量收缩」口径一致。
+func (p *chunkSourcePool) usableLocked() int {
+	n := p.fastUsableLocked()
+	if p.slowTierEnabled && p.slowMaxLanes > 0 {
+		n += p.slowUsableLocked()
+	}
+	return n
+}
+
+// capacityLocked 当前真实 lane 容量：multi = 快层源数 × 快层单源上限 +
+// min(慢层总上限, 慢层源数 × 慢层单源上限)；winnerOnly = 0（调用方对 winnerOnly 不应用
+// 容量收窄，保持现有「同一源内 K 路分片」行为）。
 func (p *chunkSourcePool) capacityLocked() int {
 	if p == nil || p.winnerOnly {
 		return 0
 	}
-	return p.usableLocked() * p.perSource
+	capacity := p.fastUsableLocked() * p.fastPerSource
+	if p.slowTierEnabled && p.slowMaxLanes > 0 {
+		slow := p.slowUsableLocked() * p.perSource
+		if slow > p.slowMaxLanes {
+			slow = p.slowMaxLanes
+		}
+		capacity += slow
+	}
+	return capacity
 }
 
-// pickLocked round-robin 选一个可用且未达单源上限的源；没有则返回 nil。
+// fastSaturatedLocked 快层是否已全部达到快层单源上限（P0-4 慢层准入的第一个条件）：
+// 只有「所有快源都拉满了」才值得让慢源分走带宽；冷却/探测中的快源不计入分母。
+func (p *chunkSourcePool) fastSaturatedLocked() bool {
+	if p == nil {
+		return false
+	}
+	now := time.Now()
+	usable := 0
+	for _, s := range p.sources {
+		if s.removed || s.tier != chunkSourceTierFast {
+			continue
+		}
+		if s.probing && now.Before(p.probeUntil) {
+			continue
+		}
+		if !s.slowUntil.IsZero() && now.Before(s.slowUntil) {
+			continue
+		}
+		usable++
+		if s.active < p.fastPerSource {
+			return false
+		}
+	}
+	return usable > 0
+}
+
+// fastEligibleLocked 快层源此刻是否可派片（未剔除、快层、不在探测占用/慢源冷却期、
+// 未达快层单源上限）。
+func (p *chunkSourcePool) fastEligibleLocked(s *chunkSource, now time.Time) bool {
+	if s == nil || s.removed || s.tier != chunkSourceTierFast {
+		return false
+	}
+	// 预探测占用期内的源暂不分配（到点即恢复，绝不无限期阻塞分片 lane）
+	if s.probing && now.Before(p.probeUntil) {
+		return false
+	}
+	// 慢源冷却期内的源不分配（见 pickLocked 头注释）
+	if !s.slowUntil.IsZero() && now.Before(s.slowUntil) {
+		return false
+	}
+	return s.active < p.fastPerSource
+}
+
+// pickLocked 快层选源（P0-5）：先按 `score=(active+1)/weight` 取最小，weight =
+// max(0.5, probeBps/最快源 probeBps)（借 net-merge 的「加权 + 忙度」调度）；没有任何
+// probe 样本时退化为既有 round-robin（冷启动保持公平，绝不因为一次探测抖动永久惩罚源）。
+//
 // winnerOnly 模式只返回胜者源（且不检查 active 上限）。
 //
-// 慢源冷却期内的源一律跳过（chunkslow.go）：刚被判慢的源**绝不**在冷却期内被重新派片，
-// 否则「换源」会退化成「同一条 lane 立刻把同一片领回来继续被同一个慢源钉住」（实测就这样
-// 让一次换源变成 2 个 5s 的慢窗口）。选不到源时宁可暂时不补 lane：已有 lane 拉完当前片后
-// 会按「重新排队优先、起始偏移最小优先」把该片接走；万一所有 lane 都退了，合并循环的
-// takeBlock 每 200ms 还会调一次 ensureLanesLocked，冷却一过就补上，因此最多只是延迟
-// chunkSlowSourceCooldown，绝不空转（有界，不是 livelock）。
+// 慢层源一律不由本函数返回：慢源准入是 pickSlowLocked + chunkmerge 的准入公式，
+// 绝不因为「快层都忙」就悄悄把慢源混进常规派片（实测混慢源会被头阻塞放大）。
 func (p *chunkSourcePool) pickLocked() *chunkSource {
 	if p == nil || len(p.sources) == 0 {
 		return nil
 	}
 	n := len(p.sources)
 	now := time.Now()
-	for i := 0; i < n; i++ {
-		idx := (p.rr + i) % n
-		s := p.sources[idx]
-		if s.removed {
-			continue
-		}
-		if p.winnerOnly {
-			if !s.isWinner {
+	if p.winnerOnly {
+		for i := 0; i < n; i++ {
+			idx := (p.rr + i) % n
+			s := p.sources[idx]
+			if s.removed || !s.isWinner {
 				continue
 			}
 			p.rr = (idx + 1) % n
 			return s
 		}
-		// 预探测占用期内的源暂不分配（到点即恢复，绝不无限期阻塞分片 lane）
+		return nil
+	}
+	// 采样快层最快速率：没有样本（全部未探测/探测失败）时走 round-robin 兜底。
+	best := 0.0
+	for _, s := range p.sources {
+		if !p.fastEligibleLocked(s, now) {
+			continue
+		}
+		if s.probeBps > best {
+			best = s.probeBps
+		}
+	}
+	if best <= 0 {
+		for i := 0; i < n; i++ {
+			idx := (p.rr + i) % n
+			s := p.sources[idx]
+			if !p.fastEligibleLocked(s, now) {
+				continue
+			}
+			p.rr = (idx + 1) % n
+			return s
+		}
+		return nil
+	}
+	bestIdx := -1
+	bestScore := 0.0
+	for i := 0; i < n; i++ {
+		idx := (p.rr + i) % n
+		s := p.sources[idx]
+		if !p.fastEligibleLocked(s, now) {
+			continue
+		}
+		w := 1.0
+		if s.probeBps > 0 {
+			w = s.probeBps / best
+			if w < 0.5 {
+				w = 0.5 // 权重下限 0.5（net-merge 同款）：慢链路仍能拿约 1/3 新片
+			}
+			if w > 1 {
+				w = 1
+			}
+		}
+		score := float64(s.active+1) / w
+		if bestIdx < 0 || score < bestScore {
+			bestIdx = idx
+			bestScore = score
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	p.rr = (bestIdx + 1) % n
+	return p.sources[bestIdx]
+}
+
+// pickSlowLocked 慢层选源：只挑 tier=slow、未剔除、不在冷却/探测占用、未达慢层单源上限、
+// 且自身 probeBps 不低于慢层下限（weightsOK）的源；同条件下优先当前在飞最少、吞吐最高的。
+// 慢层总在飞上限由调用方（chunkmerge 的慢层准入）先判定，这里只做单源约束。
+func (p *chunkSourcePool) pickSlowLocked(now time.Time) *chunkSource {
+	if p == nil || !p.slowTierEnabled || p.slowMaxLanes <= 0 {
+		return nil
+	}
+	var chosen *chunkSource
+	for _, s := range p.sources {
+		if s.removed || s.tier != chunkSourceTierSlow {
+			continue
+		}
 		if s.probing && now.Before(p.probeUntil) {
 			continue
 		}
-		// 慢源冷却期内的源不分配（见函数头注释）
 		if !s.slowUntil.IsZero() && now.Before(s.slowUntil) {
 			continue
 		}
 		if s.active >= p.perSource {
 			continue
 		}
-		p.rr = (idx + 1) % n
-		return s
+		if s.probeBps < chunkSlowTierMinBps {
+			continue
+		}
+		if chosen == nil || s.active < chosen.active ||
+			(s.active == chosen.active && s.probeBps > chosen.probeBps) {
+			chosen = s
+		}
 	}
-	return nil
+	return chosen
+}
+
+// fastStatsLocked 快层当前在飞总数与容量（慢层准入判定与日志用）。
+func (p *chunkSourcePool) fastStatsLocked() (active, capacity int) {
+	if p == nil {
+		return 0, 0
+	}
+	for _, s := range p.sources {
+		if s.removed || s.tier != chunkSourceTierFast {
+			continue
+		}
+		active += s.active
+	}
+	return active, p.fastUsableLocked() * p.fastPerSource
+}
+
+// tierSummaryLocked 源层级摘要（日志/面板）：形如 "fast=2 slow=1 banned=0"。
+func (p *chunkSourcePool) tierSummaryLocked() string {
+	if p == nil {
+		return "fast=0 slow=0 banned=0"
+	}
+	var fast, slow, banned int
+	for _, s := range p.sources {
+		switch {
+		case s.removed || s.tier == chunkSourceTierBanned:
+			banned++
+		case s.tier == chunkSourceTierSlow:
+			slow++
+		default:
+			fast++
+		}
+	}
+	return fmt.Sprintf("fast=%d,slow=%d,banned=%d", fast, slow, banned)
 }
 
 // buildChunkSources 从展开后的候选构建源池：
@@ -285,6 +540,8 @@ func buildChunkSources(s *Server, candidates []candidate, winner candidate, eff 
 			"sources", len(out), "candidates", len(candidates),
 			"skipped_breaker", skippedBreaker,
 			"per_source", eff.ChunkedDownloadPerSource,
+			"per_source_fast", eff.ChunkedDownloadFastPerSource,
+			"slow_tier", eff.ChunkedDownloadSlowTierEnabled,
 			"rule", eff.Rule)
 	}
 	return out
@@ -307,6 +564,7 @@ func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string
 	src.removed = true
 	src.probing = false
 	src.removeReason = reason
+	src.tier = chunkSourceTierBanned
 	if reason == chunkSourceReasonRangeUnsupported {
 		src.rangeUnsupported = true
 	}
@@ -315,8 +573,10 @@ func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string
 	}
 	// 容量收缩立即生效（desired / 自适应路数一起钳制）
 	run.clampLanesLocked()
-	// 可用源全部剔除：置回退标记，由合并循环立即回退胜者单流（已发字节不回退）
-	if run.pool != nil && run.pool.usableLocked() == 0 && !run.fallbackActive {
+	// 快层源全部被剔除：置回退标记，由合并循环立即回退胜者单流（已发字节不回退）。
+	// 这里必须看「快层可用源数」而不是 usableLocked：慢层源（慢层开启时计入 usable）
+	// 永远不能供首片/游标片，快层为空时它们救不了场——不看快层就会死等（游标片没人拉）。
+	if run.pool != nil && run.pool.fastUsableLocked() == 0 && !run.fallbackActive {
 		run.needFallback = true
 	}
 	run.cond.Broadcast()
@@ -343,6 +603,7 @@ func (run *chunkDownloadRun) markSourceBad(src *chunkSource, kind chunkSourceFai
 	args := run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 		"candidate", truncate(src.cand.url, 300), "reason", kind.reason,
 		"usable_sources", usable, "per_source", run.perSource,
+		"per_source_fast", run.fastPerSource, "tier", src.tier.String(),
 		"lanes", desired, "window_failure", kind.window,
 		"mode", run.sourcesMode)
 	if cause != nil {
@@ -373,6 +634,7 @@ func (run *chunkDownloadRun) markSourceBadPreprobe(src *chunkSource, reason stri
 	args := run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 		"candidate", truncate(src.cand.url, 300), "reason", reason,
 		"usable_sources", usable, "per_source", run.perSource,
+		"per_source_fast", run.fastPerSource, "tier", src.tier.String(),
 		"lanes", desired, "window_failure", false,
 		"mode", run.sourcesMode)
 	if cause != nil {
@@ -439,17 +701,17 @@ func (run *chunkDownloadRun) requeueTaskLocked(task *chunkTask) {
 	run.cond.Broadcast()
 }
 
-// requeueTasksOnRemovedSourcesLocked 把「已派给被剔除源、尚未收满」的分片放回队列
-// （run.mu 下调用）：下一次领取从 task.received 续拉（Range 起点 = start+received），
-// 已收字节绝不重放。
+// requeueTasksOnRemovedSourcesLocked 把「已派给不可再派片源（被剔除 / 被降为慢层且慢层
+// 关闭）、尚未收满」的分片放回队列（run.mu 下调用）：下一次领取从 task.received 续拉
+// （Range 起点 = start+received），已收字节绝不重放。
 //
 // 正在被某条 lane 读取/持有的片（owned / res != nil）不在这里动：那条 lane 的读循环会
-// 发现源已被剔除后自己 requeue（见 chunkfetch.go 的 errChunkSourcePruned）——否则两条
+// 发现源已不可派后自己 requeue（见 chunkfetch.go 的 errChunkSourcePruned）——否则两条
 // lane 会同时往同一片缓冲追加字节（重复字节 = 内容错位）。
 //
-// 只处理「预探测按实测吞吐收敛」剔除的源（reason=slow_probe）：其它剔除（忽略 Range /
-// 内容不一致 / 读失败）由撞上的那条 lane 自己 requeue，不能在这里抢——尤其回退胜者单流
-// 场景下胜者源会被标记剔除，但它的单流尾片必须继续按序交付。
+// 只处理「预探测收敛降层/剔除」与「运行期判慢剔除」两类源（见 taskSourcePrunedLocked）：
+// 其它剔除（忽略 Range / 内容不一致 / 读失败）由撞上的那条 lane 自己 requeue，不能在这里抢
+// ——尤其回退胜者单流场景下胜者源会被标记剔除，但它的单流尾片必须继续按序交付。
 //
 // 返回本次真正入队的分片数（日志/测试用）。
 func (run *chunkDownloadRun) requeueTasksOnRemovedSourcesLocked() int {
@@ -495,22 +757,24 @@ func (run *chunkDownloadRun) taskSourcePruned(task *chunkTask) bool {
 
 // taskSourcePrunedLocked 持锁版（run.mu 下调用；语义见 taskSourcePruned）。
 //
-// 认两种剔除原因：
-//   - slow_probe：预探测按实测吞吐收敛时的剔除；
-//   - slow_source：慢分片看门狗在运行期判定的慢源剔除（下载中途变慢）。
+// 认三种「这个源不该再承担分片」的情形：
+//   - slow_source：慢分片看门狗在运行期判定的慢源剔除（下载中途变慢，已 removed）；
+//   - tier=slow 且慢层关闭：预探测把它降为慢层（不剔除、行为等价于旧的 slow_probe 剔除），
+//     已派给它的分片必须立刻交还队列，由快源续拉；
+//   - tier=banned 且 removeReason 是 slow_probe（防御：旧路径/测试直接置的旧标记）。
 //
-// 两种都是「这个源不该再承担分片」，所以它上面的 lane 必须立刻收手把片交还队列——否则
-// 被判慢的源会继续占着游标所在的片，白等几十秒（正是本次要修的问题）。
+// 都要求 lane 立刻收手把片交还队列——否则被判慢的源会继续占着游标所在的片，白等几十秒
+// （正是本次要修的问题）。慢层**打开**时慢源被允许供数，因此不在此收手（由准入公式控制新增）。
 func (run *chunkDownloadRun) taskSourcePrunedLocked(task *chunkTask) bool {
 	if task == nil || task.source == nil {
 		return false
 	}
-	switch task.source.removeReason {
-	case chunkSourceReasonSlowProbe, chunkSourceReasonSlowSource:
-		return true
-	default:
-		return false
+	src := task.source
+	if src.removed {
+		return src.removeReason == chunkSourceReasonSlowSource ||
+			src.removeReason == chunkSourceReasonSlowProbe
 	}
+	return src.tier == chunkSourceTierSlow && !run.slowTierEnabled
 }
 
 // chunkGuardCacheSlots 每片最多缓存的 guard 偏移数：换源续拉时最多记住 2 个偏移的胜者
@@ -612,6 +876,9 @@ func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte
 		m, rerr := io.ReadFull(res.body, tmp)
 		if m > 0 {
 			buf = append(buf, tmp[:m]...)
+			// 进程级 netRecv 计量（方案 2.4 明确包含 guard 前缀的 64KB）；窗口口径不含它
+			//（每片边界一次固定开销，算进自适应速率会污染趋势）。
+			chunkNetRecvAdd(int64(m))
 		}
 		if rerr != nil {
 			break

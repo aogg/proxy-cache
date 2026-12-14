@@ -52,7 +52,11 @@ func (run *chunkDownloadRun) pickRaceBackupLocked(mainSrc *chunkSource) *chunkSo
 		if s == mainSrc || s.removed {
 			continue
 		}
-		if s.active >= run.perSource {
+		// 竞速备源必须来自快层（慢源连常规派片都不允许，更不能拿来竞速首片）。
+		if s.tier != chunkSourceTierFast {
+			continue
+		}
+		if s.active >= run.fastPerSource {
 			continue
 		}
 		return s
@@ -86,6 +90,18 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 		}
 		run.mu.Unlock()
 	}()
+	// P0-3 账本红线：竞速备源同样占一条真实上游 socket，必须计票——不占票就会出现
+	// 「账面 40、实际 80」。拿不到票就**不竞速**（返回 false 走普通 fetchTask，主源照常
+	// 由已有 lane 拉取），绝不因账本而阻塞游标。票在竞速流程返回时归还（落败路此刻已被
+	// cancel，最多再有一个 goroutine 在关闭 socket，重叠窗口可忽略）。
+	if !chunkQuota.acquireQuota(quotaKindA) {
+		run.s.log.Debug("首分片竞速跳过备源（进程级在飞账本无余票）",
+			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+				"quota_used", chunkQuota.snapshot().used,
+				"quota_max", chunkQuota.snapshot().max)...)
+		return false
+	}
+	defer chunkQuota.releaseQuota(quotaKindA)
 
 	mainStream := run.takeWinnerStream(task)
 	if mainStream == nil {
@@ -104,7 +120,7 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 	results := make(chan raceReadResult, 2)
 	// 主路：胜者既有连接（已在指定偏移的顺序流上）
 	go func() {
-		prefix, err := readRacePrefix(mainStream, threshold)
+		prefix, err := run.readRacePrefix(mainStream, threshold)
 		results <- raceReadResult{which: 0, prefix: prefix, stream: mainStream, err: err}
 	}()
 	// 备路：另一个源的 Range 请求（用自己的候选连接配置）
@@ -121,7 +137,7 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 			results <- raceReadResult{which: 1, err: verr}
 			return
 		}
-		prefix, rerr := readRacePrefix(st, threshold)
+		prefix, rerr := run.readRacePrefix(st, threshold)
 		results <- raceReadResult{which: 1, prefix: prefix, stream: st, err: rerr}
 	}()
 
@@ -264,7 +280,11 @@ func (run *chunkDownloadRun) openRaceStream(ctx context.Context, task *chunkTask
 }
 
 // readRacePrefix 从一条分片流读出门槛长度的前缀（不写入 task 缓冲；由胜者决定后再提交）。
-func readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
+//
+// P0-1：竞速**两路**的判定前缀都是从上游 socket 真实读入的字节（落败路也一样），必须
+// 计入 netRecv/窗口速率——旧实现走 readRacePrefix 直读 stream.body，一个字节都没进计数，
+// 正是手工记录「两路各 500KiB、只认 500KiB」指出的洞。
+func (run *chunkDownloadRun) readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
 	buf := make([]byte, 0, int(threshold))
 	if len(stream.first) > 0 {
 		take := int64(len(stream.first))
@@ -273,6 +293,8 @@ func readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
 		}
 		buf = append(buf, stream.first[:take]...)
 		stream.first = stream.first[take:]
+		// 探测阶段已读到的首块：只计入进程级 netRecv（它不属于本窗口的链路速率）
+		chunkNetRecvAdd(take)
 	}
 	if int64(len(buf)) >= threshold {
 		return buf, nil
@@ -290,6 +312,7 @@ func readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
 		n, err := pr.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
+			run.noteRecv(int64(n))
 		}
 		if err != nil {
 			if int64(len(buf)) >= threshold {

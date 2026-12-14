@@ -64,6 +64,11 @@ const (
 	chunkAdaptiveMinLanes = 2
 	// chunkAdaptiveCooldownWindows 回退一路后的冷却窗口数（迟滞：防止「减了立刻又加」震荡）。
 	chunkAdaptiveCooldownWindows = 2
+	// chunkAdaptiveDegradeRatio 掉速回退阈值（P0-2）：没失败但窗口聚合速率低于上一窗口的
+	// 70%，连续 chunkAdaptiveDegradeWindows 个窗口即回退一路（与加路增益共用 cooldown）。
+	chunkAdaptiveDegradeRatio = 0.70
+	// chunkAdaptiveDegradeWindows 掉速回退需要连续命中的窗口数（2：单个窗口抖动不算掉速）。
+	chunkAdaptiveDegradeWindows = 2
 	// chunkMinRemaining 剩余字节门槛：不足 1MB 的尾巴不值得切片（多付建连成本）。
 	chunkMinRemaining = 1 << 20
 )
@@ -271,7 +276,8 @@ func chunkUsableSourcesOf(run *chunkDownloadRun) int {
 // chunkAdaptiveDecision 一次窗口结算的决策结果（供日志与调用方应用）。
 type chunkAdaptiveDecision struct {
 	// reason 决策原因枚举（window_baseline / add_lane / gain_ok / gain_below_threshold /
-	// gain_frozen / failure_backoff / cooldown / frozen / lanes_at_max）。
+	// gain_frozen / failure_backoff / degrade_pending / degrade_backoff / degrade_floor /
+	// degrade_recovered / cooldown / frozen / lanes_at_max）。
 	reason string
 	// gain 本窗口相对上一窗口的吞吐增益（加路后的消费窗口才有意义；其余为 0）。
 	gain float64
@@ -287,6 +293,8 @@ type chunkAdaptiveDecision struct {
 //     （本次下载不再加路）；增益 ≥ 10% → 清零 streak，允许继续加；
 //   - 回退：窗口内出现任何失败（网络错误 / TLS / 区间声明不合规）→ 回退一路（不低于下限 2），
 //     并进入 chunkAdaptiveCooldownWindows 个窗口的冷却（冷却期内不加路，迟滞防震荡）；
+//   - 掉速回退（P0-2）：「没失败但聚合速率连续两个窗口低于参考窗口 70%」→ 回退一路
+//     （不低于下限），与加路增益共用同一冷却；单窗口抖动不算掉速（掉速序列可恢复）；
 //   - 上限 maxLanes、下限 chunkAdaptiveMinLanes；关闭自适应时本控制器不创建（固定并发）。
 //
 // 为什么是「加路后比较」而不是「每窗口无脑加」：本机实测 8 路之后每加一路的边际收益只剩
@@ -306,8 +314,14 @@ type chunkAdaptive struct {
 	addPending bool
 	// noGainStreak 连续「加路后增益不足」的窗口数。
 	noGainStreak int
-	// cooldown 剩余冷却窗口数（回退后不计加路）。
+	// cooldown 剩余冷却窗口数（回退后不计加路、也不连续掉速回退）。
 	cooldown int
+	// degradeStreak 连续「没失败但聚合速率掉到参考窗口 70% 以下」的窗口数（P0-2）。
+	degradeStreak int
+	// degradeRefBps 掉速判定的参考窗口速率（进入掉速序列前的上一窗口）：掉速按「相对
+	// 掉速前」比较，而不是对着已经掉下来的窗口反复比较——否则一次阶梯式掉速永远凑不满
+	// 两个窗口（4MB→1MB→1MB 的第二窗口比率是 1.0，会被误判为「没掉速」）。
+	degradeRefBps float64
 	// frozen 是否已冻结加路（本次下载不再加路）。
 	frozen bool
 	// windows 已结算窗口数（日志/调试用）。
@@ -333,23 +347,34 @@ func newChunkAdaptive(lanes, maxLanes int, window time.Duration) *chunkAdaptive 
 	return &chunkAdaptive{window: window, minLanes: minLanes, maxLanes: maxLanes, lanes: lanes}
 }
 
+// degradeRefLocked 掉速比较的参考速率：掉速序列已开始则用「进入序列前的上一窗口」，
+// 否则用上一窗口（进入判定时尚未记录参考值，等价于 prevBps）。
+func (a *chunkAdaptive) degradeRefLocked() float64 {
+	if a.degradeStreak > 0 && a.degradeRefBps > 0 {
+		return a.degradeRefBps
+	}
+	return a.prevBps
+}
+
 // observe 结算一个窗口并返回决策（调用方随后把 `lanes` 应用到实际 lane 数量）。
 //
-// bytes 为本窗口按序写给客户端的字节数，elapsed 为窗口时长，failures 为本窗口内的分片
-// 尝试失败次数（含可重试失败——失败本身就是要回退一路的信号）。
-func (a *chunkAdaptive) observe(bytes int64, elapsed time.Duration, failures int) chunkAdaptiveDecision {
+// recvBytes 为本窗口从上游接收的字节数（P0-1 口径），elapsed 为窗口时长，failures 为
+// 本窗口内的分片尝试失败次数（含可重试失败——失败本身就是要回退一路的信号）。
+func (a *chunkAdaptive) observe(recvBytes int64, elapsed time.Duration, failures int) chunkAdaptiveDecision {
 	dec := chunkAdaptiveDecision{}
 	if elapsed <= 0 || a.window <= 0 {
 		dec.reason = "window_baseline"
 		return dec
 	}
-	bps := float64(bytes) / elapsed.Seconds()
+	bps := float64(recvBytes) / elapsed.Seconds()
 	a.windows++
 	switch {
 	case failures > 0:
 		// 出现失败/TLS 错误：回退一路（有下限），并进入冷却（迟滞：减完别马上又加）
 		a.addPending = false
 		a.noGainStreak = 0
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
 		a.cooldown = chunkAdaptiveCooldownWindows
 		if a.lanes > a.minLanes {
 			a.lanes--
@@ -357,9 +382,42 @@ func (a *chunkAdaptive) observe(bytes int64, elapsed time.Duration, failures int
 		} else {
 			dec.reason = "failure_backoff_floor"
 		}
+	case a.cooldown == 0 && a.prevBps > 0 && bps < chunkAdaptiveDegradeRatio*a.degradeRefLocked():
+		// P0-2 掉速回退：**没失败但明显变慢**（低于参考窗口 70%）是既有状态机的盲区——
+		// 以前只有失败才减路，「没失败但慢」会一直开着无效并发。连续两个窗口命中才减
+		// 一路，避免单窗口抖动；减完进入与加路增益共用的 cooldown（迟滞，防震荡）。
+		if a.degradeStreak == 0 {
+			// 进入掉速序列：钉住掉速前的窗口速率作为参考（阶梯式掉速也能凑满两个窗口）
+			a.degradeRefBps = a.prevBps
+		}
+		a.addPending = false
+		a.noGainStreak = 0
+		a.degradeStreak++
+		if a.degradeStreak >= chunkAdaptiveDegradeWindows {
+			a.degradeStreak = 0
+			a.degradeRefBps = 0
+			a.cooldown = chunkAdaptiveCooldownWindows
+			if a.lanes > a.minLanes {
+				a.lanes--
+				dec.reason = "degrade_backoff"
+			} else {
+				dec.reason = "degrade_floor"
+			}
+		} else {
+			dec.reason = "degrade_pending"
+		}
+	case a.degradeStreak > 0:
+		// 已进入掉速序列但本窗口没有「更低」：保持路数不动（不加路），继续观察一个窗口，
+		// 避免「掉速刚出现就加路」的震荡。速率恢复（高于参考 70%）则清零序列。
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
+		a.addPending = false
+		dec.reason = "degrade_recovered"
 	case a.addPending:
 		// 上一窗口刚加过一路：本窗口就是「加路增益」的消费窗口
 		a.addPending = false
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
 		if a.prevBps > 0 {
 			dec.gain = (bps - a.prevBps) / a.prevBps
 		}
@@ -375,14 +433,20 @@ func (a *chunkAdaptive) observe(bytes int64, elapsed time.Duration, failures int
 			dec.reason = "gain_ok"
 		}
 	case a.cooldown > 0:
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
 		a.cooldown--
 		dec.reason = "cooldown"
 	case a.frozen:
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
 		dec.reason = "frozen"
 	case a.prevBps <= 0:
 		// 第一个窗口：只有基线，没有可比较的增益
 		dec.reason = "window_baseline"
 	case a.lanes >= a.maxLanes:
+		a.degradeStreak = 0
+		a.degradeRefBps = 0
 		dec.reason = "lanes_at_max"
 	default:
 		a.lanes++
@@ -484,6 +548,11 @@ func (run *chunkDownloadRun) takeWinnerStream(task *chunkTask) *chunkStream {
 // 片；回退一路 = 某个协程拉完当前片后不再领新片（不在片中途硬砍，避免丢弃已收字节与浪费
 // 连接）。源被剔除时本协程立即退出，其未完成的片由 requeueTask 交给其它源的 lane。
 // 绝不出现「计划里还有字节但没人拉」：合并循环发现游标所在片是 pending 时会补一路。
+//
+// 续领（P0-4 阻塞修复）：慢层 lane 绝不能直接 popTaskLocked——慢层准入只在 spawn 时判，
+// 续领会绕过公式拿到 0 号片/游标片，fastSaturated/slowOK 也不再复检。因此续领统一走
+// continuationTaskLocked：慢源每片都按同一个 slowAdmitLocked 复检，拒绝即退出，由
+// laneExit 重新按公式派路。
 func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner bool) {
 	for {
 		run.fetchTask(task, src, useWinner)
@@ -505,7 +574,7 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 			run.mu.Unlock()
 			return
 		}
-		next := run.popTaskLocked()
+		next := run.continuationTaskLocked(src)
 		if next == nil {
 			run.mu.Unlock()
 			return
@@ -515,6 +584,30 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 		task.state = chunkTaskRunning
 		run.mu.Unlock()
 	}
+}
+
+// continuationTaskLocked lane 领完一片后的**续领**（run.mu 下调用）：快层 lane 按队列顺序
+// 直接领取；慢层 lane 必须先用同一个 slowAdmitLocked 复检下一个片（P0-4 阻塞修复）——
+// 准入只看 spawn 路径时，慢 lane 续领会把 index==0 的片或 run.next 所在片领走，破坏
+// 「慢源绝不供首片/游标片」，也会绕过 fastSaturated / weightsOK 的逐片复检。
+//
+// 拒绝时返回 nil（原因记 Debug 日志），调用方退出 lane；laneExit → ensureLanesLocked
+// 会按当前池状态重新派路，因此慢层仍能继续供「客户端还轮不到要」的片，只是每片都复检。
+func (run *chunkDownloadRun) continuationTaskLocked(src *chunkSource) *chunkTask {
+	task := run.nextTaskLocked()
+	if task == nil {
+		return nil
+	}
+	// 只有慢层源需要复检（快源不受准入公式约束）。注意这里不看 slowTierEnabled：
+	// 慢层中途被关闭（或该源被降层）时 slowAdmitLocked 返回 slow_tier_disabled，
+	// 慢 lane 必须退出，绝不能继续给慢源派片。
+	if src != nil && src.tier == chunkSourceTierSlow {
+		if admit, reason := run.slowAdmitLocked(task); !admit {
+			run.logSlowRejectLocked(task, reason)
+			return nil
+		}
+	}
+	return run.popTaskLocked()
 }
 
 // fetchTask 把一片分片从「start+received」拉到 end：
@@ -811,6 +904,9 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 		}
 		prefix = append(prefix, stream.first[:take]...)
 		stream.first = stream.first[take:]
+		// P0-1：探测阶段随响应头一起读到的首块同样是上游 socket 真实字节。它被 guard
+		// 消费掉后不会再经过 readTask，不在这里计入就会漏掉每条新 Range 流的首段（≤64KB）。
+		run.noteRecv(int64(take))
 	}
 	if len(prefix) < need && stream.body != nil {
 		pr := &progressReader{r: stream.body, wd: stream.wd}
@@ -823,6 +919,8 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 			n, rerr := pr.Read(tmp)
 			if n > 0 {
 				prefix = append(prefix, tmp[:n]...)
+				// P0-1：guard 前缀也是从上游 socket 真实读入的字节，必须计入速率口径
+				run.noteRecv(int64(n))
 			}
 			if rerr != nil {
 				if len(prefix) >= need {
@@ -871,6 +969,10 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 	// 探测阶段已读到的首块：先入缓冲（新发起的 Range 请求才有；胜者连接无）
 	probeBytes := int64(len(stream.first))
 	if len(stream.first) > 0 {
+		// P0-1：首块是探测阶段从上游 socket 真实读入的字节（最多 64KB），必须计入接收
+		// 口径——旧实现只 appendBlock 不计数，导致每条新 Range 流漏计首块、窗口速率系统性
+		// 偏低，尾片可能被误触发降速（与竞速路径 readRacePrefix 对齐）。
+		run.noteRecv(probeBytes)
 		if err := run.appendBlock(task, stream.first); err != nil {
 			return err
 		}
@@ -927,6 +1029,8 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 			if err := run.appendBlock(task, buf[:n]); err != nil {
 				return err
 			}
+			// P0-1：自适应速率口径 = 从上游真正读到的字节（不是写给客户端的字节）
+			run.noteRecv(int64(n))
 			watch.note(int64(n))
 		}
 		if rerr != nil {

@@ -55,6 +55,7 @@ func newMultiSourceTestRunTotal(t *testing.T, urls []string, laneCount, maxLanes
 	eff := chunkEff(func(o *config.Options) {
 		o.ChunkedDownloadSources = config.ChunkedDownloadSourcesMulti
 		o.ChunkedDownloadPerSource = 1
+		o.ChunkedDownloadFastPerSource = 1 // 本文件锁定「单源在飞 1 路」的旧口径
 		o.ChunkedDownloadConcurrency = laneCount
 		o.ChunkedDownloadMaxConcurrency = maxLanes
 		o.ChunkedDownloadAdaptive = adaptive
@@ -135,7 +136,7 @@ func TestChunkCapabilityFailuresDoNotBackOffLanes(t *testing.T) {
 	}
 	// 再结算一个窗口（模拟「坏源剔除后继续跑」）：自适应即使想加路也不能超过容量
 	run.mu.Lock()
-	run.windowBytes = 4 << 20
+	run.windowRecv = 4 << 20 // P0-1：自适应速率口径 = 上游接收字节
 	run.windowStart = time.Now().Add(-2 * chunkAdaptiveWindow)
 	run.mu.Unlock()
 	run.settleWindow(time.Now(), false)
@@ -172,7 +173,7 @@ func TestChunkDataPathFailureStillBacksOff(t *testing.T) {
 		t.Fatalf("剔除一个源后容量 3，desired 应为 3，得到 %d", afterRemove)
 	}
 	run.mu.Lock()
-	run.windowBytes = 4 << 20
+	run.windowRecv = 4 << 20 // P0-1：自适应速率口径 = 上游接收字节
 	run.windowStart = time.Now().Add(-2 * chunkAdaptiveWindow)
 	run.mu.Unlock()
 	run.settleWindow(time.Now(), false)

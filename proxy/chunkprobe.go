@@ -169,8 +169,10 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 		return
 	}
 	type probeStat struct {
-		src *chunkSource
-		bps float64
+		src  *chunkSource
+		bps  float64
+		rank int
+		tier chunkSourceTier
 	}
 	var stats []probeStat
 	run.mu.Lock()
@@ -205,35 +207,39 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 	if thresholdSkipped {
 		threshold = 0
 	}
-	kept := 0
-	var removedStats []probeStat
-	for _, st := range stats {
-		// threshold<=0（跳过比例剔除）时只受 top-N 上限约束：能力通过的源不足 N 个 → 全保留
-		if kept < limit && (threshold <= 0 || st.bps >= threshold) {
-			kept++
+	// P0-4 分层：不再「剔除慢源」，而是**降为慢层**——保留连接元数据与 probeBps，慢层开关
+	// 打开后可按准入公式放行；关闭时（默认）它们不参与派片，行为等价于旧的 slow_probe 剔除。
+	// 能力问题的源仍在探测阶段直接 removed（tier=banned），语义完全不变。
+	fastCount := 0
+	for i := range stats {
+		st := &stats[i]
+		st.rank = i + 1
+		st.src.probeRank = st.rank
+		if st.rank <= limit && (threshold <= 0 || st.bps >= threshold) {
+			st.src.tier = chunkSourceTierFast
+			st.tier = chunkSourceTierFast
+			fastCount++
 			continue
 		}
-		removedStats = append(removedStats, st)
+		st.src.tier = chunkSourceTierSlow
+		st.tier = chunkSourceTierSlow
+	}
+	// 降层后可能一个快源都不剩（全被剔除/降层）：置回退标记，避免合并游标死等。
+	// 同样只看快层——慢源不供首片/游标片，不能在快层为空时充当兜底。
+	if run.pool.fastUsableLocked() == 0 && !run.fallbackActive {
+		run.needFallback = true
 	}
 	run.mu.Unlock()
-	// 逐个剔除（在锁外走标准剔除路径：日志带 reason=slow_probe、立即收缩容量、不计窗口）
-	for _, st := range removedStats {
-		cause := fmt.Errorf("预探测实测 %s 低于门槛 %s（或排名在前 %d 个之外）",
-			probeBpsLabel(st.bps), probeBpsLabel(threshold), limit)
-		if thresholdSkipped {
-			cause = fmt.Errorf("预探测实测 %s 排名在前 %d 个之外（本轮最快源 %s < %s，已跳过 50%% 比例剔除）",
-				probeBpsLabel(st.bps), limit, probeBpsLabel(fastest), probeBpsLabel(chunkSourceProbeFastestMinBps))
-		}
-		run.markSourceBad(st.src, chunkSourceFailure{reason: chunkSourceReasonSlowProbe}, cause)
-	}
 	run.mu.Lock()
-	// 被剔除源上「已派且尚未收满」的分片：此刻未被 lane 持有的直接 requeue（从 received 续拉）；
-	// 正被 lane 读取的由那条 lane 自己发现源已被剔除后交还队列。
+	// 降层/剔除源上「已派且尚未收满」的分片：此刻未被 lane 持有的直接 requeue（从 received
+	// 续拉）；正被 lane 读取的由那条 lane 自己发现源已不可派后交还队列。
 	requeued := run.requeueTasksOnRemovedSourcesLocked()
 	usable, capacity := 0, 0
+	tierSummary := ""
 	if run.pool != nil {
 		usable = run.pool.usableLocked()
 		capacity = run.pool.capacityLocked()
+		tierSummary = run.pool.tierSummaryLocked()
 	}
 	lanes := run.desired
 	run.mu.Unlock()
@@ -241,25 +247,28 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 	// 立即按排名放行：源池收敛前分片只能压在胜者源上，收敛完成后必须马上把快源的 lane
 	// 拉起来（否则要等某条 lane 退出或周期节拍，白白浪费几秒带宽）。
 	run.ensureLanes()
-	if len(stats) == 0 && len(removedStats) == 0 {
+	if len(stats) == 0 {
 		return
 	}
-	// 每个源的实测吞吐一并输出（排障时直接看「留下了谁、为什么剔掉谁」）
+	// 每个源的实测吞吐与层级一并输出（排障时直接看「谁进了快层、谁降到慢层、为什么」）
 	parts := make([]string, 0, len(stats))
 	for _, st := range stats {
-		parts = append(parts, truncate(st.src.cand.url, 80)+"="+probeBpsLabel(st.bps))
+		parts = append(parts, truncate(st.src.cand.url, 80)+"="+probeBpsLabel(st.bps)+"("+st.tier.String()+")")
 	}
-	run.s.log.Info("多源分片源池按实测吞吐收敛",
+	run.s.log.Info("多源分片源池按实测吞吐收敛（快/慢分层）",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 			"mode", run.sourcesMode,
-			"selected", kept, "removed_sources", len(removedStats),
+			"selected", fastCount, "slow_sources", len(stats)-fastCount,
+			"slow_tier_enabled", run.slowTierEnabled, "slow_max_lanes", run.slowMaxLanes,
 			"max_sources", limit,
 			"fastest_bps", probeBpsLabel(fastest),
 			"threshold_bps", probeBpsLabel(threshold),
 			"threshold_applied", !thresholdSkipped,
 			"probe_bps", strings.Join(parts, "; "),
+			"source_tier", tierSummary,
 			"requeued", requeued,
 			"usable_sources", usable, "capacity", capacity, "lanes", lanes,
+			"per_source_fast", run.fastPerSource, "per_source_slow", run.perSource,
 			"winner", truncate(run.cand.url, 300))...)
 }
 
@@ -325,6 +334,8 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 		}
 	}
 	elapsed := time.Since(begin)
+	// 进程级 netRecv 计量（方案 2.4：含源池预探测的 64KB）；窗口口径不含探测（那是固定开销）。
+	chunkNetRecvAdd(got)
 	if got < need {
 		if ctx.Err() != nil {
 			return sourceProbeOutcome{

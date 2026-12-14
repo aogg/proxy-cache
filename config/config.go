@@ -238,15 +238,39 @@ const (
 	// 不再只信 Accept-Ranges：胜出响应未声明 Range 时允许用一条 Range 请求实测，
 	// 返回 206 + 合法 Content-Range 才用该源，200 则剔除该源/回退单流。
 	DefaultChunkedDownloadRangeProbe = true
+	// DefaultChunkedDownloadFastPerSource 快层单源在飞上限缺省值：4。
+	// 为什么不再用 per-source=1：winner 模式实测单源能吃 8 路（15.4MB/s），而 multi 模式
+	// laneLimit = 源数 × per-source，3 个快源 × 1 = 只有 3 路，天生打不过 winner 的 8 路
+	// （实测 multi 112/142s vs winner 18s）。快/慢分层后快层允许放大到 4，慢层仍硬钉
+	// chunked-download-per-source（默认 1）。
+	DefaultChunkedDownloadFastPerSource = 4
+	// ChunkedDownloadFastPerSourceMin / Max 快层单源上限取值范围 [1, 8]。
+	ChunkedDownloadFastPerSourceMin = 1
+	ChunkedDownloadFastPerSourceMax = 8
+	// DefaultChunkedDownloadSlowTierEnabled 慢层总开关缺省值：false（默认关闭）。
+	// 慢源只在「快源都吃满 + 账本有余票 + 非首片 + 非游标片」时才值得放行；该结论需
+	// 5.6 的四组对照实测证明（W/M1/M2/M3），未通过前默认关闭，代码保留、单测覆盖。
+	DefaultChunkedDownloadSlowTierEnabled = false
+	// DefaultChunkedDownloadSlowTierMaxLanes 慢层总在飞上限缺省值：2。
+	DefaultChunkedDownloadSlowTierMaxLanes = 2
+	// ChunkedDownloadSlowTierMaxLanesMin / Max 慢层总在飞上限取值范围 [0, 8]；
+	// 0 = 沿用默认 2（关闭慢层请用 chunked-download-slow-tier-enabled: false）。
+	ChunkedDownloadSlowTierMaxLanesMin = 0
+	ChunkedDownloadSlowTierMaxLanesMax = 8
+	// DefaultChunkedDownloadMaxInflight 进程级在飞分片总数上限缺省值：40
+	//（手工记录「最大并发下载中的分片数不能高于 40」）。0 = 只记账不限制（回滚阶梯的一级）。
+	DefaultChunkedDownloadMaxInflight = 40
 )
 
 // AutoChunkShardSize 返回自动档的常规分片大小（显式配置 0 时使用）：
-// 对象 <1GB 用 4MB，<4GB 用 8MB，更大用 16MB；结果始终钳制在
+// 对象 <1GB 用 4MB，<4GB 用 8MB，<16GB 用 16MB，≥16GB 用 32MB；结果始终钳制在
 // [ChunkedShardMinSize, ChunkedShardMaxSize] 内（手工记录：最少 3MB、最大 100MB）。
 //
 // 档位下调的依据（2026-12-11 实测，11 个候选源）：4MB 分片 + 3 个可用源的聚合吞吐
 // 439~449KB/s 且两次几乎一致；3MB 分片反而更差（379KB/s、207KB/s）——分片太多，预探测 /
 // guard 开销与有序输出的头阻塞占比变高。1GB 以下取 4MB，正是「小分片 + 少源」的稳定区。
+// ≥16GB 取 32MB（P0-7，推算）：32MB 在 15MB/s 上约 2.1s，仍在「卡顿 5 秒预估」窗口内；
+// 100MB 只允许显式配置（100MB 片在 15MB/s 上要 6.7s 才拉完，晚于卡顿判定窗口）。
 func AutoChunkShardSize(total int64) int64 {
 	size := int64(16 << 20)
 	switch {
@@ -254,6 +278,8 @@ func AutoChunkShardSize(total int64) int64 {
 		size = 4 << 20
 	case total < 4<<30:
 		size = 8 << 20
+	case total >= 16<<30:
+		size = 32 << 20
 	}
 	return ClampChunkShardSize(size)
 }
@@ -764,6 +790,16 @@ type DomainRule struct {
 	// chunked-download-max-sources）。nil（未配置）沿用全局；0 = 沿用全局默认 3；
 	// 取值范围 [1, 8]（越界为配置错误）。
 	ChunkedDownloadMaxSources *int `yaml:"chunked-download-max-sources"`
+	// ChunkedDownloadFastPerSource 该规则的快层单源在飞上限（语义同全局
+	// chunked-download-fast-per-source）。nil（未配置）沿用全局；取值范围 [1, 8]。
+	ChunkedDownloadFastPerSource *int `yaml:"chunked-download-fast-per-source"`
+	// ChunkedDownloadSlowTierEnabled 该规则是否启用慢源分层（语义同全局
+	// chunked-download-slow-tier-enabled）。nil（未配置）沿用全局（默认 false）。
+	ChunkedDownloadSlowTierEnabled *bool `yaml:"chunked-download-slow-tier-enabled"`
+	// ChunkedDownloadSlowTierMaxLanes 该规则的慢层总在飞上限（语义同全局
+	// chunked-download-slow-tier-max-lanes）。nil / 0（未配置或显式 0）沿用全局默认 2；
+	// 非 0 取值范围 [0, 8]。
+	ChunkedDownloadSlowTierMaxLanes *int `yaml:"chunked-download-slow-tier-max-lanes"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
 	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
@@ -1054,6 +1090,23 @@ type Config struct {
 	// 则把该源标记为不支持 Range 并换源/退回单流（实测 1panel 不返回 Accept-Ranges
 	// 但对 Range 正确回 206，旧门控会把它挡在分片之外）。
 	ChunkedDownloadRangeProbe *bool `yaml:"chunked-download-range-probe"`
+	// ChunkedDownloadFastPerSource 快层单源在飞分片上限（P0-4）：默认 4
+	//（DefaultChunkedDownloadFastPerSource），允许 [1, 8]；显式 0 = 沿用默认 4。
+	// 快/慢分层后：快层用它（放大并发，修 multi「3 源 × per-source=1 = 3 路」的天花板），
+	// 慢层仍用 chunked-download-per-source（默认 1，硬钉）。
+	ChunkedDownloadFastPerSource *int `yaml:"chunked-download-fast-per-source"`
+	// ChunkedDownloadSlowTierEnabled 慢层总开关（P0-4）：默认 false。
+	// 慢源只在「快层饱和 + 进程账本有余票 + 非首片 + 非游标片 + 慢源自身 ≥64KB/s」时放行；
+	// 关闭时慢源保留在池里但不派片（容量不计），行为等价于旧的 slow_probe 剔除。
+	ChunkedDownloadSlowTierEnabled *bool `yaml:"chunked-download-slow-tier-enabled"`
+	// ChunkedDownloadSlowTierMaxLanes 慢层总在飞上限：默认 2，允许 [0, 8]；0 = 沿用默认 2
+	// （关闭慢层请用 chunked-download-slow-tier-enabled: false）。
+	ChunkedDownloadSlowTierMaxLanes *int `yaml:"chunked-download-slow-tier-max-lanes"`
+	// ChunkedDownloadMaxInflight 进程级在飞分片总数上限（P0-3）：默认 40
+	//（DefaultChunkedDownloadMaxInflight，手工记录「最大并发分片数 ≤40」）；0 = 只记账
+	// 不限制（回滚阶梯的一级）；负数为配置错误。进程级全局配置，无规则级覆盖；
+	// 可用 env PROXY_CACHE_CHUNK_MAX_INFLIGHT 覆盖（env > 本配置 > 默认）。
+	ChunkedDownloadMaxInflight *int `yaml:"chunked-download-max-inflight"`
 	// DockerPrefetchEnabled docker 镜像 layer 异步预取开关（manifest 驱动，实现见 proxy
 	// 包 prefetch.go）：识别出「路径目标 GET /v2/<name>/manifests/<ref> 回源成功（HTTP 200
 	// 已写入缓存）且响应为单平台 image manifest」后，异步预取该镜像其余 layer blob 写入
@@ -1141,6 +1194,9 @@ type Config struct {
 	// allow / deny 是两个列表编译后的正则（Validate 阶段填充）。
 	allow []*regexp.Regexp
 	deny  []*regexp.Regexp
+	// envOverrides 是环境变量覆盖层（Load 阶段解析，ResolveOptions 末尾应用）。
+	// 不参与 YAML 解析、不写入配置文件——因此规则级配置无法盖掉 env（env 优先级最高）。
+	envOverrides chunkEnvOverrides
 }
 
 // Options 是单次请求最终生效的配置（全局默认叠加命中的域名规则覆盖项）。
@@ -1261,8 +1317,18 @@ type Options struct {
 	ChunkedDownloadShardSize int64
 	// ChunkedDownloadFirstShardSize 首分片大小（默认 3MB，已钳制到 [3MB, 100MB]）。
 	ChunkedDownloadFirstShardSize int64
-	// ChunkedDownloadPerSource 单源在飞分片上限（[1, 4]，默认 1）。
+	// ChunkedDownloadPerSource 慢层单源在飞分片上限（[1, 4]，默认 1）。
 	ChunkedDownloadPerSource int
+	// ChunkedDownloadFastPerSource 快层单源在飞分片上限（[1, 8]，默认 4；P0-4）。
+	// multi 模式容量 = 快层源数 × 本值（+ 慢层容量），修「3 源 × 1 = 3 路」的天花板。
+	ChunkedDownloadFastPerSource int
+	// ChunkedDownloadSlowTierEnabled 慢层总开关（默认 false；P0-4）。
+	ChunkedDownloadSlowTierEnabled bool
+	// ChunkedDownloadSlowTierMaxLanes 慢层总在飞上限（默认 2；P0-4）。
+	ChunkedDownloadSlowTierMaxLanes int
+	// ChunkedDownloadMaxInflight 进程级在飞分片上限生效值（默认 40；0 = 只记账不限制）。
+	// 进程级配置：真正生效点由 main 在启动时调用 proxy.ConfigureChunkQuota 设置一次。
+	ChunkedDownloadMaxInflight int
 	// ChunkedDownloadShardRace 是否启用首分片竞速（竞速策略A，默认 false）。
 	ChunkedDownloadShardRace bool
 	// ChunkedDownloadRangeProbe 是否启用 Range 探测（默认 true）。
@@ -1398,9 +1464,11 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
 	}
-	// 环境变量覆盖（LOG_TYPE）在 Validate 之前应用：非法值同样由 Validate 拦下，
-	// 保证「启动快速失败」口径与 log.level 一致
-	cfg.ApplyEnvOverrides()
+	// 环境变量覆盖（LOG_TYPE + 分片相关 8 个 env）在 Validate 之前应用：非法值同样由
+	// 这里直接报错（启动快速失败），保证「配了 env 却静默不生效」不会发生
+	if err := cfg.ApplyEnvOverrides(); err != nil {
+		return nil, fmt.Errorf("配置文件 %s 环境变量覆盖失败: %w", path, err)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("配置文件 %s 校验失败: %w", path, err)
 	}
@@ -1526,6 +1594,12 @@ func (c *Config) Validate() error {
 	if err := validateChunkedDownload("", c.ChunkedDownloadConcurrency, c.ChunkedDownloadMaxConcurrency,
 		c.ChunkedDownloadMinSize, c.ChunkedDownloadShardSize, c.ChunkedDownloadFirstShardSize,
 		c.ChunkedDownloadSources, c.ChunkedDownloadPerSource, c.ChunkedDownloadMaxSources); err != nil {
+		return err
+	}
+	// 快/慢分层与进程级账本（P0-3/P0-4）：快层单源上限 [1,8]（0 = 默认 4）、
+	// 慢层在飞上限 [0,8]（0 = 默认 2）、进程级在飞上限 >= 0（0 = 只记账不限制）。
+	if err := validateChunkedTier("", c.ChunkedDownloadFastPerSource,
+		c.ChunkedDownloadSlowTierMaxLanes, c.ChunkedDownloadMaxInflight); err != nil {
 		return err
 	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
@@ -1696,6 +1770,11 @@ func (c *Config) Validate() error {
 			r.ChunkedDownloadConcurrency, r.ChunkedDownloadMaxConcurrency, r.ChunkedDownloadMinSize,
 			r.ChunkedDownloadShardSize, r.ChunkedDownloadFirstShardSize,
 			r.ChunkedDownloadSources, r.ChunkedDownloadPerSource, r.ChunkedDownloadMaxSources); err != nil {
+			return err
+		}
+		// 规则级快/慢分层：与全局同款校验（max-inflight 是进程级，规则级不存在）
+		if err := validateChunkedTier(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
+			r.ChunkedDownloadFastPerSource, r.ChunkedDownloadSlowTierMaxLanes, nil); err != nil {
 			return err
 		}
 	}
@@ -1888,6 +1967,39 @@ func validateChunkedDownload(where string, concurrency, maxConcurrency *int, min
 		return fmt.Errorf("%s 的取值范围是 [%d, %d]（预探测按实测吞吐收敛后的源数上限；0 = 沿用默认 %d），当前为 %d",
 			key("chunked-download-max-sources"), ChunkedDownloadMaxSourcesMin,
 			ChunkedDownloadMaxSourcesMax, DefaultChunkedDownloadMaxSources, *maxSources)
+	}
+	return nil
+}
+
+// validateChunkedTier 校验快/慢源分层与进程级在飞账本的取值（全局与规则级共用，P0-3/P0-4）：
+//   - 快层单源上限（chunked-download-fast-per-source）：0 = 沿用默认 4；非 0 必须在 [1, 8]；
+//   - 慢层在飞上限（chunked-download-slow-tier-max-lanes）：0 = 沿用默认 2；非 0 必须在 [1, 8]；
+//   - 进程级在飞上限（chunked-download-max-inflight，仅全局）：负数为配置错误；
+//     0 = 只记账不限制（回滚阶梯的一级）。
+//
+// 配错快速失败而不是静默钳制：这三个值直接决定同时压向上游的连接数（手工记录红线 40）。
+func validateChunkedTier(where string, fastPerSource, slowTierMaxLanes, maxInflight *int) error {
+	key := func(k string) string {
+		if where != "" {
+			return where + " " + k
+		}
+		return k
+	}
+	if fastPerSource != nil && *fastPerSource != 0 &&
+		(*fastPerSource < ChunkedDownloadFastPerSourceMin || *fastPerSource > ChunkedDownloadFastPerSourceMax) {
+		return fmt.Errorf("%s 的取值范围是 [%d, %d]（快层单源在飞分片数；0 = 沿用默认 %d），当前为 %d",
+			key("chunked-download-fast-per-source"), ChunkedDownloadFastPerSourceMin,
+			ChunkedDownloadFastPerSourceMax, DefaultChunkedDownloadFastPerSource, *fastPerSource)
+	}
+	if slowTierMaxLanes != nil && *slowTierMaxLanes != 0 &&
+		(*slowTierMaxLanes < ChunkedDownloadSlowTierMaxLanesMin || *slowTierMaxLanes > ChunkedDownloadSlowTierMaxLanesMax) {
+		return fmt.Errorf("%s 的取值范围是 [%d, %d]（慢层总在飞上限；0 = 沿用默认 %d），当前为 %d",
+			key("chunked-download-slow-tier-max-lanes"), ChunkedDownloadSlowTierMaxLanesMin,
+			ChunkedDownloadSlowTierMaxLanesMax, DefaultChunkedDownloadSlowTierMaxLanes, *slowTierMaxLanes)
+	}
+	if maxInflight != nil && *maxInflight < 0 {
+		return fmt.Errorf("%s 不能为负数（0 = 只记账不限制，默认 %d；进程级全局配置），当前为 %d",
+			key("chunked-download-max-inflight"), DefaultChunkedDownloadMaxInflight, *maxInflight)
 	}
 	return nil
 }
@@ -2221,8 +2333,7 @@ func (c *Config) GlobalChunkedDownloadPerSource() int {
 	return *c.ChunkedDownloadPerSource
 }
 
-// GlobalChunkedDownloadMaxSources 返回全局多源分片源数上限生效值：
-// nil / 0 = 3（DefaultChunkedDownloadMaxSources）；显式值钳制到 [1, 8]。
+// GlobalChunkedDownloadMaxSources 返回全局多源分片源数上限生效值：// nil / 0 = 3（DefaultChunkedDownloadMaxSources）；显式值钳制到 [1, 8]。
 func (c *Config) GlobalChunkedDownloadMaxSources() int {
 	if c.ChunkedDownloadMaxSources == nil || *c.ChunkedDownloadMaxSources <= 0 {
 		return DefaultChunkedDownloadMaxSources
@@ -2234,6 +2345,64 @@ func (c *Config) GlobalChunkedDownloadMaxSources() int {
 		return ChunkedDownloadMaxSourcesMax
 	}
 	return *c.ChunkedDownloadMaxSources
+}
+
+// GlobalChunkedDownloadFastPerSource 返回全局快层单源在飞上限生效值（P0-4）：
+// nil / 0 = 4（DefaultChunkedDownloadFastPerSource）；显式值钳制到 [1, 8]。
+//
+// 注意语义分工：快层用它（放大并发），慢层用 chunked-download-per-source（默认 1）。
+// 这是修 multi 模式「3 源 × per-source=1 = 只有 3 路、打不过 winner 8 路」的关键项。
+func (c *Config) GlobalChunkedDownloadFastPerSource() int {
+	if c.ChunkedDownloadFastPerSource == nil || *c.ChunkedDownloadFastPerSource <= 0 {
+		return DefaultChunkedDownloadFastPerSource
+	}
+	if *c.ChunkedDownloadFastPerSource < ChunkedDownloadFastPerSourceMin {
+		return ChunkedDownloadFastPerSourceMin
+	}
+	if *c.ChunkedDownloadFastPerSource > ChunkedDownloadFastPerSourceMax {
+		return ChunkedDownloadFastPerSourceMax
+	}
+	return *c.ChunkedDownloadFastPerSource
+}
+
+// GlobalChunkedDownloadSlowTierEnabled 返回全局慢层开关生效值（P0-4）：
+// nil（未配置）= false（DefaultChunkedDownloadSlowTierEnabled）。
+func (c *Config) GlobalChunkedDownloadSlowTierEnabled() bool {
+	if c.ChunkedDownloadSlowTierEnabled == nil {
+		return DefaultChunkedDownloadSlowTierEnabled
+	}
+	return *c.ChunkedDownloadSlowTierEnabled
+}
+
+// GlobalChunkedDownloadSlowTierMaxLanes 返回全局慢层在飞上限生效值（P0-4）：
+// nil / 0 = 2（DefaultChunkedDownloadSlowTierMaxLanes）；显式值钳制到 [0, 8]。
+// 统一语义：0 表示**沿用默认 2**（不是「不启用」）；要关闭慢层请用
+// chunked-download-slow-tier-enabled: false（开关与上限分离）。
+func (c *Config) GlobalChunkedDownloadSlowTierMaxLanes() int {
+	if c.ChunkedDownloadSlowTierMaxLanes == nil {
+		return DefaultChunkedDownloadSlowTierMaxLanes
+	}
+	v := *c.ChunkedDownloadSlowTierMaxLanes
+	if v <= 0 {
+		return DefaultChunkedDownloadSlowTierMaxLanes
+	}
+	if v > ChunkedDownloadSlowTierMaxLanesMax {
+		return ChunkedDownloadSlowTierMaxLanesMax
+	}
+	return v
+}
+
+// GlobalChunkedDownloadMaxInflight 返回进程级在飞分片上限生效值（P0-3）：
+// nil（未配置）= 40（DefaultChunkedDownloadMaxInflight）；显式 0 = 只记账不限制；
+// 负数按 0（不限制）防御处理（Validate 已拒绝负数）。
+func (c *Config) GlobalChunkedDownloadMaxInflight() int {
+	if c.ChunkedDownloadMaxInflight == nil {
+		return DefaultChunkedDownloadMaxInflight
+	}
+	if *c.ChunkedDownloadMaxInflight < 0 {
+		return 0
+	}
+	return *c.ChunkedDownloadMaxInflight
 }
 
 // GlobalChunkedDownloadShardRace 返回全局首分片竞速开关生效值：
@@ -2337,12 +2506,215 @@ func (c *Config) ProgressSummaryInterval() time.Duration {
 	return c.Log.ProgressSummaryInterval.D()
 }
 
-// ApplyEnvOverrides 应用环境变量覆盖（LOG_TYPE），环境变量优先于配置文件中的 log.type：
-// 在 Load 末尾调用一次；未设置该环境变量时零改动。值做 trim + 小写后写回 Log.Type，
-// 非法值由随后的 Validate 拦下（启动快速失败，与 log.level 同样的处理风格）。
-func (c *Config) ApplyEnvOverrides() {
+// 真分片下载的通用环境变量覆盖层（P0-6）的环境变量名。
+//
+// 优先级：**env > 规则级 > 全局 > 默认**。除 PROXY_CACHE_CHUNK_MAX_INFLIGHT（进程级，
+// 无规则级，直接写回全局配置）外，其余全部在 ResolveOptions 末尾（规则合并之后）应用，
+// 因此规则级配置无法盖掉运维的救火动作。非法值在 Load 阶段直接报错（启动快速失败）。
+const (
+	// EnvChunkMaxInflight 进程级在飞分片上限（0 = 只记账不限制）。
+	EnvChunkMaxInflight = "PROXY_CACHE_CHUNK_MAX_INFLIGHT"
+	// EnvChunkFastPerSource 快层单源在飞上限。
+	EnvChunkFastPerSource = "PROXY_CACHE_CHUNK_FAST_PER_SOURCE"
+	// EnvChunkSlowTier 慢层总开关（true/false）。
+	EnvChunkSlowTier = "PROXY_CACHE_CHUNK_SLOW_TIER"
+	// EnvChunkShardSize 常规分片大小（0 = 自动；或 4MB 这类字节串）。
+	EnvChunkShardSize = "PROXY_CACHE_CHUNK_SHARD_SIZE"
+	// EnvChunkFirstShardSize 首分片大小。
+	EnvChunkFirstShardSize = "PROXY_CACHE_CHUNK_FIRST_SHARD_SIZE"
+	// EnvChunkMaxConcurrency 自适应并发上限。
+	EnvChunkMaxConcurrency = "PROXY_CACHE_CHUNK_MAX_CONCURRENCY"
+	// EnvChunkConcurrency 初始分片并发路数。
+	EnvChunkConcurrency = "PROXY_CACHE_CHUNK_CONCURRENCY"
+	// EnvChunkSources 分片来源模式（winner / multi）。
+	EnvChunkSources = "PROXY_CACHE_CHUNK_SOURCES"
+)
+
+// chunkEnvOverrides 解析后的环境变量覆盖层（nil 字段 = 未设置该 env，不覆盖）。
+type chunkEnvOverrides struct {
+	fastPerSource  *int
+	slowTier       *bool
+	shardSize      *int64
+	firstShardSize *int64
+	maxConcurrency *int
+	concurrency    *int
+	sources        *string
+}
+
+// parseChunkEnvOverrides 解析分片相关的环境变量（getenv 便于单测注入）。
+// 任何非法值都返回错误（绝不静默忽略：运维以为设了 env 却没生效是最危险的失效模式）。
+func parseChunkEnvOverrides(getenv func(string) string) (chunkEnvOverrides, error) {
+	var ov chunkEnvOverrides
+	trim := func(name string) string { return strings.TrimSpace(getenv(name)) }
+	parseInt := func(name, v, hint string) (int, error) {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, fmt.Errorf("环境变量 %s=%q 非法：%s（%s）", name, v, "必须是整数", hint)
+		}
+		return n, nil
+	}
+	parseBool := func(name, v string) (bool, error) {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			return true, nil
+		case "0", "false", "no", "off":
+			return false, nil
+		default:
+			return false, fmt.Errorf("环境变量 %s=%q 非法：只支持 true/false（也接受 1/0、yes/no、on/off）", name, v)
+		}
+	}
+	parseSize := func(name, v string) (int64, error) {
+		n, err := ParseBytes(v)
+		if err != nil {
+			return 0, fmt.Errorf("环境变量 %s=%q 非法：%v（0 = 自动档；否则支持 4MB / 32MB 等写法）", name, v, err)
+		}
+		if n < 0 {
+			return 0, fmt.Errorf("环境变量 %s=%q 不能为负数（0 = 自动档）", name, v)
+		}
+		if n != 0 && (n < ChunkedShardMinSize || n > ChunkedShardMaxSize) {
+			return 0, fmt.Errorf("环境变量 %s=%q 超出取值范围 [3MB, 100MB]（0 = 自动档）", name, v)
+		}
+		return n, nil
+	}
+	if v := trim(EnvChunkFastPerSource); v != "" {
+		n, err := parseInt(EnvChunkFastPerSource, v,
+			fmt.Sprintf("取值范围 [%d, %d]（默认 %d）", ChunkedDownloadFastPerSourceMin,
+				ChunkedDownloadFastPerSourceMax, DefaultChunkedDownloadFastPerSource))
+		if err != nil {
+			return ov, err
+		}
+		if n < ChunkedDownloadFastPerSourceMin || n > ChunkedDownloadFastPerSourceMax {
+			return ov, fmt.Errorf("环境变量 %s=%d 超出取值范围 [%d, %d]（默认 %d）",
+				EnvChunkFastPerSource, n, ChunkedDownloadFastPerSourceMin,
+				ChunkedDownloadFastPerSourceMax, DefaultChunkedDownloadFastPerSource)
+		}
+		ov.fastPerSource = &n
+	}
+	if v := trim(EnvChunkSlowTier); v != "" {
+		b, err := parseBool(EnvChunkSlowTier, v)
+		if err != nil {
+			return ov, err
+		}
+		ov.slowTier = &b
+	}
+	if v := trim(EnvChunkShardSize); v != "" {
+		n, err := parseSize(EnvChunkShardSize, v)
+		if err != nil {
+			return ov, err
+		}
+		ov.shardSize = &n
+	}
+	if v := trim(EnvChunkFirstShardSize); v != "" {
+		n, err := parseSize(EnvChunkFirstShardSize, v)
+		if err != nil {
+			return ov, err
+		}
+		ov.firstShardSize = &n
+	}
+	if v := trim(EnvChunkMaxConcurrency); v != "" {
+		n, err := parseInt(EnvChunkMaxConcurrency, v, "取值范围 [2, 40]")
+		if err != nil {
+			return ov, err
+		}
+		if n < 2 || n > 40 {
+			return ov, fmt.Errorf("环境变量 %s=%d 超出取值范围 [2, 40]", EnvChunkMaxConcurrency, n)
+		}
+		ov.maxConcurrency = &n
+	}
+	if v := trim(EnvChunkConcurrency); v != "" {
+		n, err := parseInt(EnvChunkConcurrency, v, "取值范围 [2, 40]")
+		if err != nil {
+			return ov, err
+		}
+		if n < 2 || n > 40 {
+			return ov, fmt.Errorf("环境变量 %s=%d 超出取值范围 [2, 40]", EnvChunkConcurrency, n)
+		}
+		ov.concurrency = &n
+	}
+	if v := trim(EnvChunkSources); v != "" {
+		s := strings.ToLower(v)
+		if s != ChunkedDownloadSourcesWinner && s != ChunkedDownloadSourcesMulti {
+			return ov, fmt.Errorf("环境变量 %s=%q 非法：只支持 %q 或 %q",
+				EnvChunkSources, v, ChunkedDownloadSourcesWinner, ChunkedDownloadSourcesMulti)
+		}
+		ov.sources = &s
+	}
+	// 两个并发 env 同时设置时校验大小关系（初始路数不得大于上限），避免 env 自相矛盾。
+	if ov.concurrency != nil && ov.maxConcurrency != nil && *ov.concurrency > *ov.maxConcurrency {
+		return ov, fmt.Errorf("环境变量 %s=%d 不得大于 %s=%d（初始路数不能超过上限）",
+			EnvChunkConcurrency, *ov.concurrency, EnvChunkMaxConcurrency, *ov.maxConcurrency)
+	}
+	return ov, nil
+}
+
+// ApplyEnvOverrides 应用环境变量覆盖层（LOG_TYPE + 分片相关 8 个 env），
+// 环境变量优先于配置文件。在 Load 末尾调用一次；未设置时零改动。
+// 非法值返回错误（启动快速失败），绝不静默忽略。
+//
+// 生效层级说明（写清楚避免歧义）：
+//   - LOG_TYPE 直接写回 Log.Type；
+//   - PROXY_CACHE_CHUNK_MAX_INFLIGHT 是**进程级**配置、无规则级，直接写回
+//     ChunkedDownloadMaxInflight（随后由 main 调用 proxy.ConfigureChunkQuota 生效）；
+//   - 其余 6 个 env 存进 envOverrides，由 ResolveOptions 末尾在规则合并**之后**应用，
+//     因此 env 永远压过规则级（救火路径不会被规则配置盖掉）。
+func (c *Config) ApplyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("LOG_TYPE")); v != "" {
 		c.Log.Type = strings.ToLower(v)
+	}
+	ov, err := parseChunkEnvOverrides(os.Getenv)
+	if err != nil {
+		return err
+	}
+	c.envOverrides = ov
+	if v := strings.TrimSpace(os.Getenv(EnvChunkMaxInflight)); v != "" {
+		n, perr := strconv.Atoi(v)
+		if perr != nil || n < 0 {
+			return fmt.Errorf("环境变量 %s=%q 非法：必须是非负整数（0 = 只记账不限制，默认 %d）",
+				EnvChunkMaxInflight, v, DefaultChunkedDownloadMaxInflight)
+		}
+		c.ChunkedDownloadMaxInflight = &n
+	}
+	return nil
+}
+
+// applyChunkEnvOverridesToOptions 把已解析的 env 覆盖层应用到单次请求的最终 Options
+// （ResolveOptions 末尾调用：此时规则级合并已完成，env 因此拥有最高优先级）。
+func (c *Config) applyChunkEnvOverridesToOptions(o *Options) {
+	if o == nil {
+		return
+	}
+	ov := c.envOverrides
+	if ov.fastPerSource != nil {
+		o.ChunkedDownloadFastPerSource = *ov.fastPerSource
+	}
+	if ov.slowTier != nil {
+		o.ChunkedDownloadSlowTierEnabled = *ov.slowTier
+	}
+	if ov.shardSize != nil {
+		o.ChunkedDownloadShardSize = ClampChunkShardSize(*ov.shardSize)
+	}
+	if ov.firstShardSize != nil {
+		if v := ClampChunkShardSize(*ov.firstShardSize); v > 0 {
+			o.ChunkedDownloadFirstShardSize = v
+		} else {
+			o.ChunkedDownloadFirstShardSize = DefaultChunkedDownloadFirstShardSize
+		}
+	}
+	if ov.sources != nil {
+		o.ChunkedDownloadSources = normalizeChunkedSources(*ov.sources)
+	}
+	if ov.concurrency != nil || ov.maxConcurrency != nil {
+		lanes := o.ChunkedDownloadConcurrency
+		maxLanes := o.ChunkedDownloadMaxConcurrency
+		if ov.concurrency != nil {
+			lanes = *ov.concurrency
+		}
+		if ov.maxConcurrency != nil {
+			maxLanes = *ov.maxConcurrency
+		}
+		// 复用全局同一套钳制，保持不变量：上限 [2,40]、初始路数 <= 上限。
+		o.ChunkedDownloadConcurrency, o.ChunkedDownloadMaxConcurrency =
+			resolveChunkedLanes(&lanes, &maxLanes)
 	}
 }
 
@@ -2455,18 +2827,22 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 
 		// 真分片下载（Range 分片并发）的全局生效值：并发路数与上限由 resolveChunkedLanes
 		// 统一钳制（缺省 4 / 上限 16）；多源分片的其余参数由各自 getter 归一化。
-		ChunkedDownloadEnabled:        c.GlobalChunkedDownloadEnabled(),
-		ChunkedDownloadConcurrency:    c.GlobalChunkedDownloadConcurrency(),
-		ChunkedDownloadMaxConcurrency: c.GlobalChunkedDownloadMaxConcurrency(),
-		ChunkedDownloadMinSize:        c.GlobalChunkedDownloadMinSize(),
-		ChunkedDownloadAdaptive:       c.GlobalChunkedDownloadAdaptive(),
-		ChunkedDownloadSources:        c.GlobalChunkedDownloadSources(),
-		ChunkedDownloadMaxSources:     c.GlobalChunkedDownloadMaxSources(),
-		ChunkedDownloadShardSize:      c.GlobalChunkedDownloadShardSize(),
-		ChunkedDownloadFirstShardSize: c.GlobalChunkedDownloadFirstShardSize(),
-		ChunkedDownloadPerSource:      c.GlobalChunkedDownloadPerSource(),
-		ChunkedDownloadShardRace:      c.GlobalChunkedDownloadShardRace(),
-		ChunkedDownloadRangeProbe:     c.GlobalChunkedDownloadRangeProbe(),
+		ChunkedDownloadEnabled:          c.GlobalChunkedDownloadEnabled(),
+		ChunkedDownloadConcurrency:      c.GlobalChunkedDownloadConcurrency(),
+		ChunkedDownloadMaxConcurrency:   c.GlobalChunkedDownloadMaxConcurrency(),
+		ChunkedDownloadMinSize:          c.GlobalChunkedDownloadMinSize(),
+		ChunkedDownloadAdaptive:         c.GlobalChunkedDownloadAdaptive(),
+		ChunkedDownloadSources:          c.GlobalChunkedDownloadSources(),
+		ChunkedDownloadMaxSources:       c.GlobalChunkedDownloadMaxSources(),
+		ChunkedDownloadShardSize:        c.GlobalChunkedDownloadShardSize(),
+		ChunkedDownloadFirstShardSize:   c.GlobalChunkedDownloadFirstShardSize(),
+		ChunkedDownloadPerSource:        c.GlobalChunkedDownloadPerSource(),
+		ChunkedDownloadFastPerSource:    c.GlobalChunkedDownloadFastPerSource(),
+		ChunkedDownloadSlowTierEnabled:  c.GlobalChunkedDownloadSlowTierEnabled(),
+		ChunkedDownloadSlowTierMaxLanes: c.GlobalChunkedDownloadSlowTierMaxLanes(),
+		ChunkedDownloadMaxInflight:      c.GlobalChunkedDownloadMaxInflight(),
+		ChunkedDownloadShardRace:        c.GlobalChunkedDownloadShardRace(),
+		ChunkedDownloadRangeProbe:       c.GlobalChunkedDownloadRangeProbe(),
 
 		// 全局是否显式配置过探测预算：false 时 docker blob 目标可套用更大的 blob 缺省
 		//（见 Options.CandidateProbeTimeoutFor）
@@ -2632,6 +3008,24 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 				o.ChunkedDownloadPerSource = 4
 			}
 		}
+		if r.ChunkedDownloadFastPerSource != nil && *r.ChunkedDownloadFastPerSource > 0 {
+			o.ChunkedDownloadFastPerSource = *r.ChunkedDownloadFastPerSource
+			if o.ChunkedDownloadFastPerSource < ChunkedDownloadFastPerSourceMin {
+				o.ChunkedDownloadFastPerSource = ChunkedDownloadFastPerSourceMin
+			}
+			if o.ChunkedDownloadFastPerSource > ChunkedDownloadFastPerSourceMax {
+				o.ChunkedDownloadFastPerSource = ChunkedDownloadFastPerSourceMax
+			}
+		}
+		if r.ChunkedDownloadSlowTierEnabled != nil {
+			o.ChunkedDownloadSlowTierEnabled = *r.ChunkedDownloadSlowTierEnabled
+		}
+		if r.ChunkedDownloadSlowTierMaxLanes != nil && *r.ChunkedDownloadSlowTierMaxLanes > 0 {
+			o.ChunkedDownloadSlowTierMaxLanes = *r.ChunkedDownloadSlowTierMaxLanes
+			if o.ChunkedDownloadSlowTierMaxLanes > ChunkedDownloadSlowTierMaxLanesMax {
+				o.ChunkedDownloadSlowTierMaxLanes = ChunkedDownloadSlowTierMaxLanesMax
+			}
+		}
 		if r.ChunkedDownloadShardRace != nil {
 			o.ChunkedDownloadShardRace = *r.ChunkedDownloadShardRace
 		}
@@ -2662,6 +3056,13 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		break // 自上而下第一条命中即生效
 	}
 	// //////////////////  应用第一条命中的域名规则覆盖项  end  ////////////////////////////////////////////////
+
+	// //////////////////  应用环境变量覆盖层  start  ////////////////////////////////////////////////
+	// 优先级：env > 规则级 > 全局 > 默认。必须放在规则合并**之后**，否则规则级配置会把
+	// 运维用 env 做的救火动作盖掉（这正是「优先级搞反会让救火手段失效」的场景）。
+	// 解析在 Load 阶段（ApplyEnvOverrides，非法值启动报错），这里只应用。
+	c.applyChunkEnvOverridesToOptions(&o)
+	// //////////////////  应用环境变量覆盖层  end  ////////////////////////////////////////////////
 
 	// //////////////////  匹配结果日志  start  ////////////////////////////////////////////////
 	// 全部规则未命中时按 debug 留痕，最终生效结果（命中规则名或 global-default）按 info 输出；

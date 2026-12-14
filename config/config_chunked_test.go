@@ -82,8 +82,9 @@ func TestChunkedDownloadDefaults(t *testing.T) {
 	}
 }
 
-// TestAutoChunkShardSize 验证自动分片大小的三档（<1GB 4MB / <4GB 8MB / 更大 16MB）与
-// [3MB,100MB] 硬钳制（最终方案：小分片 + 少源，实测最稳）。
+// TestAutoChunkShardSize 验证自动分片大小的档位（<1GB 4MB / <4GB 8MB / <16GB 16MB /
+// ≥16GB 32MB）与 [3MB,100MB] 硬钳制（最终方案：小分片 + 少源，实测最稳；P0-7 新增
+// ≥16GB→32MB，100MB 仍只允许显式配置）。
 func TestAutoChunkShardSize(t *testing.T) {
 	cases := []struct {
 		total int64
@@ -95,7 +96,9 @@ func TestAutoChunkShardSize(t *testing.T) {
 		{1 << 30, 8 << 20},
 		{4<<30 - 1, 8 << 20},
 		{4 << 30, 16 << 20},
-		{200 << 30, 16 << 20},
+		{16<<30 - 1, 16 << 20},
+		{16 << 30, 32 << 20},
+		{200 << 30, 32 << 20},
 	}
 	for _, tt := range cases {
 		if got := AutoChunkShardSize(tt.total); got != tt.want {
@@ -375,6 +378,10 @@ func TestChunkedDownloadExampleDocumented(t *testing.T) {
 		"chunked-download-shard-size",
 		"chunked-download-first-shard-size",
 		"chunked-download-per-source",
+		"chunked-download-fast-per-source",
+		"chunked-download-slow-tier-enabled",
+		"chunked-download-slow-tier-max-lanes",
+		"chunked-download-max-inflight",
 		"chunked-download-shard-race",
 		"chunked-download-range-probe",
 	} {

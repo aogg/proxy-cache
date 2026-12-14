@@ -200,8 +200,19 @@ type chunkDownloadRun struct {
 	pool *chunkSourcePool
 	// sourcesMode winner / multi（日志与行为分支）。
 	sourcesMode string
-	// perSource 单源在飞分片上限（multi 模式；winner 模式忽略）。
+	// perSource 慢层（旧语义）单源在飞分片上限：chunked-download-per-source（默认 1，
+	// [1,4]）；winner 模式忽略。
 	perSource int
+	// fastPerSource 快层单源在飞上限：chunked-download-fast-per-source（默认 4）。
+	// 这是 P0-4 的核心：multi 模式此前被 per-source=1 钉成「源数×1 路」，打不过 winner
+	// 的 8 路；分层后快层可放大到 4，慢层仍硬钉 perSource。
+	fastPerSource int
+	// slowTierEnabled 慢层总开关（chunked-download-slow-tier-enabled，默认 false）。
+	// 关闭时慢源保留在池里但不派片（容量不计），行为等价于旧的 slow_probe 剔除。
+	slowTierEnabled bool
+	// slowMaxLanes 慢层总在飞上限（chunked-download-slow-tier-max-lanes，默认 2；
+	// 0 = 沿用默认 2——关闭慢层请用 chunked-download-slow-tier-enabled: false）。
+	slowMaxLanes int
 	// maxSources 多源分片源池收敛后的源数上限（chunked-download-max-sources，胜者源始终
 	// 保留、不占这 N 个名额）：预探测全部结束后按 probeBps 排名只留前 N 个（见 chunkprobe.go）。
 	maxSources int
@@ -269,9 +280,12 @@ type chunkDownloadRun struct {
 	// fallbackSrc 回退胜者单流时使用的专用源（胜者候选的连接配置；不在源池里，因此即使
 	// 源池已全被剔除，回退尾片仍能有一条 lane 去拉它）。
 	fallbackSrc *chunkSource
-	// windowStart / windowBytes / windowFailures 自适应窗口统计（每个窗口结算后清零）。
+	// windowStart / windowBytes / windowRecv / windowFailures 自适应窗口统计（每个窗口
+	// 结算后清零）。windowRecv = 本窗口从上游读入的字节（P0-1 的速率口径：链路/源/背压的
+	// 真实吞吐）；windowBytes = 本窗口按序写给客户端的字节（仅日志对照，不参与自适应）。
 	windowStart    time.Time
 	windowBytes    int64
+	windowRecv     int64
 	windowFailures int
 	// guardWarned guard 不可用的 Warn 只输出一次（胜者不支持 Range 时每个分片边界都会
 	// 触发，逐片 Warn 会把日志刷爆）。
@@ -279,6 +293,11 @@ type chunkDownloadRun struct {
 	// recvTotal 全部分片从上游读入缓冲的累计字节数（慢分片看门狗的「全局聚合速率」采样源；
 	// appendBlock 里累加，chunkslow.go 的 globalAggBpsLocked 读取）。
 	recvTotal int64
+	// netRecvTotal / netEffTotal 本条下载（本 run）从上游 socket 接收 / 按序有效交付的
+	// 累计字节：完成日志的「本层」口径。进程级计数器（netrecv.go）在多并发下载时会互相
+	// 污染，绝不能当本层指标；这里只在 noteRecv/noteWritten 里累加（run.mu 保护）。
+	netRecvTotal int64
+	netEffTotal  int64
 	// aggSampleAt / aggSampleBytes / aggBps 全局聚合速率的滑动采样（chunkslow.go）。
 	aggSampleAt    time.Time
 	aggSampleBytes int64
@@ -314,6 +333,29 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	if perSource > 4 {
 		perSource = 4
 	}
+	// 快层单源上限（P0-4）：默认 4，允许 [1, 8]。它替代旧行为里的 per-source 用于快层派片，
+	// 修的是 multi 模式「3 源 × per-source=1 = 只有 3 路、打不过 winner 8 路」的天花板。
+	fastPerSource := eff.ChunkedDownloadFastPerSource
+	if fastPerSource <= 0 {
+		fastPerSource = config.DefaultChunkedDownloadFastPerSource
+	}
+	if fastPerSource < config.ChunkedDownloadFastPerSourceMin {
+		fastPerSource = config.ChunkedDownloadFastPerSourceMin
+	}
+	if fastPerSource > config.ChunkedDownloadFastPerSourceMax {
+		fastPerSource = config.ChunkedDownloadFastPerSourceMax
+	}
+	// 慢层（P0-4）：默认关闭；关闭时慢源保留但不派片。maxLanes<=0 按
+	// DefaultChunkedDownloadSlowTierMaxLanes（2）处理（统一语义：0 = 沿用默认 2；
+	// 要关闭慢层请显式配 chunked-download-slow-tier-enabled: false）。
+	slowTierEnabled := eff.ChunkedDownloadSlowTierEnabled
+	slowMaxLanes := eff.ChunkedDownloadSlowTierMaxLanes
+	if slowMaxLanes <= 0 {
+		slowMaxLanes = config.DefaultChunkedDownloadSlowTierMaxLanes
+	}
+	if slowMaxLanes > config.ChunkedDownloadSlowTierMaxLanesMax {
+		slowMaxLanes = config.ChunkedDownloadSlowTierMaxLanesMax
+	}
 	winnerOnly := sourcesMode != config.ChunkedDownloadSourcesMulti
 	// winner 模式：只有胜者源（全部分片打同一 URL），实际并发上限钳到 chunkWinnerMaxLanes
 	//（8）——配置缺省 16 是给多源分片的，直接用到 winner 模式会变成「16 路压同一 URL」，
@@ -326,11 +368,11 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 			laneCount = maxLanes
 		}
 	}
-	// multi 模式：真实并发上限 = min(配置上限, 可用源数 × 单源在飞上限)，初始路数也按
+	// multi 模式：真实并发上限 = min(配置上限, 可用源数 × 快层单源上限)，初始路数也按
 	// 同一容量收敛；容量只有 1 时关闭自适应（1 路没有「加路」空间，也绝不能把多路压
-	// 在同一源上）。
+	// 在同一源上）。慢层容量在源被降层后才计入（新建时全部源都是 fast）。
 	if !winnerOnly {
-		capacity := len(sources) * perSource
+		capacity := len(sources) * fastPerSource
 		if capacity < 1 {
 			capacity = 1
 		}
@@ -372,6 +414,7 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		s: s, r: r, cand: cand, candidates: candidates, eff: eff, labels: labels,
 		logSource: logSource, target: target,
 		sources: sources, sourcesMode: sourcesMode, perSource: perSource,
+		fastPerSource: fastPerSource, slowTierEnabled: slowTierEnabled, slowMaxLanes: slowMaxLanes,
 		maxSources: maxSources,
 		shardSize:  regularSize, firstShardSize: firstSize,
 		shardRace: eff.ChunkedDownloadShardRace, rangeProbe: eff.ChunkedDownloadRangeProbe,
@@ -379,7 +422,7 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		tasks: tasks, next: planStart, desired: laneCount,
 		windowStart: time.Now(), winner: winner,
 	}
-	run.pool = newChunkSourcePool(sources, perSource, winnerOnly)
+	run.pool = newChunkSourcePool(sources, fastPerSource, perSource, slowTierEnabled, slowMaxLanes, winnerOnly)
 	run.cond = sync.NewCond(&run.mu)
 	if len(tasks) > 0 && winner != nil {
 		run.winnerTask = tasks[0]
@@ -660,7 +703,9 @@ func (run *chunkDownloadRun) clampLanesLocked() {
 // ensureLanesLocked 按 desired 补齐 lane（run.mu 下调用；spawn 出的协程会先等锁）。
 //
 // lane 数量上限 = min(desired, 源池容量, 剩余可领取的任务数)；已无任务时不补。
-// 每个 lane 绑定一个源，单源在飞数由源池的 per-source 上限保证。
+// 每个 lane 绑定一个源：默认只从快层派片；慢层仅在 slowAdmitLocked 的准入公式全部成立时
+// 放行（P0-4）。spawn 前先向进程级账本 acquire 一张票（P0-3），额度不足就少开一路——
+// 绝不阻塞合并游标。
 func (run *chunkDownloadRun) ensureLanesLocked() {
 	if run.aborted || run.completedLocked() {
 		return
@@ -672,18 +717,41 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 	}
 	run.clampLanesLocked()
 	for run.active < run.desired {
-		if !run.hasTaskLocked() {
+		task := run.nextTaskLocked()
+		if task == nil {
 			return
 		}
-		src := run.pool.pickLocked()
+		var src *chunkSource
 		if run.fallbackActive {
 			src = run.fallbackSrc
+		} else {
+			src = run.pool.pickLocked()
+			if src == nil {
+				// 快层已无可用 slot：才轮到慢层准入（P0-4 的 6 个条件，逐条可单测）。
+				admit, reason := run.slowAdmitLocked(task)
+				if admit {
+					src = run.pool.pickSlowLocked(time.Now())
+					if src == nil {
+						reason = chunkSlowAdmitMinBps
+					}
+				}
+				if src == nil {
+					run.logSlowRejectLocked(task, reason)
+					return
+				}
+				run.logSlowAdmitLocked(task, src)
+			}
 		}
 		if src == nil {
 			return
 		}
-		task := run.popTaskLocked()
+		// 进程级在飞账本（P0-3）：拿不到票就不 spawn，等已有 lane 退出后由周期节拍重试。
+		if !chunkQuota.acquireQuota(quotaKindA) {
+			return
+		}
+		task = run.popTaskLocked()
 		if task == nil {
+			chunkQuota.releaseQuota(quotaKindA)
 			return
 		}
 		src.active++
@@ -697,12 +765,120 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 				"candidate", truncate(src.cand.url, 300), "index", task.index,
 				"range_start", task.start, "range_end", task.end,
 				"concurrency", run.desired, "active", run.active,
-				"per_source", run.perSource)...)
+				"per_source", run.perSource, "per_source_fast", run.fastPerSource,
+				"tier", src.tier.String(),
+				"quota_used", chunkQuota.snapshot().used)...)
 		go func(task *chunkTask, src *chunkSource, useWinner bool) {
+			// 票在 lane 真正退出时归还（run 本身不持有，避免 run 结束但 goroutine 未退时泄漏）。
+			// 注意顺序：lane 停止读取上游后**先归还票再补路**——laneExit 会调 ensureLanesLocked，
+			// 若旧票还没还，帐本满额时补路会被自己的旧票卡住（轻则白等 200ms 周期节拍，
+			// 重则尾片/游标片长时间没人拉）。released 保证只归还一次（defer 兜底 panic 路径）。
+			released := false
+			release := func() {
+				if released {
+					return
+				}
+				released = true
+				chunkQuota.releaseQuota(quotaKindA)
+			}
+			defer release()
 			run.lane(task, src, useWinner)
+			release()
 			run.laneExit(src)
 		}(task, src, useWinner)
 	}
+}
+
+// 慢层准入拒绝原因（日志 reason 枚举，P0-4 的准入公式逐条）。
+const (
+	// chunkSlowAdmitDisabled 慢层总开关关闭（默认）。
+	chunkSlowAdmitDisabled = "slow_tier_disabled"
+	// chunkSlowAdmitFirstShard 慢源绝不供首片（首片是出首字节的关键路径）。
+	chunkSlowAdmitFirstShard = "first_shard"
+	// chunkSlowAdmitCursorShard 慢源绝不供游标正在等的片（有序输出的头阻塞命门）。
+	chunkSlowAdmitCursorShard = "cursor_shard"
+	// chunkSlowAdmitFastNotSaturated 快层尚未全部达到 per-source：链路没有被快源吃满，
+	// 放慢源进来只会分走带宽。
+	chunkSlowAdmitFastNotSaturated = "fast_not_saturated"
+	// chunkSlowAdmitSlowFull 慢层在飞已达上限（slow-tier-max-lanes）。
+	chunkSlowAdmitSlowFull = "slow_full"
+	// chunkSlowAdmitNoRoom 全局账本没有余票（进程级在飞上限）。
+	chunkSlowAdmitNoRoom = "no_room"
+	// chunkSlowAdmitMinBps 慢源自身吞吐低于下限（weightsOK），放进来是负贡献。
+	chunkSlowAdmitMinBps = "min_bps"
+)
+
+// slowAdmitLocked 慢层准入公式（P0-4，纯判定、可单测）：
+//
+//	fastSaturated && roomOK && slowOK && notFirst && notCursor && weightsOK
+//
+// 其中 weightsOK（慢源自身 probeBps ≥ 64KB/s）在 pickSlowLocked 里逐源判定；本函数判定
+// 其余五项并返回具体拒绝原因（日志/面板可回答「为什么没让慢源上」）。
+func (run *chunkDownloadRun) slowAdmitLocked(task *chunkTask) (bool, string) {
+	if !run.slowTierEnabled || run.slowMaxLanes <= 0 || run.pool == nil ||
+		run.pool.winnerOnly || !run.pool.slowTierEnabled {
+		return false, chunkSlowAdmitDisabled
+	}
+	if task == nil {
+		return false, chunkSlowAdmitDisabled
+	}
+	// 首片绝不供：首片是 TTFB 关键路径，慢源会直接把首字节拖慢
+	if task.index == 0 {
+		return false, chunkSlowAdmitFirstShard
+	}
+	// 游标正在等的片绝不供：这正是「有序输出被慢源头阻塞」的命门
+	if run.next >= task.start && run.next <= task.end {
+		return false, chunkSlowAdmitCursorShard
+	}
+	if !run.pool.fastSaturatedLocked() {
+		return false, chunkSlowAdmitFastNotSaturated
+	}
+	if run.pool.slowActiveLocked() >= run.slowMaxLanes {
+		return false, chunkSlowAdmitSlowFull
+	}
+	if run.pool.slowUsableLocked() == 0 {
+		return false, chunkSlowAdmitSlowFull
+	}
+	if !chunkQuota.hasRoom() {
+		return false, chunkSlowAdmitNoRoom
+	}
+	return true, ""
+}
+
+// logSlowAdmitLocked 慢层准入放行日志（Debug：每个 lane 一次，避免刷屏）。
+func (run *chunkDownloadRun) logSlowAdmitLocked(task *chunkTask, src *chunkSource) {
+	if src == nil {
+		return
+	}
+	fastActive, fastCapacity := run.pool.fastStatsLocked()
+	run.s.log.Debug("慢层准入放行",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"candidate", truncate(src.cand.url, 300), "index", task.index,
+			"slow_probe_bps", probeBpsLabel(src.probeBps),
+			"slow_active", run.pool.slowActiveLocked(), "slow_max", run.slowMaxLanes,
+			"fast_active", fastActive, "fast_capacity", fastCapacity,
+			"quota_used", chunkQuota.snapshot().used, "quota_max", chunkQuota.snapshot().max)...)
+}
+
+// logSlowRejectLocked 慢层准入拒绝日志（Debug；只在确实存在慢源时输出，避免噪声）。
+func (run *chunkDownloadRun) logSlowRejectLocked(task *chunkTask, reason string) {
+	if reason == "" || reason == chunkSlowAdmitDisabled || run.pool == nil {
+		return
+	}
+	if run.pool.slowUsableLocked() == 0 {
+		return
+	}
+	fastActive, fastCapacity := run.pool.fastStatsLocked()
+	index := -1
+	if task != nil {
+		index = task.index
+	}
+	run.s.log.Debug("慢层准入拒绝",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"index", index, "reason", reason,
+			"fast_active", fastActive, "fast_capacity", fastCapacity,
+			"slow_active", run.pool.slowActiveLocked(), "slow_max", run.slowMaxLanes,
+			"quota_used", chunkQuota.snapshot().used, "quota_max", chunkQuota.snapshot().max)...)
 }
 
 // hasTaskLocked 是否还有可领取的任务（重新排队的优先；已作废的片不再算任务）。
@@ -721,10 +897,13 @@ func (run *chunkDownloadRun) hasTaskLocked() bool {
 	return false
 }
 
-// popTaskLocked 领取下一个任务：重新排队的片里优先取**起始偏移最小**的（尽量先补上游标
-// 所在的片，避免后片占着 lane/缓冲把前片饿死）；没有重新排队才按任务计划顺序领取。
-// 已作废的片（回退胜者单流后的其余片）一律跳过——绝不为它们再发 Range 请求。
-func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
+// nextTaskLocked 预览下一个会被领取的任务（不改变队列状态；run.mu 下调用）：
+// 重新排队的片里优先取**起始偏移最小**的（尽量先补上游标所在的片，避免后片占着 lane/
+// 缓冲把前片饿死）；没有重新排队才按任务计划顺序取。已作废 / 已读完的片跳过。
+//
+// 为什么需要预览：慢层准入公式要看「这个片是不是首片 / 游标片」（P0-4），必须先知道
+// 目标片再决定从哪一层派源；预览与随后的 popTaskLocked 在同一把锁内，结果必然一致。
+func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
 	if len(run.requeued) > 0 {
 		best := -1
 		for i, t := range run.requeued {
@@ -736,23 +915,44 @@ func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
 			}
 		}
 		if best >= 0 {
-			task := run.requeued[best]
-			run.requeued = append(run.requeued[:best], run.requeued[best+1:]...)
+			return run.requeued[best]
+		}
+	}
+	for i := run.assign; i < len(run.tasks); i++ {
+		t := run.tasks[i]
+		if t.abandoned || t.state == chunkTaskDone {
+			continue
+		}
+		return t
+	}
+	return nil
+}
+
+// popTaskLocked 领取下一个任务（语义见 nextTaskLocked）：从对应队列移除并标记 owned。
+// 已作废的片（回退胜者单流后的其余片）一律跳过——绝不为它们再发 Range 请求。
+func (run *chunkDownloadRun) popTaskLocked() *chunkTask {
+	task := run.nextTaskLocked()
+	if task == nil {
+		return nil
+	}
+	// 重新排队的片：从队列里移除（保持剩余顺序）
+	for i, t := range run.requeued {
+		if t == task {
+			run.requeued = append(run.requeued[:i], run.requeued[i+1:]...)
 			task.owned = true
 			return task
 		}
-		run.requeued = run.requeued[:0]
 	}
+	// 计划里的片：推进 assign 跳过它（以及中间已完成/已作废的片）
 	for run.assign < len(run.tasks) {
-		task := run.tasks[run.assign]
+		t := run.tasks[run.assign]
 		run.assign++
-		if task.abandoned || task.state == chunkTaskDone {
-			continue
+		if t == task {
+			break
 		}
-		task.owned = true
-		return task
 	}
-	return nil
+	task.owned = true
+	return task
 }
 
 // cursorNeedsLaneLocked 游标所在的片是否「还没人拉」：用于后片 lane 主动让路。
@@ -854,7 +1054,7 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 		}
 		if block != nil {
 			write(block)
-			// 自适应窗口按「已写给客户端的字节」统计（重复的竞速流量不计入有效吞吐）
+			// 有效交付字节（netEff）：重复的竞速流量不写客户端，因此只在这里计一次。
 			run.noteWritten(int64(len(block)))
 			// 数据持续到达时也要按时结算自适应窗口（懒结算会让「加路增益」测不到），
 			// 进度日志与单源读循环同节拍（回调内部按 progress-interval 自行节流）
@@ -866,6 +1066,7 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 		}
 		if run.completed() {
 			run.closeAll("completed")
+			run.logCompletion()
 			return nil
 		}
 		now := time.Now()
@@ -874,14 +1075,30 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 	}
 }
 
-// noteWritten 把「已写给客户端」的字节数计入自适应窗口（重复的竞速流量不写客户端、
-// 不计入有效吞吐；全局限速若统计实际网络接收量也不受影响——那是另一个维度）。
+// noteWritten 把「已按序写给客户端」的字节数计入进程级 netEff、本 run 的 netEffTotal 与
+// 窗口对照量。重复的竞速流量不写客户端、不计入有效交付；限速口径用 netRecv，那是另一个维度。
 func (run *chunkDownloadRun) noteWritten(n int64) {
 	if n <= 0 {
 		return
 	}
+	chunkNetEffAdd(n)
 	run.mu.Lock()
 	run.windowBytes += n
+	run.netEffTotal += n
+	run.mu.Unlock()
+}
+
+// noteRecv 把「本次从上游 socket 读入」的字节数计入 P0-1 的窗口口径（rate 基准）、进程级
+// netRecv 与本 run 的 netRecvTotal。只有真正读 socket 的调用点才允许累加（分片 lane 的每个
+// Read、竞速两路前缀、guard 前缀、探测首块），绝不能在 appendBlock 里重复累加。
+func (run *chunkDownloadRun) noteRecv(n int64) {
+	if n <= 0 {
+		return
+	}
+	chunkNetRecvAdd(n)
+	run.mu.Lock()
+	run.windowRecv += n
+	run.netRecvTotal += n
 	run.mu.Unlock()
 }
 
@@ -905,30 +1122,39 @@ func (run *chunkDownloadRun) settleWindow(now time.Time, logIt bool) {
 		run.mu.Unlock()
 		return
 	}
-	bytes := run.windowBytes
+	// P0-1：自适应按「从上游接收的字节 / elapsed」结算——口径是链路+源的真实吞吐，
+	// 而不是「写给客户端的字节」（后者混入了游标头阻塞/客户端慢/磁盘写，会对着头阻塞
+	// 自动减路，越减越慢）。windowBytes（写给客户端）只作日志对照。
+	recv := run.windowRecv
+	sent := run.windowBytes
 	failures := run.windowFailures
+	run.windowRecv = 0
 	run.windowBytes = 0
 	run.windowFailures = 0
 	run.windowStart = now
 	before := run.adaptive.lanes
-	dec := run.adaptive.observe(bytes, elapsed, failures)
+	dec := run.adaptive.observe(recv, elapsed, failures)
 	run.desired = run.adaptive.lanes
-	// 容量上限在窗口结算路径同样生效：源被剔除后自适应即使想加路也不能超过
-	// 「可用源数 × 单源上限」（desired 与自适应 lanes/maxLanes 一起钳制）
+	// 容量上限在窗口结算路径同样生效：源被剔除/降层后自适应即使想加路也不能超过
+	// 「快层源数 × 快层上限（+ 慢层容量）」（desired 与自适应 lanes/maxLanes 一起钳制）
 	run.clampLanesLocked()
 	after := run.desired
 	maxLanes := run.adaptive.maxLanes
-	usable, capacity := 0, 0
+	usable, capacity, tierSummary, slowActive := 0, 0, "", 0
 	if run.pool != nil {
 		usable = run.pool.usableLocked()
 		capacity = run.pool.capacityLocked()
+		tierSummary = run.pool.tierSummaryLocked()
+		slowActive = run.pool.slowActiveLocked()
 	}
 	run.mu.Unlock()
 	if !logIt {
 		return
 	}
-	// 决策日志统一在这里输出（含窗口字节、窗口速率、增益、失败数与路数变化），便于运维
-	// 回答「为什么只有 2 路 / 为什么停了」。usable_sources/per_source/capacity 一并输出：
+	q := chunkQuota.snapshot()
+	netRecv, netEff := ChunkNetStats()
+	// 决策日志统一在这里输出（含窗口接收字节、窗口速率、增益、失败数与路数变化），便于运维
+	// 回答「为什么只有 2 路 / 为什么停了」。usable_sources/per_source/capacity/tier 一并输出：
 	// 只看 lanes 看不出「容量本来就只有 2」，这是实测排障时踩过的坑。
 	run.s.log.Info("真分片下载自适应并发决策",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
@@ -936,11 +1162,60 @@ func (run *chunkDownloadRun) settleWindow(now time.Time, logIt bool) {
 			"reason", dec.reason,
 			"lanes", after, "concurrency", before,
 			"max_concurrency", maxLanes,
-			"usable_sources", usable, "per_source", run.perSource, "capacity", capacity,
-			"window_bytes", bytes,
-			"window_speed", humanBytesPerSec(bytes, elapsed),
+			"usable_sources", usable, "per_source", run.perSource,
+			"per_source_fast", run.fastPerSource, "capacity", capacity,
+			"slow_tier", run.slowTierEnabled, "slow_active", slowActive,
+			"source_tier", tierSummary,
+			"window_bytes", recv,
+			"window_sent_bytes", sent,
+			"window_speed", humanBytesPerSec(recv, elapsed),
 			"gain", fmt.Sprintf("%.3f", dec.gain),
 			"failures", failures,
+			"quota_used", q.used, "quota_max", q.max, "quota_peak", q.peak,
+			"proc_net_recv", netRecv, "proc_net_eff", netEff,
+			"proc_net_redundant", netRedundantClamped(netRecv, netEff),
+			"bytes", run.cursorProbe())...)
+}
+
+// logCompletion 分片下载完成时输出一行可观测汇总（P0-8 的最小实现）：
+// 能一眼回答「本层实际收了多少、有效交付多少、冗余多少、账本峰值多少、源分层如何」。
+//
+// 口径分工：layer_net_* 是**本条下载**的累计值（run.netRecvTotal/netEffTotal，并发下载时
+// 互不污染）；proc_net_* 是**进程级**累计值（netrecv.go，含其它并发下载/预取/竞速落败路），
+// 只适合看整体，绝不能当本层指标。
+func (run *chunkDownloadRun) logCompletion() {
+	run.mu.Lock()
+	usable, capacity, tierSummary := 0, 0, ""
+	slowActive := 0
+	if run.pool != nil {
+		usable = run.pool.usableLocked()
+		capacity = run.pool.capacityLocked()
+		tierSummary = run.pool.tierSummaryLocked()
+		slowActive = run.pool.slowActiveLocked()
+	}
+	recv := run.windowRecv
+	sent := run.windowBytes
+	layerRecv, layerEff := run.netRecvTotal, run.netEffTotal
+	lanes := run.desired
+	tasks := len(run.tasks)
+	run.mu.Unlock()
+	q := chunkQuota.snapshot()
+	netRecv, netEff := ChunkNetStats()
+	run.s.log.Info("真分片下载完成（接收/交付/冗余/账本/分层）",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"candidate", truncate(run.cand.url, 300),
+			"mode", run.sourcesMode, "tasks", tasks, "lanes", lanes,
+			"usable_sources", usable, "capacity", capacity,
+			"per_source_fast", run.fastPerSource, "per_source_slow", run.perSource,
+			"slow_tier", run.slowTierEnabled, "slow_active", slowActive,
+			"source_tier", tierSummary,
+			"window_recv", recv, "window_sent", sent,
+			"layer_net_recv", layerRecv, "layer_net_eff", layerEff,
+			"layer_net_redundant", netRedundantClamped(layerRecv, layerEff),
+			"quota_used", q.used, "quota_max", q.max, "quota_peak", q.peak,
+			"preemptions", q.preemptions,
+			"proc_net_recv", netRecv, "proc_net_eff", netEff,
+			"proc_net_redundant", netRedundantClamped(netRecv, netEff),
 			"bytes", run.cursorProbe())...)
 }
 

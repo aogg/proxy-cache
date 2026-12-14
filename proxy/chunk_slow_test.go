@@ -346,16 +346,20 @@ func TestChunkProbeThresholdTolerance(t *testing.T) {
 	run2.finalizeProbeSelection()
 	run2.mu.Lock()
 	usable2 := run2.pool.usableLocked()
-	removed2 := 0
+	removed2, slow2 := 0, 0
 	for _, src := range run2.sources[1:] {
 		if src.removed {
 			removed2++
 		}
+		if src.tier == chunkSourceTierSlow {
+			slow2++
+		}
 	}
 	run2.mu.Unlock()
-	if usable2 != 2 || removed2 != 2 {
-		t.Fatalf("最快源 >=100KB/s 时 50%% 阈值仍应剔除慢源（1 胜者 + 1 快源），得到 usable=%d removed=%d",
-			usable2, removed2)
+	// P0-4：低于阈值/排名外的源不再「剔除」，而是降为 slow 层（默认不派片、不计容量）
+	if usable2 != 2 || removed2 != 0 || slow2 != 2 {
+		t.Fatalf("最快源 >=100KB/s 时慢源应降为 slow 层（1 胜者 + 1 快源可用，2 慢源降层），得到 usable=%d removed=%d slow=%d",
+			usable2, removed2, slow2)
 	}
 }
 
