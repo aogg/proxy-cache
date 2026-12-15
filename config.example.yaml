@@ -347,7 +347,9 @@ fallback-direct: true
 #   * 只留 3 个真正可用的源（1panel / kspeeder / v2raya）+ 4MB 分片：439KB/s、449KB/s
 #     （两次几乎一样，稳定）；3MB 分片反而更差（分片太多，预探测/guard 开销占比高）。
 #   结论：源池里混入慢源会被**有序输出的头阻塞**放大，因此 multi 默认按预探测实测吞吐
-#   只保留前 N 个源（chunked-download-max-sources，默认 3），剔除 < 最快源 50% 的源。
+#   只保留前 N 个快源（chunked-download-max-sources，默认 3）；吞吐低于参考最快源
+#   （max(胜者实测吞吐, 非胜者 fastest)，胜者实测复用真实传输零额外流量）50% 的备源降为
+#   slow 层（慢层默认关闭时不参与分片/竞速）；参考 <100KB/s 时跳过比例门槛（全慢相近仍多源并发）。
 #
 # 生效条件（全部满足才启用；缺一即退回旧行为，不会报错）：
 #   ① GET；② 客户端未带 Range（带 Range 的请求只允许返回请求区间，分片会越过区间）；
@@ -570,8 +572,9 @@ fallback-direct: true
 #     （保存可续拉 resumePoint，暂停不算失败）；
 #   * 首个 A 首片快速路径（多源竞速快速出首字节），首片达到 256KB 后后续分片立即并发；
 #     首片特殊路径只适用活跃 A 集合从空变非空后的第一个 A，集合归零复位；
-#   * A 级卡顿：客户端进度在原分片内且片速低于字面阈值 60%×v_avg（默认；1s 窗口、
-#     ≥3 样本，显式开启 chunked-download-a-slow-share-normalize 才改为公平份额 60%×v_avg/lanes_eff），
+#   * A 级卡顿：客户端确实空等游标分片上游数据（游标 driver 无缓冲/未完成/分片未就绪）
+#     且片速低于公平份额阈值 60%×v_avg/lanes_eff（默认 chunked-download-a-slow-share-normalize=true，
+#     单路等价字面 60%×v_avg；显式 false 切回字面；1s 窗口、≥3 样本），
 #     按 5 秒预估进度开始新分片竞速，原分片在
 #     第 2 新分片起点停止；重叠区丢弃计冗余；每 run 最多 2 次、间隔 ≥3s；
 #   * 全局并发账本默认 40 覆盖 A+B+竞速+尾竞速（A 保底 16、B 上限 24，A 可抢占 B）；
@@ -596,7 +599,7 @@ fallback-direct: true
 #chunked-download-race-sources: 2
 #chunked-download-a-slow-ratio: 0.60
 #chunked-download-a-severe-ratio: 0.30
-#chunked-download-a-slow-share-normalize: false
+#chunked-download-a-slow-share-normalize: true
 #chunked-download-avg-samples: 3
 #chunked-download-avg-window: 1s
 #chunked-download-slow-forecast: 5s

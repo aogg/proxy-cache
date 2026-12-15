@@ -41,9 +41,10 @@ const (
 	DefaultChunkedDownloadASlowRatio = 0.60
 	// DefaultChunkedDownloadASevereRatio 严重慢速阈值缺省值：0.30。
 	DefaultChunkedDownloadASevereRatio = 0.30
-	// DefaultChunkedDownloadASlowShareNormalize A 卡顿 60% 采用公平份额归一化缺省值：false
-	// （默认按手工记录字面口径 v_k < 0.60×v_avg；显式 true 才启用公平份额归一化）。
-	DefaultChunkedDownloadASlowShareNormalize = false
+	// DefaultChunkedDownloadASlowShareNormalize A 卡顿 60% 采用公平份额归一化缺省值：true
+	// （默认按公平份额 v_k < ratio×v_avg/lanes_eff 判定，多路时每路天然只有总平均的
+	// 1/lanes；单路等价字面 0.60×v_avg；显式 false 切回字面口径）。
+	DefaultChunkedDownloadASlowShareNormalize = true
 	// DefaultChunkedDownloadAvgSamples 平均速度最少样本数缺省值：3。
 	DefaultChunkedDownloadAvgSamples = 3
 	// DefaultChunkedDownloadAvgWindow 平均速度采样周期缺省值：1s。
@@ -472,7 +473,7 @@ func (c *Config) GlobalChunkedDownloadASevereRatio() float64 {
 	return DefaultChunkedDownloadASevereRatio
 }
 
-// GlobalChunkedDownloadASlowShareNormalize A 卡顿公平份额归一化（默认 false=字面 0.60×v_avg）。
+// GlobalChunkedDownloadASlowShareNormalize A 卡顿公平份额归一化（默认 true=公平份额；显式 false=字面 0.60×v_avg）。
 func (c *Config) GlobalChunkedDownloadASlowShareNormalize() bool {
 	if c.ChunkedDownloadASlowShareNormalize == nil {
 		return DefaultChunkedDownloadASlowShareNormalize

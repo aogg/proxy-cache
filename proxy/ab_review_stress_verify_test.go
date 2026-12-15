@@ -472,17 +472,17 @@ func TestABKeyMatchesCacheKeyAndNormalizeDefault(t *testing.T) {
 	if runFull.abKeyOrDefault() == runPath.abKeyOrDefault() {
 		t.Fatal("完整 URL 与路径目标键不应相同")
 	}
-	// 默认值断言：总开关默认关闭、A 卡顿阈值默认字面 0.60（normalize=false）
+	// 默认值断言：总开关默认关闭、A 卡顿阈值默认公平份额归一化（normalize=true）
 	cfg := config.Default()
 	if cfg.GlobalChunkedDownloadMultiSourceAB() {
 		t.Fatal("多源分片 AB 总开关默认必须关闭")
 	}
-	if cfg.GlobalChunkedDownloadASlowShareNormalize() {
-		t.Fatal("A 卡顿阈值默认应按字面 0.60（normalize=false）")
+	if !cfg.GlobalChunkedDownloadASlowShareNormalize() {
+		t.Fatal("A 卡顿阈值默认应按公平份额归一化（normalize=true）")
 	}
 	eff := abTestEff(nil)
-	if eff.ChunkedDownloadASlowShareNormalize {
-		t.Fatal("abTestEff 默认应使用字面 0.60（normalize=false）")
+	if !eff.ChunkedDownloadASlowShareNormalize {
+		t.Fatal("abTestEff 默认应使用公平份额归一化（normalize=true）")
 	}
 }
 

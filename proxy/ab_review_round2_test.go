@@ -33,8 +33,27 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 	// 起点 R0 必严格落入某个旧任务内部（不会恰好落在旧任务/分片边界）。
 	const blockSize = 100 << 10
 	data := blobPattern(total)
+	var fastAgain atomic.Bool
+	started := time.Now()
+	delayFn := func() time.Duration {
+		if fastAgain.Load() {
+			return 0
+		}
+		if time.Since(started) < 700*time.Millisecond {
+			return 10 * time.Millisecond // 初始快阶段：产生 >=3 个高速样本
+		}
+		return 120 * time.Millisecond // 慢阶段：客户端快速消费，游标空等慢分片上游
+	}
 	u1 := &abRangeServer{data: data}
 	u2 := &abRangeServer{data: data}
+	u1.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		abWriteThrottledRange(w, r, data, start, end, delayFn)
+		return true
+	}
+	u2.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		abWriteThrottledRange(w, r, data, start, end, delayFn)
+		return true
+	}
 	s1 := u1.start(t)
 	s2 := u2.start(t)
 	eff := abTestEff(func(o *config.Options) {
@@ -44,7 +63,7 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 		o.ChunkedDownloadRaceSources = 2
 		o.ChunkedDownloadRaceStrategyARatio = 0.05
 		o.ChunkedDownloadASlowResliceEnabled = true
-		o.ChunkedDownloadASlowShareNormalize = false
+		o.ChunkedDownloadASlowShareNormalize = true
 		o.ChunkedDownloadASlowRatio = 0.60
 		o.ChunkedDownloadAvgWindow = 200 * time.Millisecond
 		o.ChunkedDownloadAvgSamples = 3
@@ -65,12 +84,10 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 	}
 	var outMu sync.Mutex
 	var got bytes.Buffer
-	var slowPhase atomic.Bool
 	var sawUnalignedR0 atomic.Bool
 	writeFn := func(p []byte) {
 		outMu.Lock()
 		got.Write(p)
-		written := got.Len()
 		outMu.Unlock()
 		run.mu.Lock()
 		resliced := run.ab.resliceCount > 0
@@ -100,15 +117,9 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 		}
 		run.mu.Unlock()
 		if resliced {
-			return // 已触发再分片：解除节流快速收尾
-		}
-		if written < 6<<20 {
-			time.Sleep(8 * time.Millisecond) // 初始快阶段：产生 >=3 个高速样本
+			fastAgain.Store(true) // 已触发再分片：解除上游节流快速收尾
 			return
 		}
-		if slowPhase.CompareAndSwap(false, true) {
-		}
-		time.Sleep(50 * time.Millisecond) // 慢阶段：客户端仍推进但片速 < 60% 平均速度
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -127,8 +138,17 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 		}
 		run.mu.Lock()
 		next, active, resliceCount := run.next, run.active, run.ab.resliceCount
+		desired, wsUsed := run.desired, run.wsBufUsed
+		driver := run.taskAtLocked(next)
+		var dinfo string
+		if driver != nil {
+			dinfo = fmt.Sprintf("driver(idx=%d start=%d end=%d gen=%d state=%d owned=%v recv=%d buf=%d ver=%v res=%v)",
+				driver.index, driver.start, driver.end, driver.resliceGen, driver.state,
+				driver.owned, driver.received, driver.bufBytes, driver.verified, driver.res != nil)
+		}
 		run.mu.Unlock()
-		t.Fatalf("非块对齐 R0 再分片下载超时 next=%d active=%d resliceCount=%d\n%s", next, active, resliceCount, logBuf.String())
+		t.Fatalf("非块对齐 R0 再分片下载超时 next=%d active=%d desired=%d wsUsed=%d resliceCount=%d %s\n%s",
+			next, active, desired, wsUsed, resliceCount, dinfo, logBuf.String())
 	}
 	outMu.Lock()
 	body := append([]byte(nil), got.Bytes()...)
@@ -166,7 +186,7 @@ func TestABResliceUnalignedR0RaceFirstBlockNoGap(t *testing.T) {
 	if strings.Contains(logBuf.String(), "分片计划未覆盖偏移") {
 		t.Fatalf("不得出现区间空洞错误\n%s", logBuf.String())
 	}
-	if q := ChunkQuotaSnapshot(); q.used != 0 || q.usedA != 0 || q.usedB != 0 {
+	if q := waitChunkQuotaZero(t, 2*time.Second); q.used != 0 || q.usedA != 0 || q.usedB != 0 {
 		t.Fatalf("完成后账本应归零: %+v", q)
 	}
 }

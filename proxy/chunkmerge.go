@@ -458,6 +458,9 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		slowMaxLanes = config.ChunkedDownloadSlowTierMaxLanesMax
 	}
 	winnerOnly := sourcesMode != config.ChunkedDownloadSourcesMulti
+	// AB 新引擎的配置并发上限（多源/单源容量都不得超过它；单可用源时允许用到它，
+	// 不再被 fastPerSource=4 硬卡到 4，与 winner 模式 8 路对齐）。
+	configuredMaxLanes := maxLanes
 	// winner 模式：只有胜者源（全部分片打同一 URL），实际并发上限钳到 chunkWinnerMaxLanes
 	//（8）——配置缺省 16 是给多源分片的，直接用到 winner 模式会变成「16 路压同一 URL」，
 	// 与旧版行为不一致（旧版缺省上限就是 8）。显式配置更小的上限仍然生效。
@@ -472,8 +475,16 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	// multi 模式：真实并发上限 = min(配置上限, 可用源数 × 快层单源上限)，初始路数也按
 	// 同一容量收敛；容量只有 1 时关闭自适应（1 路没有「加路」空间，也绝不能把多路压
 	// 在同一源上）。慢层容量在源被降层后才计入（新建时全部源都是 fast）。
+	// AB 新引擎特例：只有 1 个可用源（如源池收敛后只剩胜者）时，胜者容量允许到
+	// max-concurrency，不再被 fastPerSource=4 硬卡成 4 路。
 	if !winnerOnly {
 		capacity := len(sources) * fastPerSource
+		if abMode && len(sources) == 1 && configuredMaxLanes > capacity {
+			capacity = configuredMaxLanes
+		}
+		if abMode && configuredMaxLanes > 0 && capacity > configuredMaxLanes {
+			capacity = configuredMaxLanes
+		}
 		if capacity < 1 {
 			capacity = 1
 		}
@@ -560,6 +571,12 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		windowStart: time.Now(), winner: winner,
 	}
 	run.pool = newChunkSourcePool(sources, fastPerSource, perSource, slowTierEnabled, slowMaxLanes, winnerOnly)
+	if abMode {
+		// 总开关开启：池容量的单可用源特例与 max-concurrency 上限生效（旧路径保持
+		// 逐字节不变：字段默认关闭）。
+		run.pool.singleFastSourceFullLanes = true
+		run.pool.maxConcurrencyCap = configuredMaxLanes
+	}
 	run.cond = sync.NewCond(&run.mu)
 	if len(tasks) > 0 && winner != nil {
 		run.winnerTask = tasks[0]
@@ -876,6 +893,45 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 		}
 		if task.bufBytes > 0 {
 			head := task.buf[0]
+			// 交付裁剪：块头绝不能越过当前 task.end+1，也不能越过下一个更高 resliceGen
+			// 任务的起点（reslice 新网格首块）。否则游标会跳过新网格起点，后续新网格任务
+			// 缓冲前缀被 trim（或 appendBlock 丢弃）导致校验长度失配/无限重下（r3 卡死）；
+			// 未交付的剩余字节留在缓冲头部，由后续 takeBlock 继续按序交付。
+			deliver := int64(len(head))
+			if maxEnd := task.end + 1 - run.next; maxEnd < deliver {
+				deliver = maxEnd
+			}
+			if run.ab != nil {
+				if nextGen := run.nextHigherGenTaskStartLocked(task, run.next); nextGen > 0 {
+					if lim := nextGen - run.next; lim < deliver {
+						deliver = lim
+					}
+				}
+			}
+			if deliver < 1 {
+				// 防御：任务区间与游标不符（正常不会发生）时跳过该块，避免零字节/负进展
+				task.buf = task.buf[1:]
+				task.bufBytes -= len(head)
+				if run.wsMode && task.bufBytes == 0 && run.next > task.end {
+					run.releaseWSBufferSlotLocked(task)
+				}
+				run.cond.Broadcast()
+				continue
+			}
+			if deliver < int64(len(head)) {
+				out := head[:deliver]
+				task.buf[0] = head[deliver:]
+				task.bufBytes -= int(deliver)
+				run.next += deliver
+				if run.ab != nil {
+					run.trimDuplicateTasksLocked()
+				}
+				if run.wsMode && task.bufBytes == 0 && run.next > task.end {
+					run.releaseWSBufferSlotLocked(task)
+				}
+				run.cond.Broadcast() // 释放缓冲空间：唤醒等空间的读取协程
+				return out, nil
+			}
 			task.buf = task.buf[1:]
 			task.bufBytes -= len(head)
 			run.next += int64(len(head))

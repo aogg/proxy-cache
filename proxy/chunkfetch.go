@@ -527,7 +527,7 @@ func (run *chunkDownloadRun) openTaskStreamContext(ctx context.Context, task *ch
 		return nil, false, err
 	}
 	run.mu.Lock()
-	if run.aborted {
+	if run.aborted || task.abandoned {
 		run.mu.Unlock()
 		res.Close()
 		return nil, false, errChunkAborted
@@ -1205,6 +1205,11 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 			if run.isPausedB() {
 				return errChunkPaused
 			}
+			// 任务被 reslice/回退单流作废（或本流终止）：并发关闭连接会让在途 Read 返回
+			// context canceled/EOF，与源故障无关，按作废收场（绝不判源坏/计入窗口失败）。
+			if run.taskAbandoned(task) {
+				return errChunkAbandoned
+			}
 			if errors.Is(rerr, io.EOF) {
 				if run.taskReceived(task) >= run.taskLength(task) {
 					return nil
@@ -1269,6 +1274,16 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 	gateJustOpened := false
 	notifyAStats := false
 	if err == nil {
+		// 源级真实接收统计：源池收敛时用于实测胜者吞吐（零额外探测流量），慢备源与
+		// 快胜者按同一口径比较（不再只看非胜者彼此 fastest）。
+		now := time.Now()
+		if task.source != nil {
+			task.source.recvBytes += origLen
+			if task.source.recvStart.IsZero() {
+				task.source.recvStart = now
+			}
+			task.source.recvEnd = now
+		}
 		// 全局聚合速率的采样源（慢分片看门狗）：这里累加的是「真的从上游收到的字节」，
 		// 与「写给客户端的字节」（自适应窗口口径）是两个维度，不能混用。
 		run.recvTotal += origLen

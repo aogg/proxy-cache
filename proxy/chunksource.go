@@ -176,6 +176,11 @@ type chunkSource struct {
 	tier chunkSourceTier
 	// probeRank 预探测的吞吐排名（1 起；0 = 未参与排名/无样本），供日志与面板展示。
 	probeRank int
+	// recvBytes / recvStart / recvEnd 本 run 内该源真实接收字节统计（run.mu 保护）：
+	// 源池收敛时用胜者实测吞吐作为比例参考（复用真实传输，不额外探测流量）。
+	recvBytes int64
+	recvStart time.Time
+	recvEnd   time.Time
 }
 
 // chunkSourcePool 多源分片的源选择器（run.mu 保护：与 lane 计数同锁）。
@@ -200,6 +205,12 @@ type chunkSourcePool struct {
 	slowMaxLanes int
 	// winnerOnly winner 模式：只使用胜者源，且不限制同一源的并发（保持现有行为）。
 	winnerOnly bool
+	// singleFastSourceFullLanes 仅 AB 总开关开启时置 true：快层只剩 1 个可用源（典型是
+	// 源池收敛后只剩胜者）时，该源容量允许到 maxConcurrencyCap（不再被 fastPerSource=4
+	// 硬卡到 4，与 winner 模式 8 路一致）；多快源时仍按 源数×fastPerSource 且不超过上限。
+	singleFastSourceFullLanes bool
+	// maxConcurrencyCap AB 新引擎的配置并发上限（max-concurrency）；0 = 旧路径不做上限。
+	maxConcurrencyCap int
 	// probeUntil 预探测占用期的截止时刻（零值 = 没有探测占用）：在此之前的探测中源不
 	// 分配给分片 lane；到点后即使探测还没结束也恢复可分配——绝不让一个卡住的探测把
 	// 并发爬坡拖住（见 chunkprobe.go）。
@@ -286,20 +297,62 @@ func (p *chunkSourcePool) usableLocked() int {
 	return n
 }
 
-// capacityLocked 当前真实 lane 容量：multi = 快层源数 × 快层单源上限 +
+// fastPerSourceLimitLocked 快层单源在飞上限：默认 fastPerSource；AB 总开关开启且
+// 快层只剩 1 个可用源时允许到 maxConcurrencyCap（单源容量 = max-concurrency，与 winner
+// 模式 8 路一致，不再被 fastPerSource=4 硬卡）。run.mu 下调用。
+func (p *chunkSourcePool) fastPerSourceLimitLocked() int {
+	if p == nil {
+		return 1
+	}
+	limit := p.fastPerSource
+	if limit < 1 {
+		limit = 1
+	}
+	if p.singleFastSourceFullLanes && p.maxConcurrencyCap > 0 && p.fastUsableLocked() == 1 {
+		limit = p.maxConcurrencyCap
+	}
+	return limit
+}
+
+// fastCapacityLocked 快层容量：多快源 = 源数 × fastPerSource；AB 单快源 = max-concurrency；
+// AB 下整体不超过 maxConcurrencyCap。旧路径（singleFastSourceFullLanes=false）保持原口径。
+func (p *chunkSourcePool) fastCapacityLocked() int {
+	if p == nil {
+		return 0
+	}
+	n := p.fastUsableLocked()
+	if n <= 0 {
+		return 0
+	}
+	capacity := n * p.fastPerSource
+	if p.singleFastSourceFullLanes && p.maxConcurrencyCap > 0 {
+		if n == 1 {
+			capacity = p.maxConcurrencyCap
+		}
+		if capacity > p.maxConcurrencyCap {
+			capacity = p.maxConcurrencyCap
+		}
+	}
+	return capacity
+}
+
+// capacityLocked 当前真实 lane 容量：multi = 快层容量 +
 // min(慢层总上限, 慢层源数 × 慢层单源上限)；winnerOnly = 0（调用方对 winnerOnly 不应用
 // 容量收窄，保持现有「同一源内 K 路分片」行为）。
 func (p *chunkSourcePool) capacityLocked() int {
 	if p == nil || p.winnerOnly {
 		return 0
 	}
-	capacity := p.fastUsableLocked() * p.fastPerSource
+	capacity := p.fastCapacityLocked()
 	if p.slowTierEnabled && p.slowMaxLanes > 0 {
 		slow := p.slowUsableLocked() * p.perSource
 		if slow > p.slowMaxLanes {
 			slow = p.slowMaxLanes
 		}
 		capacity += slow
+		if p.singleFastSourceFullLanes && p.maxConcurrencyCap > 0 && capacity > p.maxConcurrencyCap {
+			capacity = p.maxConcurrencyCap
+		}
 	}
 	return capacity
 }
@@ -323,11 +376,16 @@ func (p *chunkSourcePool) fastSaturatedLocked() bool {
 			continue
 		}
 		usable++
-		if s.active < p.fastPerSource {
+		if s.active < p.fastPerSourceLimitLocked() {
 			return false
 		}
 	}
 	return usable > 0
+}
+
+// probeHeldLocked 该源是否处于预探测占用期（probeUntil 之前暂不分配/不竞速）。
+func (p *chunkSourcePool) probeHeldLocked(s *chunkSource, now time.Time) bool {
+	return p != nil && s != nil && s.probing && now.Before(p.probeUntil)
 }
 
 // fastEligibleLocked 快层源此刻是否可派片（未剔除、快层、不在探测占用/慢源冷却期、
@@ -337,14 +395,14 @@ func (p *chunkSourcePool) fastEligibleLocked(s *chunkSource, now time.Time) bool
 		return false
 	}
 	// 预探测占用期内的源暂不分配（到点即恢复，绝不无限期阻塞分片 lane）
-	if s.probing && now.Before(p.probeUntil) {
+	if p.probeHeldLocked(s, now) {
 		return false
 	}
 	// 慢源冷却期内的源不分配（见 pickLocked 头注释）
 	if !s.slowUntil.IsZero() && now.Before(s.slowUntil) {
 		return false
 	}
-	return s.active < p.fastPerSource
+	return s.active < p.fastPerSourceLimitLocked()
 }
 
 // pickLocked 快层选源（P0-5）：先按 `score=(active+1)/weight` 取最小，weight =
@@ -469,7 +527,7 @@ func (p *chunkSourcePool) fastStatsLocked() (active, capacity int) {
 		}
 		active += s.active
 	}
-	return active, p.fastUsableLocked() * p.fastPerSource
+	return active, p.fastCapacityLocked()
 }
 
 // tierSummaryLocked 源层级摘要（日志/面板）：形如 "fast=2 slow=1 banned=0"。

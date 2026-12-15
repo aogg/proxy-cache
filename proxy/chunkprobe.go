@@ -14,8 +14,11 @@
 //     窗口失败**（它是「筛掉没有分片能力的源」，不是「当前网络退化的证据」）。
 //   - 吞吐测速：预探测同时记录「从发起请求（含建连/TLS）到读满 64KB 的 wall time」，换算
 //     probeBps；全部探测结束后按 probeBps 收敛源池（chunked-download-max-sources，默认 3）：
-//     只保留排名前 N 个非胜者源（胜者源始终保留、不占这 N 个名额），并把吞吐低于「最快源
-//     50%」的源直接剔除。被剔除源上尚未收满的分片从 received 续拉给快源，绝不重放。
+//     只保留排名前 N 个非胜者源（胜者源始终保留、不占这 N 个名额），并把吞吐低于「参考
+//     最快源（胜者实测吞吐与非胜者 fastest 取大）50%」的源降为 slow 层。胜者实测吞吐
+//     复用真实下载传输统计（零额外流量），确保 17MB/s 胜者旁的 42KB/s 备源不会因非胜者
+//     彼此 fastest<100KB/s 跳过过滤而被当成快源；全部源都慢且相近时仍保留多源并发。
+//     被降层/剔除源上尚未收满的分片从 received 续拉给快源，绝不重放。
 //
 // 探测期间不超发：被探测的源在 chunkSourceProbeHoldMax（3s）内不分配给分片 lane（避免
 // 64KB 探测与分片请求同时压同一个镜像源）；单个源探测一结束即可领片，全部结束后立即
@@ -53,12 +56,16 @@ const (
 	// chunkSourceProbeMinRatio 吞吐门槛比例：低于「最快源 probeBps 的 50%」的源直接剔除
 	//（即使还没到 N 个上限）。半速源在有序输出里已经足以让游标长期等它。
 	chunkSourceProbeMinRatio = 0.5
-	// chunkSourceProbeFastestMinBps 比例剔除的**可信下限**：最快源 probeBps 低于 100KB/s 时
-	// 说明这一轮 64KB 探测的结论被「并发探测 + TLS 建连」的固定成本主导（实测在 25~53KB/s
-	// 之间），此时按 50% 比例剔除会砍掉真正能跑 200KB/s+ 的源（实测曾收敛到只剩 1 个慢源、
-	// 窗口只有 57KB/s）。因此最快源不到这个值时**跳过 50% 比例剔除**，只保留 top-N 上限
-	//（能力通过的源不足 N 个时全保留）。
+	// chunkSourceProbeFastestMinBps 比例门槛的**可信下限**：参考最快源（胜者实测吞吐与
+	// 非胜者 fastest 取大）低于 100KB/s 时说明这一轮 64KB 探测的结论被「并发探测 + TLS
+	// 建连」的固定成本主导（实测在 25~53KB/s 之间），此时按 50% 比例剔除会砍掉真正能跑
+	// 200KB/s+ 的源（实测曾收敛到只剩 1 个慢源、窗口只有 57KB/s）。因此参考最快源不到
+	// 这个值时**跳过 50% 比例门槛**，只保留 top-N 上限（所有源都慢但彼此相近仍保留多源
+	// 并发）；胜者实测很快（>=100KB/s）时比例门槛照常生效，慢备源进 slow 层。
 	chunkSourceProbeFastestMinBps = 100 << 10
+	// chunkSourceProbeWinnerMinWindow 胜者实测吞吐的最小观测窗口：观测不足 200ms 时
+	// 单次突发放大会高估胜者速度，此时不把胜者速度当比例参考（回退到非胜者彼此比较）。
+	chunkSourceProbeWinnerMinWindow = 200 * time.Millisecond
 )
 
 // sourceProbeOutcome 一次源预探测的结果：ok=true 表示该源可承担分片；否则 reason 为剔除
@@ -152,18 +159,91 @@ func (run *chunkDownloadRun) startSourcePreprobe() func() {
 	}
 }
 
+// winnerMeasuredBpsLocked 胜者源的本轮实测吞吐（run.mu 下调用）：优先显式探测结论
+// （测试注入），否则复用真实下载传输统计（recvBytes / recvStart..recvEnd），零额外请求。
+// 观测窗口不足 chunkSourceProbeWinnerMinWindow 或没有数据时返回 0（不参与比例参考）。
+func (run *chunkDownloadRun) winnerMeasuredBpsLocked() float64 {
+	if run == nil || run.pool == nil {
+		return 0
+	}
+	for _, src := range run.pool.sources {
+		if src == nil || !src.isWinner {
+			continue
+		}
+		if src.probed && src.probeBps > 0 {
+			return src.probeBps
+		}
+		if src.recvBytes <= 0 || src.recvStart.IsZero() {
+			return 0
+		}
+		end := src.recvEnd
+		if end.IsZero() || end.Before(src.recvStart) {
+			end = time.Now()
+		}
+		elapsed := end.Sub(src.recvStart)
+		if elapsed < chunkSourceProbeWinnerMinWindow {
+			return 0
+		}
+		return float64(src.recvBytes) / elapsed.Seconds()
+	}
+	return 0
+}
+
+// classifyProbeSourceTiers 源池分层纯函数（可单测）：bps 已按降序排列（备源预探测吞吐），
+// winnerBps 为胜者实测吞吐（0 = 无观测/不参与）。参考最快源 = max(winnerBps, bps[0])：
+//   - 参考最快源 < minRefBps（默认 100KB/s）→ 跳过比例门槛，只保留 topN（全部源都慢且
+//     彼此相近时仍保留多源并发）；
+//   - 否则阈值 = 参考最快源 × minRatio（默认 50%），排名 <= limit 且 bps >= 阈值的备源
+//     留 fast；其余（慢于胜者/最佳吞吐 50% 或排名在外）进 slow 层（慢层默认关即不参与
+//     分片与竞速）。
+func classifyProbeSourceTiers(bps []float64, winnerBps float64, limit int,
+	minRatio, minRefBps float64) (fast []bool, threshold float64, thresholdApplied bool, referenceBps float64) {
+	n := len(bps)
+	fast = make([]bool, n)
+	if winnerBps < 0 {
+		winnerBps = 0
+	}
+	reference := winnerBps
+	if n > 0 && bps[0] > reference {
+		reference = bps[0]
+	}
+	referenceBps = reference
+	if n == 0 || reference <= 0 {
+		return fast, 0, false, referenceBps
+	}
+	if minRatio <= 0 {
+		minRatio = chunkSourceProbeMinRatio
+	}
+	if minRefBps <= 0 {
+		minRefBps = chunkSourceProbeFastestMinBps
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	threshold = reference * minRatio
+	thresholdApplied = true
+	if reference < minRefBps {
+		thresholdApplied = false
+		threshold = 0
+	}
+	for i := 0; i < n && i < limit; i++ {
+		if !thresholdApplied || bps[i] >= threshold {
+			fast[i] = true
+		}
+	}
+	return fast, threshold, thresholdApplied, referenceBps
+}
+
 // finalizeProbeSelection 预探测全部结束后按实测吞吐收敛源池（chunked-download-max-sources）：
 //
-//   - 只对「有 probeBps 结论的非胜者源」排名（胜者源始终保留、不占 N 个名额——它的既有连接
-//     负责 0 号片，即使它比其它源慢也仍要留一路立即出首片）；
-//   - 吞吐低于「最快源 probeBps × 50%」的源直接剔除（即使还没到 N 个上限）：慢源会被有序
-//     输出的头阻塞放大，混在源池里只会让吞吐忽高忽低；
-//   - 其余按 probeBps 从高到低只保留前 N 个；
-//   - 被剔除源上「已派且尚未收满」的分片放回队列，从 received 续拉给快源，绝不重放；
+//   - 胜者源始终保留、不占 N 个名额（既有连接负责 0 号片），但它的实测吞吐参与比例参考；
+//   - 只对「有 probeBps 结论的非胜者源」排名，参考最快源 = max(胜者实测吞吐, 非胜者 fastest)；
+//   - 参考最快源 >=100KB/s 时，吞吐低于「参考 × 50%」或排名在前 N 之外的源下沉 slow；
+//     参考最快源 <100KB/s 时跳过比例门槛只保留 top-N（全慢相近仍多源并发）；
+//   - 被降层源上「已派且尚未收满」的分片放回队列，从 received 续拉给快源，绝不重放；
 //   - 放行：probeUntil 清零，让保留的源立刻可以领片（不必再等 3s 占用窗口）。
 //
-// 剔除走 markSourceBadLocked 的同一套语义：立即收缩容量、不计自适应窗口失败（源能跑只是
-// 慢，不是网络退化的证据）。
+// 降层不计自适应窗口失败（源能跑只是慢，不是网络退化的证据）。
 func (run *chunkDownloadRun) finalizeProbeSelection() {
 	if run == nil || run.pool == nil {
 		return
@@ -176,6 +256,17 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 	}
 	var stats []probeStat
 	run.mu.Lock()
+	// 胜者实测吞吐（复用真实传输统计，零额外流量）：与备源探测吞吐同一口径做比例参考。
+	winnerBps := run.winnerMeasuredBpsLocked()
+	if winnerBps > 0 {
+		for _, src := range run.pool.sources {
+			if src != nil && src.isWinner {
+				src.probeBps = winnerBps
+				src.probed = true
+				break
+			}
+		}
+	}
 	// 探测已结束：立刻解除占用，按排名放行保留的源（探测期间未探测完的源一律不派片）
 	for _, src := range run.pool.sources {
 		src.probing = false
@@ -192,21 +283,16 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 		}
 		return stats[i].src.cand.url < stats[j].src.cand.url
 	})
-	fastest := 0.0
-	if len(stats) > 0 {
-		fastest = stats[0].bps
-	}
 	limit := run.maxSources
 	if limit < config.ChunkedDownloadMaxSourcesMin {
 		limit = config.DefaultChunkedDownloadMaxSources
 	}
-	threshold := fastest * chunkSourceProbeMinRatio
-	// 探测噪声容错：最快源都不到 100KB/s → 本轮探测结论不可信（64KB 的 wall time 被并发
-	// 探测 + TLS 建连主导），跳过 50% 比例剔除，只保留 top-N 上限。
-	thresholdSkipped := fastest < chunkSourceProbeFastestMinBps
-	if thresholdSkipped {
-		threshold = 0
+	bpsList := make([]float64, len(stats))
+	for i := range stats {
+		bpsList[i] = stats[i].bps
 	}
+	fastFlags, threshold, thresholdApplied, referenceBps := classifyProbeSourceTiers(
+		bpsList, winnerBps, limit, chunkSourceProbeMinRatio, chunkSourceProbeFastestMinBps)
 	// P0-4 分层：不再「剔除慢源」，而是**降为慢层**——保留连接元数据与 probeBps，慢层开关
 	// 打开后可按准入公式放行；关闭时（默认）它们不参与派片，行为等价于旧的 slow_probe 剔除。
 	// 能力问题的源仍在探测阶段直接 removed（tier=banned），语义完全不变。
@@ -215,7 +301,7 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 		st := &stats[i]
 		st.rank = i + 1
 		st.src.probeRank = st.rank
-		if st.rank <= limit && (threshold <= 0 || st.bps >= threshold) {
+		if fastFlags[i] {
 			st.src.tier = chunkSourceTierFast
 			st.tier = chunkSourceTierFast
 			fastCount++
@@ -261,9 +347,10 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 			"selected", fastCount, "slow_sources", len(stats)-fastCount,
 			"slow_tier_enabled", run.slowTierEnabled, "slow_max_lanes", run.slowMaxLanes,
 			"max_sources", limit,
-			"fastest_bps", probeBpsLabel(fastest),
+			"fastest_bps", probeBpsLabel(referenceBps),
+			"winner_bps", probeBpsLabel(winnerBps),
 			"threshold_bps", probeBpsLabel(threshold),
-			"threshold_applied", !thresholdSkipped,
+			"threshold_applied", thresholdApplied,
 			"probe_bps", strings.Join(parts, "; "),
 			"source_tier", tierSummary,
 			"requeued", requeued,

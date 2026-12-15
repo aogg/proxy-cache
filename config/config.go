@@ -1565,7 +1565,7 @@ type Options struct {
 	ChunkedDownloadASlowRatio float64
 	// ChunkedDownloadASevereRatio 严重慢速阈值（默认 0.30）。
 	ChunkedDownloadASevereRatio float64
-	// ChunkedDownloadASlowShareNormalize A 卡顿是否按公平份额归一化（默认 false=字面 0.60×v_avg）。
+	// ChunkedDownloadASlowShareNormalize A 卡顿是否按公平份额归一化（默认 true=公平份额；显式 false=字面 0.60×v_avg）。
 	ChunkedDownloadASlowShareNormalize bool
 	// ChunkedDownloadAvgSamples 平均速度最少样本数（默认 3）。
 	ChunkedDownloadAvgSamples int

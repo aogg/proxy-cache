@@ -304,7 +304,9 @@ var logKeyZh = map[string]string{
 	"guard":               "对账结果",
 	"guard_bytes":         "对账字节",
 	"shard":               "分片序号",
+	"shard_recv":          "分片接收字节",
 	"winner":              "胜出方",
+	"winner_bps":          "胜者实测吞吐",
 	"threshold":           "门槛字节",
 	"skipped_breaker":     "跳过熔断源数",
 	// 源池按实测吞吐收敛（chunkprobe.go）

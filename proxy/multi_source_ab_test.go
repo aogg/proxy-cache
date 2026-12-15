@@ -6,8 +6,8 @@
 //     边界、无 A/无可下载 A 立即开门、2s 迟滞、B 暂停位点 TTL；
 //   - 全局并发账本 A+B 不超卖、A 保底/B 上限、ticket 幂等释放、A 抢占回调；
 //   - 全局限速只消费 netRecv（含重复流量）、默认 0 不限速、等待可被 ctx 取消；
-//   - A 卡顿再分片：3 样本/1s、公平份额 60%（可切回字面）、5 秒预估、R0/R1、原片停止、
-//     重叠丢弃计冗余、maxReslice/间隔；合并逐字节一致（重叠去重）；
+//   - A 卡顿再分片：3 样本/1s、公平份额 60%（默认 normalize=true，可显式 false 切回字面）、
+//     5 秒预估、R0/R1、原片停止、重叠丢弃计冗余、maxReslice/间隔；合并逐字节一致（重叠去重）；
 //   - 多源分片 + 策略A端到端：多源并发、首片 256KB 闸门放行、竞速落败不污染内容、
 //     netRecv 计入落败流量、账本归零；
 //   - B 级预取：关闭预取不启动、门禁关闭不发起网络、开启时多源分片/多层并发写缓存；
@@ -67,7 +67,7 @@ func abTestEff(mutate func(o *config.Options)) config.Options {
 		o.ChunkedDownloadRaceSources = 2
 		o.ChunkedDownloadASlowRatio = 0.60
 		o.ChunkedDownloadASevereRatio = 0.30
-		o.ChunkedDownloadASlowShareNormalize = false
+		o.ChunkedDownloadASlowShareNormalize = true
 		o.ChunkedDownloadAvgSamples = 3
 		o.ChunkedDownloadAvgWindow = time.Second
 		o.ChunkedDownloadSlowForecast = 5 * time.Second
@@ -1206,10 +1206,15 @@ func TestABResliceTickControls(t *testing.T) {
 	run.ab.sampler.lastClient = run.next
 	run.ab.sampler.lastShardRecv = run.ab.shards[0].received
 	run.mu.Unlock()
-	// 2s 窗口：客户端前进 1MB（0.5MB/s），片接收仅 100KB（50KB/s）
+	// 2s 窗口：客户端前进 1MB（0.5MB/s），片接收仅 100KB（50KB/s）；游标 driver 处于
+	// 运行中且缓冲为空（客户端确实在等该分片上游数据，满足慢判定前提）
 	run.mu.Lock()
 	run.next += 1 << 20
 	run.ab.shards[0].received += 100 << 10
+	if driver := run.taskAtLocked(run.next); driver != nil {
+		driver.state = chunkTaskRunning
+		driver.owned = true
+	}
 	run.mu.Unlock()
 	if !run.resliceTick(t1.Add(time.Second)) {
 		run.mu.Lock()

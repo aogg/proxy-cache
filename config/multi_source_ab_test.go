@@ -36,8 +36,8 @@ func TestMultiSourceABDefaults(t *testing.T) {
 			o.ChunkedDownloadRaceStrategyARatio, o.ChunkedDownloadRaceSources)
 	}
 	if o.ChunkedDownloadASlowRatio != 0.60 || o.ChunkedDownloadASevereRatio != 0.30 ||
-		o.ChunkedDownloadASlowShareNormalize {
-		t.Errorf("A 卡顿默认 60%%/30%%/归一化 false，得到 %v/%v/%v",
+		!o.ChunkedDownloadASlowShareNormalize {
+		t.Errorf("A 卡顿默认 60%%/30%%/归一化 true，得到 %v/%v/%v",
 			o.ChunkedDownloadASlowRatio, o.ChunkedDownloadASevereRatio, o.ChunkedDownloadASlowShareNormalize)
 	}
 	if o.ChunkedDownloadAvgSamples != 3 || o.ChunkedDownloadAvgWindow != time.Second ||
@@ -223,7 +223,7 @@ domain-rules:
 		o.ChunkedDownloadBResumeTTL != 5*time.Minute {
 		t.Fatalf("规则级新键覆盖未生效: %+v", o)
 	}
-	// 未命中规则回退全局默认（normalize=false）
+	// 未命中规则回退全局显式配置（normalize=false）
 	o2 := c.ResolveOptions("other.example.com", "https://files.example.com/x", true)
 	if o2.ChunkedDownloadMultiSourceAB || o2.ChunkedDownloadASlowShareNormalize {
 		t.Fatalf("未命中规则应回退全局默认 false: %+v", o2)

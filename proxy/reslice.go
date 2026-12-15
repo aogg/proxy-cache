@@ -4,9 +4,14 @@
 //  1. 客户端进度 c=run.next 落在某原定分片内；
 //  2. 平均速度可用：1s 窗口采样、至少 3 个有效样本（参考 aria2）；连续 2 个窗口零增长
 //     判为停滞（客户端不读/暂停，非上游慢）→ 不再分片、不换源；
-//  3. 片速 v_k 低于阈值：默认按字面 v_k < ratio × v_avg（ratio 默认 0.60），可配置
-//     chunked-download-a-slow-share-normalize=true 切到公平份额 v_k < ratio × v_avg / lanes_eff
-//     （单路时两者等价）；<30%（a-severe-ratio）记严重慢速日志；
+//  3. 片速 v_k 低于阈值：默认（chunked-download-a-slow-share-normalize=true）按公平份额
+//     v_k < ratio × v_avg / lanes_eff 判定（多路并发时每片天然只有总平均的 1/lanes，按单路
+//     公平份额比较；单路时等价字面 ratio × v_avg）；显式 false 切回字面 v_k < ratio × v_avg；
+//     ratio 默认 0.60；<30%（a-severe-ratio）记严重慢速日志；
+//  3.5 客户端确实空等该分片上游数据（游标 driver 无缓冲/未完成/分片数据未就绪）才判定：
+//     游标所在 driver 任务已有缓冲字节（bufBytes>0）、该任务已完成/已校验/校验中，或该
+//     分片全部块已有数据（客户端正在消费缓冲/数据已就绪）时绝不触发；v_shard==0 仅在
+//     游标确实空等且非客户端停滞（stalledWindows<2）时才可视为慢；
 //  4. 5 秒预估公式：v_pred=min(v_k, v_avg/lanes_eff)（lanes_eff≥1），c5=c+ceil(5s×v_pred)；
 //     新分片起点 R0 按 planStart/blockSize 理论块网格向上对齐（不保证与竞速放大首块后
 //     旧任务的实际边界对齐），第二新片起点 R1=R0+常规片大小；原片收缩到
@@ -135,6 +140,58 @@ func (run *chunkDownloadRun) resliceLocalProgressLocked() (int, *chunkShard, int
 	return idx, sh, sh.received
 }
 
+// resliceCursorReadyForSlowLocked 游标是否真的在空等该分片的上游数据（run.mu 下调用）：
+// 返回 ok=true 才允许继续按「分片慢」判定再分片；ok=false 表示客户端在消费缓冲或数据
+// 已就绪（含 reason 便于测试/排障），此时不得触发再分片：
+//   - 游标所在 driver 任务已有缓冲字节（bufBytes>0）→ 客户端在消费缓冲，不是等上游；
+//   - driver 任务已完成/已校验/校验中/回退单流 → 数据已就绪，不得再分片；
+//   - driver 任务尚未被领取（pending）或已失败 → 还没在等上游 / 终态；
+//   - 该分片全部块已有数据（缓冲/读满/校验中/已校验）→ 整片数据已就绪。
+func (run *chunkDownloadRun) resliceCursorReadyForSlowLocked(sh *chunkShard) (bool, string) {
+	driver := run.taskAtLocked(run.next)
+	if driver == nil {
+		return false, "no_driver"
+	}
+	if driver.bufBytes > 0 {
+		return false, "driver_buffered"
+	}
+	if driver.verified || driver.state == chunkTaskDone || driver.state == chunkTaskVerifying {
+		return false, "driver_done"
+	}
+	if driver.fallbackStream {
+		return false, "fallback_stream"
+	}
+	if driver.state == chunkTaskPending || driver.state == chunkTaskFailed {
+		return false, "not_waiting_upstream"
+	}
+	if run.shardAllBlocksHaveDataLocked(sh) {
+		return false, "shard_data_ready"
+	}
+	return true, ""
+}
+
+// shardAllBlocksHaveDataLocked 分片内全部存活块是否都已有数据（run.mu 下调用）：
+// 任一块有缓冲字节 / 已读满 / 校验中 / 已校验 / 已完成即视为该块有数据；存在一块既无
+// 缓冲也未读满/未校验则整片尚未就绪。已作废或已落在分片收缩后终点之外的块不计入。
+func (run *chunkDownloadRun) shardAllBlocksHaveDataLocked(sh *chunkShard) bool {
+	if sh == nil || len(sh.blocks) == 0 {
+		return false
+	}
+	checked := 0
+	for _, t := range sh.blocks {
+		if t == nil || t.abandoned || t.start > sh.end {
+			continue
+		}
+		checked++
+		if t.bufBytes > 0 || t.received >= t.length() || t.verified ||
+			t.state == chunkTaskDone || t.state == chunkTaskVerifying || t.state == chunkTaskFailed {
+			continue
+		}
+		return false
+	}
+	return checked > 0
+}
+
 // resliceTick A 级卡顿采样/判定/再分片入口（merge 周期调用；仅 A 级 + 总开关 + 子开关）：
 // 采样与判定在 run.mu 下完成，应用再分片后唤醒等待方。返回是否执行了再分片。
 func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
@@ -170,6 +227,20 @@ func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
 		run.mu.Unlock()
 		return false
 	}
+	// 只在「客户端确实在空等该分片上游数据」时判定慢：游标 driver 已有缓冲字节、
+	// 已完成/已校验/校验中或该分片全部块已有数据 → 客户端在消费缓冲/数据已就绪，
+	// 此时 v_shard 窗口增长为 0 不代表上游慢，绝不能再分片。
+	if ready, reason := run.resliceCursorReadyForSlowLocked(sh); !ready {
+		if ab.lastProgressNote.IsZero() || now.Sub(ab.lastProgressNote) >= 2*time.Second {
+			ab.lastProgressNote = now
+			run.s.log.Debug("A级卡顿判定跳过（客户端在消费缓冲或数据已就绪）",
+				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+					"shard", sh.index, "cursor", run.next, "reason", reason,
+					"shard_recv", shRecv)...)
+		}
+		run.mu.Unlock()
+		return false
+	}
 	if !ab.sampler.avgAvailable(run.abAvgSamples()) {
 		run.mu.Unlock()
 		return false
@@ -196,7 +267,8 @@ func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
 		run.mu.Unlock()
 		return false
 	}
-	// vk==0：分片完全停滞但客户端有进度（stalledWindows<2 且 avgAvailable）时应可触发。
+	// vk==0：游标确实空等上游、分片完全停滞且客户端有进度（stalledWindows<2 且
+	// avgAvailable）时应可触发；客户端停滞已由上面的 stalledWindows>=2 拦下。
 	severe := vk < run.abSevereRatioVal()*vAvg/float64(lanesEff)
 	if severe {
 		run.s.log.Info("A级卡顿判定：严重慢速",
@@ -346,7 +418,10 @@ func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx in
 //   - 只裁剪绝对偏移 < run.next 的缓冲前缀，绝不裁已按序消费的驱动任务（takeBlock 刚
 //     弹出块后其缓冲起点恰好等于新游标，drop=0，避免把后续未交付字节错位裁掉）；
 //   - 丢弃字节计入 droppedBytes（冗余），不改变 start/received（上游续拉偏移保持
-//     start+received），也不会让缓冲与 received 失配；
+//     start+received）；缓冲起点由 start+received-bufBytes 恒等式自然前移，与上游续拉
+//     偏移保持一致，不会让缓冲与 received 失配；
+//   - 校验不变量：work-stealing verify 下不裁剪未校验任务的缓冲前缀（否则 len(buf) !=
+//     length 破坏整块校验），极端重叠直接作废由更高代数新网格交付；
 //   - 被新网格完全取代（start >= 新网格起点且 resliceGen 更低）的旧任务作废并释放 WS
 //     缓冲槽/关闭连接，避免已校验旧任务长期占槽导致并发塌缩。
 func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
@@ -391,10 +466,6 @@ func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
 		if t.state == chunkTaskFailed {
 			continue
 		}
-		// 注意：state=chunkTaskDone / verified=true 的任务也可能持有超前于游标的缓冲
-		// （reslice 重叠区：新网格任务先读完、游标随后从跨 R0 旧任务越过 R0 才到达新任务
-		// 起点），必须在 actualStart<next 时裁剪已交付前缀，否则会把重叠区字节重复写出。
-		// 已校验任务校验已结束（verifying=false），裁剪头部剩余字节不影响已完成的校验。
 		if t.bufBytes <= 0 {
 			continue
 		}
@@ -406,6 +477,32 @@ func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
 		if drop > int64(t.bufBytes) {
 			drop = int64(t.bufBytes)
 		}
+		// 校验不变量：work-stealing 后台校验要求块缓冲是「从任务 start 起的完整 length()」；
+		// 未校验任务一旦被裁掉重复前缀，校验时 len(buf) != length 会触发整块重下并可能
+		// 再次被裁成无限循环。takeBlock 已按高代数任务边界裁剪交付，正常情况下游标不会
+		// 越过本任务起点；这里对「仍会裁剪未校验任务前缀」的极端重叠按作废处理（该任务
+		// 不是 driver，且已被更高代数新网格覆盖，驱动数据由新网格交付），绝不破坏校验口径。
+		if run.wsMode && run.wsVerify && !t.verified && !t.fallbackStream {
+			if t.res != nil {
+				res := t.res
+				t.res = nil
+				go res.Close()
+			}
+			ab.droppedBytes += int64(t.bufBytes)
+			t.buf = nil
+			t.bufBytes = 0
+			t.received = 0
+			t.abandoned = true
+			t.state = chunkTaskDone
+			t.verified = false
+			t.verifying = false
+			run.releaseWSBufferSlotLocked(t)
+			continue
+		}
+		// 注意：state=chunkTaskDone / verified=true 的任务也可能持有超前于游标的缓冲
+		// （reslice 重叠区：新网格任务先读完、游标随后从跨 R0 旧任务越过 R0 才到达新任务
+		// 起点），必须在 actualStart<next 时裁剪已交付前缀，否则会把重叠区字节重复写出。
+		// 已校验任务校验已结束（verifying=false），裁剪头部剩余字节不影响已完成的校验。
 		removed := 0
 		for drop > 0 && len(t.buf) > 0 {
 			head := t.buf[0]
@@ -439,6 +536,25 @@ func abMaxResliceGenLocked(run *chunkDownloadRun) int {
 		}
 	}
 	return gen
+}
+
+// nextHigherGenTaskStartLocked 返回绝对偏移 after 之后最近的「更高 resliceGen 且未作废」
+// 任务起点（没有返回 0）。takeBlock 据此裁剪交付：绝不让低代数旧任务的块头越过新网格
+// 起点，否则游标会跳过新网格首块、后续校验缓冲长度失配（r3 卡死根因）。
+func (run *chunkDownloadRun) nextHigherGenTaskStartLocked(task *chunkTask, after int64) int64 {
+	if run == nil || task == nil {
+		return 0
+	}
+	best := int64(0)
+	for _, t := range run.tasks {
+		if t == nil || t == task || t.abandoned || t.resliceGen <= task.resliceGen {
+			continue
+		}
+		if t.start > after && (best == 0 || t.start < best) {
+			best = t.start
+		}
+	}
+	return best
 }
 
 // run.newGridStartLocked 最新代数新网格的起点（无新网格返回 planEnd+1，避免误作废）。
@@ -511,9 +627,10 @@ func (run *chunkDownloadRun) abSevereRatioVal() float64 {
 	return 0.30
 }
 
-// run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 false=字面 0.60×v_avg）。
+// run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 true=公平份额；
+// 显式 false 切回字面 0.60×v_avg）。
 func (run *chunkDownloadRun) abSlowNormalizeVal() bool {
-	// 由 newChunkDownloadRun 按生效配置写入 abSlowNormalize 快照（默认 false，显式
-	// chunked-download-a-slow-share-normalize=true 才归一化公平份额）。
+	// 由 newChunkDownloadRun 按生效配置写入 abSlowNormalize 快照（默认 true 公平份额，
+	// 显式 chunked-download-a-slow-share-normalize=false 才用字面口径）。
 	return run.abSlowNormalize
 }

@@ -2220,20 +2220,36 @@ func TestABFirstGateMultiBlockShardRealDataplane(t *testing.T) {
 }
 
 // TestABResliceTriggeredByRealDownload（问题 10）：真实下载数据面（takeBlock/appendBlock/
-// 周期采样）触发 A 卡顿再分片：默认字面 0.60×v_avg（normalize=false）、3 样本/窗口、
-// 5s 预估、原片止于第二新片起点、合并后逐字节一致。
+// 周期采样）触发 A 卡顿再分片：默认公平份额归一化（normalize=true，单路等价字面
+// 0.60×v_avg）、3 样本/窗口、5s 预估、原片止于第二新片起点、合并后逐字节一致。
+// 上游先快后慢（客户端快速消费、游标真正空等慢分片上游），避免把「客户端在消费缓冲」
+// 误判成上游慢。
 func TestABResliceTriggeredByRealDownload(t *testing.T) {
 	abTestReset(t)
 	const total = 24 << 20
 	data := blobPattern(total)
+	var fastAgain atomic.Bool
+	started := time.Now()
 	srvU := &abRangeServer{data: data}
+	srvU.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		abWriteThrottledRange(w, r, data, start, end, func() time.Duration {
+			if fastAgain.Load() {
+				return 0
+			}
+			if time.Since(started) < 700*time.Millisecond {
+				return 10 * time.Millisecond // 初始快阶段：产生 >=3 个高速样本
+			}
+			return 150 * time.Millisecond // 慢阶段：客户端快速消费，游标空等慢分片上游
+		})
+		return true
+	}
 	srv := srvU.start(t)
 	eff := abTestEff(func(o *config.Options) {
 		o.ChunkedDownloadVerifyEnabled = false
 		o.ChunkedDownloadTailRaceEnabled = false
 		o.ChunkedDownloadRaceStrategyAEnabled = false
 		o.ChunkedDownloadASlowResliceEnabled = true
-		o.ChunkedDownloadASlowShareNormalize = false // 默认字面口径
+		o.ChunkedDownloadASlowShareNormalize = true // 默认公平份额口径
 		o.ChunkedDownloadASlowRatio = 0.60
 		o.ChunkedDownloadAvgWindow = 200 * time.Millisecond
 		o.ChunkedDownloadAvgSamples = 3
@@ -2250,27 +2266,20 @@ func TestABResliceTriggeredByRealDownload(t *testing.T) {
 	run, _, logBuf := abTestRunWithServers(t, total, eff, srv)
 	var outMu sync.Mutex
 	var got bytes.Buffer
-	var slowPhase atomic.Bool
-	slowEntered := time.Now()
+	var slowEntered atomic.Int64
 	writeFn := func(p []byte) {
 		outMu.Lock()
 		got.Write(p)
-		written := got.Len()
 		outMu.Unlock()
 		run.mu.Lock()
 		resliced := run.ab.resliceCount > 0
 		run.mu.Unlock()
 		if resliced {
-			return // 已触发再分片：解除节流快速收尾
-		}
-		if written < 6<<20 {
-			time.Sleep(8 * time.Millisecond) // 初始快阶段：产生 3 个高速样本
+			if slowEntered.CompareAndSwap(0, time.Now().UnixNano()) {
+				fastAgain.Store(true) // 已触发再分片：解除上游节流快速收尾
+			}
 			return
 		}
-		if slowPhase.CompareAndSwap(false, true) {
-			slowEntered = time.Now()
-		}
-		time.Sleep(50 * time.Millisecond) // 慢阶段：客户端仍推进但片速 < 60% 平均速度
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -2302,7 +2311,7 @@ func TestABResliceTriggeredByRealDownload(t *testing.T) {
 	}
 	run.mu.Unlock()
 	if resliceCount == 0 {
-		t.Fatalf("真实下载应触发至少一次再分片（slowEntered=%v）\n%s", slowEntered, logBuf.String())
+		t.Fatalf("真实下载应触发至少一次再分片\n%s", logBuf.String())
 	}
 	if !resliced {
 		t.Fatal("原分片应标记 resliced")
@@ -2310,7 +2319,7 @@ func TestABResliceTriggeredByRealDownload(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "触发再分片") {
 		t.Fatalf("应记录触发再分片\n%s", logBuf.String())
 	}
-	if q := ChunkQuotaSnapshot(); q.used != 0 {
+	if q := waitChunkQuotaZero(t, 2*time.Second); q.used != 0 {
 		t.Fatalf("完成后账本应归零: %+v", q)
 	}
 }

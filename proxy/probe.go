@@ -143,6 +143,80 @@ func (p *probeResult) Close() {
 	})
 }
 
+// safeResponseBody 给上游响应体套一层「Read 与 Close 串行化」保护：
+// net/http 的 Response.Body（bodyEOFSignal）在 Read 阻塞期间被并发 Close 会让
+// 读侧与关闭侧同时等待内部 eofc 握手而死锁（分片作废/终止/抢占需要关闭在途连接时，
+// 旧任务 lane 正阻塞在 Read 上就会命中）。Close 若检测到有读正在进行，先 cancel
+// 本次尝试 ctx 唤醒 Read（传输层随请求 ctx 取消而结束读取），再串行关闭底层 body，
+// 既保证及时中断慢连接，也绝不并发调用底层 Read/Close。
+type safeResponseBody struct {
+	// rc 底层响应体。
+	rc io.ReadCloser
+	// cancel 本次尝试的取消函数（取消后传输层中止读取，唤醒阻塞中的 Read）。
+	cancel context.CancelFunc
+	// mu 保护 closed / reading 标记。
+	mu sync.Mutex
+	// rm 串行化 Read 与 Close（Close 等待阻塞 Read 退出后再关闭底层 body）。
+	rm sync.Mutex
+	// closed 是否已关闭（幂等）。
+	closed bool
+	// reading 当前是否有 Read 正在底层读取。
+	reading bool
+}
+
+// newSafeResponseBody 包装响应体（cancel 可为 nil）。
+func newSafeResponseBody(rc io.ReadCloser, cancel context.CancelFunc) io.ReadCloser {
+	if rc == nil {
+		return nil
+	}
+	return &safeResponseBody{rc: rc, cancel: cancel}
+}
+
+// Read 串行读取底层响应体；已关闭时返回 http.ErrBodyReadAfterClose。
+func (b *safeResponseBody) Read(p []byte) (int, error) {
+	if b == nil || b.rc == nil {
+		return 0, io.EOF
+	}
+	b.rm.Lock()
+	defer b.rm.Unlock()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, http.ErrBodyReadAfterClose
+	}
+	b.reading = true
+	b.mu.Unlock()
+	n, err := b.rc.Read(p)
+	b.mu.Lock()
+	b.reading = false
+	b.mu.Unlock()
+	return n, err
+}
+
+// Close 幂等关闭底层响应体：有读在进行时先取消尝试 ctx 唤醒读，再串行关闭。
+func (b *safeResponseBody) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	reading := b.reading
+	b.mu.Unlock()
+	if reading && b.cancel != nil {
+		b.cancel()
+	}
+	b.rm.Lock()
+	defer b.rm.Unlock()
+	if b.rc == nil {
+		return nil
+	}
+	return b.rc.Close()
+}
+
 // newProbeResultFromResponse 从已收到响应头的 http.Response 构建探测结果：
 // 304 / 204 等无实体语义的状态排干并关闭 body（保证连接可复用），其余保持活体。
 func newProbeResultFromResponse(resp *http.Response, wd *progressWatchdog, urlStr string) *probeResult {
@@ -151,11 +225,17 @@ func newProbeResultFromResponse(resp *http.Response, wd *progressWatchdog, urlSt
 	for k, vv := range resp.Header {
 		p.header[k] = append([]string(nil), vv...)
 	}
-	p.body = resp.Body
+	var cancel context.CancelFunc
+	if wd != nil {
+		cancel = wd.cancel
+	}
+	p.body = newSafeResponseBody(resp.Body, cancel)
 	switch resp.StatusCode {
 	case http.StatusNoContent, http.StatusNotModified:
-		_, _ = io.Copy(io.Discard, resp.Body) // 无实体：排干（通常 0 字节）后关闭
-		_ = resp.Body.Close()
+		if p.body != nil {
+			_, _ = io.Copy(io.Discard, p.body) // 无实体：排干（通常 0 字节）后关闭
+			_ = p.body.Close()
+		}
 		p.body = nil
 		p.eof = true
 	}
