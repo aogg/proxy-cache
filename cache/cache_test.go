@@ -9,9 +9,16 @@ package cache
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -311,5 +318,1012 @@ func TestPartMetaRoundTripAndClean(t *testing.T) {
 	}
 	if _, err := os.Stat(c.PartMetaPath(key)); err == nil {
 		t.Error("RemovePart 后元数据应不存在")
+	}
+}
+
+// manage_test.go —— 测试缓存管理能力（cache/manage.go 与元信息目标字段扩展）：
+//   - 元信息新增目标字段（target_kind/host/target）编码/解码往返、旧格式条目（无目标字段）兼容；
+//   - 旧 PartMeta（无目标字段）仍可读取；新 PartMeta 目标字段往返；含目标字段条目不破坏回放；
+//   - ScanEntries/ScanParts 只读文件头/元信息（不读响应体），坏元信息与异常文件不 panic；
+//   - 写令牌 + 删除代际：旧令牌被拒、新令牌可写、写状态表清理、PartWriteAllowed 语义；
+//   - DeleteKey：删除条目/半截/半截元数据、字节统计、幂等、失败明细、不删 .tmp/无关文件；
+//   - 并发：删除与写入/半截写入并发（go test -race 下无竞态），半截 part/meta 保持一致。
+
+const (
+	// testTargetDigestA 测试用 sha256 摘要（64 位十六进制）。
+	testTargetDigestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// testTargetDigestB 测试用 sha256 摘要（64 位十六进制）。
+	testTargetDigestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+// newManageTestCache 创建临时目录缓存实例。
+func newManageTestCache(t *testing.T) (*Cache, string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "cache")
+	c, err := New(dir)
+	if err != nil {
+		t.Fatalf("New(dir=%q) 意外报错: %v", dir, err)
+	}
+	return c, dir
+}
+
+// writeRawLegacyFile 按旧格式（8 字节头 + 元信息 JSON + 正文）写缓存文件（用于 v1 兼容测试）。
+func writeRawLegacyFile(t *testing.T, path string, metaJSON string, body []byte) {
+	t.Helper()
+	mj := []byte(metaJSON)
+	head := make([]byte, headLen)
+	binary.BigEndian.PutUint32(head[0:4], formatMagic)
+	binary.BigEndian.PutUint32(head[4:8], uint32(len(mj)))
+	data := append(append(head, mj...), body...)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("写旧格式缓存文件 path=%q 失败: %v", path, err)
+	}
+}
+
+// TestMetaTargetFieldsRoundTrip 验证新目标字段写入后可被 Get/Open/encodeEntry 正确读回，
+// 且空目标字段不落到 JSON（omitempty，旧条目兼容），meta.Version 为新版本 2。
+func TestMetaTargetFieldsRoundTrip(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	target := "v2/adockero/proxy-cache/blobs/" + testTargetDigestA
+	key := Key("http://registry.example:5480/" + target)
+	storedAt := time.Now()
+	want := &Entry{
+		Status:     http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+		Body:       []byte("targeted-body"),
+		StoredAt:   storedAt,
+		TTL:        time.Hour,
+		TargetKind: TargetKindPath,
+		TargetHost: "registry.example:5480",
+		Target:     target,
+	}
+	if err := c.Set(key, want); err != nil {
+		t.Fatalf("Set(key=%q) 意外报错: %v", key, err)
+	}
+	got, ok := c.Get(key)
+	if !ok {
+		t.Fatalf("Get(key=%q) 未命中，期望命中", key)
+	}
+	if got.TargetKind != want.TargetKind || got.TargetHost != want.TargetHost || got.Target != want.Target {
+		t.Errorf("读回目标字段 = (%q,%q,%q), want (%q,%q,%q)",
+			got.TargetKind, got.TargetHost, got.Target,
+			want.TargetKind, want.TargetHost, want.Target)
+	}
+	if !bytes.Equal(got.Body, want.Body) {
+		t.Errorf("读回 Body = %q, want %q", got.Body, want.Body)
+	}
+	if got.TTL != want.TTL {
+		t.Errorf("读回 TTL = %v, want %v", got.TTL, want.TTL)
+	}
+
+	// 落盘元信息 JSON：Version=2、目标字段存在；空目标字段不输出 target_kind/host/target。
+	raw, rerr := os.ReadFile(c.path(key))
+	if rerr != nil {
+		t.Fatalf("ReadFile(path=%q) 失败: %v", c.path(key), rerr)
+	}
+	metaLen := binary.BigEndian.Uint32(raw[4:8])
+	var m meta
+	if err := json.Unmarshal(raw[headLen:headLen+int64(metaLen)], &m); err != nil {
+		t.Fatalf("解析落盘元信息 JSON 失败: %v", err)
+	}
+	if m.Version != 2 {
+		t.Errorf("落盘 meta.Version = %d, want 2", m.Version)
+	}
+	if m.TargetKind != TargetKindPath || m.Host != "registry.example:5480" || m.Target != target {
+		t.Errorf("落盘 meta 目标字段 = (%q,%q,%q), want (%q,%q,%q)",
+			m.TargetKind, m.Host, m.Target, TargetKindPath, "registry.example:5480", target)
+	}
+
+	// 无目标字段的条目（旧调用方构造）：encodeEntry 不应写出目标键（omitempty）。
+	plain, eerr := encodeEntry(&Entry{Status: http.StatusOK, Body: []byte("plain"), StoredAt: storedAt, TTL: time.Minute})
+	if eerr != nil {
+		t.Fatalf("encodeEntry(plain) 意外报错: %v", eerr)
+	}
+	plainMetaLen := binary.BigEndian.Uint32(plain[4:8])
+	plainJSON := string(plain[headLen : headLen+int64(plainMetaLen)])
+	for _, field := range []string{"target_kind", "host", "target"} {
+		if strings.Contains(plainJSON, `"`+field+`"`) {
+			t.Errorf("无目标字段条目元信息 JSON 不应包含 %q，实际: %s", field, plainJSON)
+		}
+	}
+	readBack, rerr2 := readEntry(bytes.NewReader(plain))
+	if rerr2 != nil {
+		t.Fatalf("readEntry(plain) 意外报错: %v", rerr2)
+	}
+	if readBack.TargetKind != "" || readBack.TargetHost != "" || readBack.Target != "" {
+		t.Errorf("无目标字段条目读回目标字段 = (%q,%q,%q), want 全空",
+			readBack.TargetKind, readBack.TargetHost, readBack.Target)
+	}
+
+	// 完整 URL 目标字段往返（encodeEntry -> readEntry）。
+	urlTarget := &Entry{
+		Status:     http.StatusOK,
+		Body:       []byte("web-body"),
+		StoredAt:   storedAt,
+		TTL:        0,
+		TargetKind: TargetKindURL,
+		TargetHost: "",
+		Target:     "https://example.com/file.yaml",
+	}
+	urlData, uerr := encodeEntry(urlTarget)
+	if uerr != nil {
+		t.Fatalf("encodeEntry(urlTarget) 意外报错: %v", uerr)
+	}
+	urlRead, urerr := readEntry(bytes.NewReader(urlData))
+	if urerr != nil {
+		t.Fatalf("readEntry(urlTarget) 意外报错: %v", urerr)
+	}
+	if urlRead.TargetKind != TargetKindURL || urlRead.TargetHost != "" ||
+		urlRead.Target != "https://example.com/file.yaml" {
+		t.Errorf("URL 目标字段读回 = (%q,%q,%q), want (%q,%q,%q)",
+			urlRead.TargetKind, urlRead.TargetHost, urlRead.Target,
+			TargetKindURL, "", "https://example.com/file.yaml")
+	}
+	if !bytes.Equal(urlRead.Body, urlTarget.Body) {
+		t.Errorf("URL 条目 Body 读回 = %q, want %q", urlRead.Body, urlTarget.Body)
+	}
+}
+
+// TestLegacyV1EntryWithoutTargetFields 验证旧 v1 缓存文件（无目标字段）仍可 Open 与回放，
+// ScanEntries 读出目标字段为空（legacy 未标记条目）且字节统计正确。
+func TestLegacyV1EntryWithoutTargetFields(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	now := time.Now().Unix()
+	key := Key("http://registry.example:5480/v2/legacy/app/manifests/latest")
+	body := []byte("legacy-body-content")
+	metaJSON := `{"version":1,"status":200,"header":{"Content-Type":["application/octet-stream"]},` +
+		`"stored_at":` + itoa(now) + `,"ttl_seconds":0}`
+	writeRawLegacyFile(t, c.path(key), metaJSON, body)
+
+	e, err := c.Open(key)
+	if err != nil {
+		t.Fatalf("Open(key=%q) 旧 v1 缓存文件应可读取，意外报错: %v", key, err)
+	}
+	gotBody, berr := e.BodyBytes()
+	_ = e.Close()
+	if berr != nil || !bytes.Equal(gotBody, body) {
+		t.Fatalf("旧 v1 条目 Body 读回 = %q (err=%v), want %q", gotBody, berr, body)
+	}
+	if e.TargetKind != "" || e.TargetHost != "" || e.Target != "" {
+		t.Errorf("旧 v1 条目目标字段 = (%q,%q,%q), want 全空",
+			e.TargetKind, e.TargetHost, e.Target)
+	}
+
+	var infos []EntryInfo
+	if serr := c.ScanEntries(func(info EntryInfo) bool {
+		infos = append(infos, info)
+		return true
+	}); serr != nil {
+		t.Fatalf("ScanEntries() 意外报错: %v", serr)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("ScanEntries 结果数 = %d, want 1", len(infos))
+	}
+	info := infos[0]
+	if info.Key != key {
+		t.Errorf("EntryInfo.Key = %q, want %q", info.Key, key)
+	}
+	if info.Size != int64(len(body)) {
+		t.Errorf("EntryInfo.Size = %d, want %d", info.Size, len(body))
+	}
+	if info.TargetKind != "" || info.Host != "" || info.Target != "" {
+		t.Errorf("旧 v1 条目 EntryInfo 目标字段 = (%q,%q,%q), want 全空",
+			info.TargetKind, info.Host, info.Target)
+	}
+	if info.TTL != 0 {
+		t.Errorf("旧 v1 永久条目 EntryInfo.TTL = %v, want 0", info.TTL)
+	}
+}
+
+// itoa 避免在测试中引入 strconv 仅用于一处拼接（复用 fmt 风格的十进制）。
+func itoa(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// TestTargetFieldsDoNotAffectReplay 验证带目标字段写入的条目正文回放、区间切片与大小不变。
+func TestTargetFieldsDoNotAffectReplay(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	body := bytes.Repeat([]byte("0123456789"), 1000) // 10KB
+	if err := c.Set(key, &Entry{
+		Status:     http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+		Body:       body,
+		StoredAt:   time.Now(),
+		TTL:        time.Hour,
+		TargetKind: TargetKindPath,
+		TargetHost: "registry.example:5480",
+		Target:     "v2/app/blobs/" + testTargetDigestA,
+	}); err != nil {
+		t.Fatalf("Set(key=%q) 意外报错: %v", key, err)
+	}
+	e, err := c.Open(key)
+	if err != nil {
+		t.Fatalf("Open(key=%q) 意外报错: %v", key, err)
+	}
+	defer e.Close()
+	if e.BodySize() != int64(len(body)) {
+		t.Errorf("BodySize() = %d, want %d", e.BodySize(), len(body))
+	}
+	src, serr := e.Section(10, 50)
+	if serr != nil {
+		t.Fatalf("Section(10,50) 意外报错: %v", serr)
+	}
+	part := make([]byte, 40)
+	if _, rerr := src.Read(part); rerr != nil {
+		t.Fatalf("Section 读取失败: %v", rerr)
+	}
+	_ = src.Close()
+	if !bytes.Equal(part, body[10:50]) {
+		t.Errorf("Section 读回 = %q, want %q", part, body[10:50])
+	}
+	all, berr := e.BodyBytes()
+	if berr != nil || !bytes.Equal(all, body) {
+		t.Fatalf("BodyBytes 回放不一致 (len=%d, err=%v), want len=%d", len(all), berr, len(body))
+	}
+}
+
+// TestPartMetaTargetFieldsAndLegacyCompat 验证新 PartMeta 目标字段往返、旧 PartMeta（无目标字段）
+// 兼容读取，以及空目标字段不落盘（omitempty）。
+func TestPartMetaTargetFieldsAndLegacyCompat(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+
+	// 新 PartMeta 带目标字段往返。
+	full := PartMeta{
+		Digest:     testTargetDigestA,
+		Size:       5,
+		SHA256:     "abc",
+		SourceHost: "https://up.example",
+		TargetKind: TargetKindPath,
+		Host:       "registry.example:5480",
+		Target:     "v2/app/blobs/" + testTargetDigestA,
+		UpdatedAt:  time.Unix(1700000000, 0).Unix(),
+	}
+	if err := c.WritePartMeta(key, full); err != nil {
+		t.Fatalf("WritePartMeta(key=%q) 意外报错: %v", key, err)
+	}
+	got, err := c.ReadPartMeta(key)
+	if err != nil {
+		t.Fatalf("ReadPartMeta(key=%q) 意外报错: %v", key, err)
+	}
+	if got.Version != PartMetaVersion {
+		t.Errorf("PartMeta.Version = %d, want %d", got.Version, PartMetaVersion)
+	}
+	if got.TargetKind != full.TargetKind || got.Host != full.Host || got.Target != full.Target {
+		t.Errorf("PartMeta 目标字段读回 = (%q,%q,%q), want (%q,%q,%q)",
+			got.TargetKind, got.Host, got.Target, full.TargetKind, full.Host, full.Target)
+	}
+
+	// 空目标字段不写入 JSON（旧形态兼容）。
+	keyPlain := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestB)
+	if err := c.WritePartMeta(keyPlain, PartMeta{Digest: testTargetDigestB, Size: 1, SHA256: "def"}); err != nil {
+		t.Fatalf("WritePartMeta(keyPlain=%q) 意外报错: %v", keyPlain, err)
+	}
+	raw, rerr := os.ReadFile(c.PartMetaPath(keyPlain))
+	if rerr != nil {
+		t.Fatalf("ReadFile(path=%q) 失败: %v", c.PartMetaPath(keyPlain), rerr)
+	}
+	for _, field := range []string{"target_kind", "host", "target"} {
+		if strings.Contains(string(raw), `"`+field+`"`) {
+			t.Errorf("空目标字段 PartMeta JSON 不应包含 %q，实际: %s", field, string(raw))
+		}
+	}
+
+	// 旧 PartMeta（手写 JSON，无目标字段，版本 2）：可读取，目标字段为空。
+	legacyKey := Key("http://registry.example:5480/v2/legacy/blobs/" + testTargetDigestA)
+	legacyJSON := `{"version":2,"key":"` + legacyKey + `","digest":"` + testTargetDigestA +
+		`","size":5,"sha256":"abc","source_host":"https://old.example"}`
+	if werr := os.WriteFile(c.PartMetaPath(legacyKey), []byte(legacyJSON), 0o644); werr != nil {
+		t.Fatalf("写旧 PartMeta 文件失败: %v", werr)
+	}
+	oldMeta, oerr := c.ReadPartMeta(legacyKey)
+	if oerr != nil {
+		t.Fatalf("ReadPartMeta(legacyKey=%q) 旧元数据应可读取，意外报错: %v", legacyKey, oerr)
+	}
+	if oldMeta.Version != PartMetaVersion || oldMeta.Key != legacyKey || oldMeta.Digest != testTargetDigestA ||
+		oldMeta.Size != 5 || oldMeta.SHA256 != "abc" {
+		t.Errorf("旧 PartMeta 字段读回 = %+v, want version=%d key=%q digest=%q size=5 sha256=abc",
+			oldMeta, PartMetaVersion, legacyKey, testTargetDigestA)
+	}
+	if oldMeta.TargetKind != "" || oldMeta.Host != "" || oldMeta.Target != "" {
+		t.Errorf("旧 PartMeta 目标字段 = (%q,%q,%q), want 全空",
+			oldMeta.TargetKind, oldMeta.Host, oldMeta.Target)
+	}
+}
+
+// TestScanEntriesReadsOnlyMetaNotBody 验证扫描大正文条目只读文件头与元信息：
+// 32MB 稀疏正文文件的 ScanEntries 统计正确、回调信息正确，且总分配内存远小于正文体积。
+func TestScanEntriesReadsOnlyMetaNotBody(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	target := "v2/app/blobs/" + testTargetDigestA
+	metaJSON := `{"version":2,"status":200,"header":{"Content-Type":["application/octet-stream"]},` +
+		`"stored_at":` + itoa(time.Now().Unix()) + `,"ttl_seconds":3600,` +
+		`"target_kind":"path","host":"registry.example:5480","target":"` + target + `"}`
+	const bodySize = 32 << 20 // 32MB 稀疏正文
+	mj := []byte(metaJSON)
+	head := make([]byte, headLen)
+	binary.BigEndian.PutUint32(head[0:4], formatMagic)
+	binary.BigEndian.PutUint32(head[4:8], uint32(len(mj)))
+	path := c.path(key)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create(path=%q) 失败: %v", path, err)
+	}
+	if _, werr := f.Write(append(head, mj...)); werr != nil {
+		_ = f.Close()
+		t.Fatalf("写文件头与元信息失败: %v", werr)
+	}
+	bodyOff := int64(headLen + len(mj))
+	if terr := f.Truncate(bodyOff + bodySize); terr != nil {
+		_ = f.Close()
+		t.Fatalf("Truncate 稀疏正文失败: %v", terr)
+	}
+	if cerr := f.Close(); cerr != nil {
+		t.Fatalf("Close(path=%q) 失败: %v", path, cerr)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var infos []EntryInfo
+	if serr := c.ScanEntries(func(info EntryInfo) bool {
+		infos = append(infos, info)
+		return true
+	}); serr != nil {
+		t.Fatalf("ScanEntries() 意外报错: %v", serr)
+	}
+	runtime.ReadMemStats(&after)
+	if len(infos) != 1 {
+		t.Fatalf("ScanEntries 结果数 = %d, want 1", len(infos))
+	}
+	info := infos[0]
+	if info.Size != bodySize {
+		t.Errorf("EntryInfo.Size = %d, want %d（只按文件大小计算正文长度，不读正文）", info.Size, bodySize)
+	}
+	if info.TargetKind != TargetKindPath || info.Host != "registry.example:5480" || info.Target != target {
+		t.Errorf("EntryInfo 目标字段 = (%q,%q,%q), want (%q,%q,%q)",
+			info.TargetKind, info.Host, info.Target, TargetKindPath, "registry.example:5480", target)
+	}
+	if info.TTL != time.Hour {
+		t.Errorf("EntryInfo.TTL = %v, want %v", info.TTL, time.Hour)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated >= bodySize/4 {
+		t.Errorf("ScanEntries 分配内存 = %d 字节，超过正文体积的 1/4（%d）：疑似读取了响应体正文",
+			allocated, bodySize/4)
+	}
+}
+
+// TestScanEntriesSkipsBadFilesAndEarlyStop 验证：
+//   - 目录、.tmp/.part/.partmeta 前缀文件、子目录内条目均被跳过；
+//   - 损坏魔数 / 截断 / 元信息长度异常 / 非法 JSON / 普通文本 / 断链符号链接不会 panic，被跳过；
+//   - 回调返回 false 时提前终止并返回 nil。
+func TestScanEntriesSkipsBadFilesAndEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir)
+	if err != nil {
+		t.Fatalf("New(dir=%q) 意外报错: %v", dir, err)
+	}
+	goodKey := Key("http://registry.example:5480/v2/good/manifests/" + testTargetDigestA)
+	if serr := c.Set(goodKey, &Entry{
+		Status:     http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       []byte("good"),
+		StoredAt:   time.Now(),
+		TTL:        time.Hour,
+		TargetKind: TargetKindPath,
+		TargetHost: "registry.example:5480",
+		Target:     "v2/good/manifests/" + testTargetDigestA,
+	}); serr != nil {
+		t.Fatalf("Set(goodKey=%q) 意外报错: %v", goodKey, serr)
+	}
+	// 损坏文件：魔数错误
+	if werr := os.WriteFile(filepath.Join(dir, strings.Repeat("1", 64)), []byte("garbage"), 0o644); werr != nil {
+		t.Fatalf("写坏魔数文件失败: %v", werr)
+	}
+	// 损坏文件：只有文件头（元信息短读）
+	shortHead := make([]byte, headLen)
+	binary.BigEndian.PutUint32(shortHead[0:4], formatMagic)
+	binary.BigEndian.PutUint32(shortHead[4:8], 100)
+	if werr := os.WriteFile(filepath.Join(dir, strings.Repeat("2", 64)), shortHead, 0o644); werr != nil {
+		t.Fatalf("写短元信息文件失败: %v", werr)
+	}
+	// 损坏文件：元信息长度 0
+	zeroLen := make([]byte, headLen)
+	binary.BigEndian.PutUint32(zeroLen[0:4], formatMagic)
+	binary.BigEndian.PutUint32(zeroLen[4:8], 0)
+	if werr := os.WriteFile(filepath.Join(dir, strings.Repeat("3", 64)), zeroLen, 0o644); werr != nil {
+		t.Fatalf("写零长度元信息文件失败: %v", werr)
+	}
+	// 损坏文件：元信息长度超过上限
+	hugeLen := make([]byte, headLen)
+	binary.BigEndian.PutUint32(hugeLen[0:4], formatMagic)
+	binary.BigEndian.PutUint32(hugeLen[4:8], metaMaxLen+1)
+	if werr := os.WriteFile(filepath.Join(dir, strings.Repeat("4", 64)), hugeLen, 0o644); werr != nil {
+		t.Fatalf("写超限元信息长度文件失败: %v", werr)
+	}
+	// 损坏文件：元信息 JSON 非法
+	badJSON := []byte(`{not-json`)
+	headBad := make([]byte, headLen)
+	binary.BigEndian.PutUint32(headBad[0:4], formatMagic)
+	binary.BigEndian.PutUint32(headBad[4:8], uint32(len(badJSON)))
+	if werr := os.WriteFile(filepath.Join(dir, strings.Repeat("5", 64)), append(headBad, badJSON...), 0o644); werr != nil {
+		t.Fatalf("写非法 JSON 元信息文件失败: %v", werr)
+	}
+	// 普通非缓存文件
+	if werr := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not a cache file"), 0o644); werr != nil {
+		t.Fatalf("写普通文本文件失败: %v", werr)
+	}
+	// 特殊前缀文件与子目录
+	if werr := os.WriteFile(filepath.Join(dir, ".tmp-abc"), []byte("tmp"), 0o644); werr != nil {
+		t.Fatalf("写 .tmp 文件失败: %v", werr)
+	}
+	if werr := os.WriteFile(filepath.Join(dir, ".part-abc"), []byte("part"), 0o644); werr != nil {
+		t.Fatalf("写 .part 文件失败: %v", werr)
+	}
+	if werr := os.WriteFile(filepath.Join(dir, ".partmeta-abc"), []byte("meta"), 0o644); werr != nil {
+		t.Fatalf("写 .partmeta 文件失败: %v", werr)
+	}
+	subDir := filepath.Join(dir, "sub")
+	if merr := os.MkdirAll(subDir, 0o755); merr != nil {
+		t.Fatalf("创建子目录失败: %v", merr)
+	}
+	if werr := os.WriteFile(filepath.Join(subDir, strings.Repeat("6", 64)), []byte("x"), 0o644); werr != nil {
+		t.Fatalf("写子目录文件失败: %v", werr)
+	}
+	// 断链符号链接（打开失败处理路径）
+	if lerr := os.Symlink(filepath.Join(dir, "nonexistent-target"), filepath.Join(dir, strings.Repeat("7", 64))); lerr != nil {
+		t.Fatalf("创建断链符号链接失败: %v", lerr)
+	}
+
+	var infos []EntryInfo
+	if serr := c.ScanEntries(func(info EntryInfo) bool {
+		infos = append(infos, info)
+		return true
+	}); serr != nil {
+		t.Fatalf("ScanEntries() 含损坏文件时不应返回错误，实际: %v", serr)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("ScanEntries 结果数 = %d, want 1（仅合法条目），实际 keys=%v", len(infos), entryInfoKeys(infos))
+	}
+	if infos[0].Key != goodKey {
+		t.Errorf("ScanEntries 结果 Key = %q, want %q", infos[0].Key, goodKey)
+	}
+
+	// 回调返回 false 提前终止：返回 nil 且只回调一次。
+	calls := 0
+	if serr := c.ScanEntries(func(info EntryInfo) bool {
+		calls++
+		return false
+	}); serr != nil {
+		t.Errorf("ScanEntries(提前终止) 返回错误: %v", serr)
+	}
+	if calls != 1 {
+		t.Errorf("ScanEntries 提前终止回调次数 = %d, want 1", calls)
+	}
+}
+
+// entryInfoKeys 提取扫描结果 key 列表（断言失败时展示用）。
+func entryInfoKeys(infos []EntryInfo) []string {
+	keys := make([]string, 0, len(infos))
+	for _, info := range infos {
+		keys = append(keys, info.Key)
+	}
+	return keys
+}
+
+// TestScanPartsMergesPartAndMeta 验证 ScanParts 按 key 合并 .part- 与 .partmeta-：
+// 有正文+元数据、仅正文无元数据、仅元数据、正文+损坏元数据四类都能枚举，大小与元数据正确，
+// 顺序按 key 字典序稳定；.tmp 与目录被忽略。
+func TestScanPartsMergesPartAndMeta(t *testing.T) {
+	c, dir := newManageTestCache(t)
+
+	keyA := strings.Repeat("a", 64)
+	keyB := strings.Repeat("b", 64)
+	keyC := strings.Repeat("c", 64)
+	keyD := strings.Repeat("d", 64)
+	if werr := os.WriteFile(c.PartPath(keyA), []byte("12345"), 0o644); werr != nil {
+		t.Fatalf("写 keyA 半截失败: %v", werr)
+	}
+	metaA := PartMeta{
+		Digest:     testTargetDigestA,
+		Size:       5,
+		SHA256:     "abc",
+		TargetKind: TargetKindPath,
+		Host:       "registry.example:5480",
+		Target:     "v2/app/blobs/" + testTargetDigestA,
+		UpdatedAt:  1700000000,
+	}
+	if merr := c.WritePartMeta(keyA, metaA); merr != nil {
+		t.Fatalf("WritePartMeta(keyA) 失败: %v", merr)
+	}
+	if werr := os.WriteFile(c.PartPath(keyB), []byte("abc"), 0o644); werr != nil {
+		t.Fatalf("写 keyB 半截失败: %v", werr)
+	}
+	if merr := c.WritePartMeta(keyC, PartMeta{Size: 0, SHA256: "def"}); merr != nil {
+		t.Fatalf("WritePartMeta(keyC) 失败: %v", merr)
+	}
+	if werr := os.WriteFile(c.PartPath(keyD), []byte("xy"), 0o644); werr != nil {
+		t.Fatalf("写 keyD 半截失败: %v", werr)
+	}
+	if werr := os.WriteFile(c.PartMetaPath(keyD), []byte("bad-json"), 0o644); werr != nil {
+		t.Fatalf("写 keyD 损坏元数据失败: %v", werr)
+	}
+	// 干扰文件：.tmp 与子目录
+	if werr := os.WriteFile(filepath.Join(dir, ".tmp-x"), []byte("tmp"), 0o644); werr != nil {
+		t.Fatalf("写 .tmp 干扰文件失败: %v", werr)
+	}
+	if merr := os.MkdirAll(filepath.Join(dir, ".partmeta-"+strings.Repeat("e", 64)), 0o755); merr != nil {
+		t.Fatalf("创建目录干扰项失败: %v", merr)
+	}
+
+	var parts []PartInfo
+	if serr := c.ScanParts(func(p PartInfo) bool {
+		parts = append(parts, p)
+		return true
+	}); serr != nil {
+		t.Fatalf("ScanParts() 意外报错: %v", serr)
+	}
+	if len(parts) != 4 {
+		t.Fatalf("ScanParts 结果数 = %d, want 4，实际 keys=%v", len(parts), partInfoKeys(parts))
+	}
+	wantOrder := []string{keyA, keyB, keyC, keyD}
+	for i, key := range wantOrder {
+		if parts[i].Key != key {
+			t.Errorf("ScanParts[%d].Key = %q, want %q（按 key 字典序）", i, parts[i].Key, key)
+		}
+	}
+	// keyA：正文+元数据齐全，目标字段可读
+	if !parts[0].HasPart || !parts[0].HasMeta || parts[0].PartSize != 5 {
+		t.Errorf("keyA PartInfo = {HasPart:%v HasMeta:%v PartSize:%d}, want {true true 5}",
+			parts[0].HasPart, parts[0].HasMeta, parts[0].PartSize)
+	}
+	if parts[0].MetaErr != nil {
+		t.Errorf("keyA MetaErr = %v, want nil", parts[0].MetaErr)
+	}
+	if parts[0].Meta.TargetKind != TargetKindPath || parts[0].Meta.Host != "registry.example:5480" ||
+		parts[0].Meta.Target != metaA.Target {
+		t.Errorf("keyA Meta 目标字段 = (%q,%q,%q), want (%q,%q,%q)",
+			parts[0].Meta.TargetKind, parts[0].Meta.Host, parts[0].Meta.Target,
+			TargetKindPath, "registry.example:5480", metaA.Target)
+	}
+	// keyB：仅正文无元数据
+	if !parts[1].HasPart || parts[1].HasMeta || parts[1].PartSize != 3 {
+		t.Errorf("keyB PartInfo = {HasPart:%v HasMeta:%v PartSize:%d}, want {true false 3}",
+			parts[1].HasPart, parts[1].HasMeta, parts[1].PartSize)
+	}
+	if parts[1].MetaErr == nil || !errors.Is(parts[1].MetaErr, os.ErrNotExist) {
+		t.Errorf("keyB MetaErr = %v, want fs.ErrNotExist", parts[1].MetaErr)
+	}
+	// keyC：仅元数据
+	if parts[2].HasPart || !parts[2].HasMeta || parts[2].PartSize != 0 {
+		t.Errorf("keyC PartInfo = {HasPart:%v HasMeta:%v PartSize:%d}, want {false true 0}",
+			parts[2].HasPart, parts[2].HasMeta, parts[2].PartSize)
+	}
+	if parts[2].MetaErr != nil {
+		t.Errorf("keyC MetaErr = %v, want nil", parts[2].MetaErr)
+	}
+	// keyD：正文+损坏元数据
+	if !parts[3].HasPart || !parts[3].HasMeta || parts[3].PartSize != 2 {
+		t.Errorf("keyD PartInfo = {HasPart:%v HasMeta:%v PartSize:%d}, want {true true 2}",
+			parts[3].HasPart, parts[3].HasMeta, parts[3].PartSize)
+	}
+	if parts[3].MetaErr == nil {
+		t.Error("keyD MetaErr = nil, want 非 nil（损坏元数据）")
+	}
+
+	// 回调返回 false 提前终止
+	calls := 0
+	if serr := c.ScanParts(func(p PartInfo) bool {
+		calls++
+		return false
+	}); serr != nil {
+		t.Errorf("ScanParts(提前终止) 返回错误: %v", serr)
+	}
+	if calls != 1 {
+		t.Errorf("ScanParts 提前终止回调次数 = %d, want 1", calls)
+	}
+}
+
+// partInfoKeys 提取半截扫描结果 key 列表（断言失败时展示用）。
+func partInfoKeys(parts []PartInfo) []string {
+	keys := make([]string, 0, len(parts))
+	for _, p := range parts {
+		keys = append(keys, p.Key)
+	}
+	return keys
+}
+
+// TestWriteTicketGenerationsAndStateCleanup 验证写令牌与删除代际的核心语义：
+//   - BeginWrite/End 的 active 计数与写状态表清理（归零删除表项，End 幂等）；
+//   - DeleteKey 推进代际使旧令牌 Valid/PartWriteAllowed 变 false；
+//   - SetWithTicket 旧令牌被拒（ErrWriteStale，不落盘），新令牌可写；
+//   - 跨 Cache 令牌被拒、nil 令牌退回 Set 语义、PartWriteAllowed(nil) 为 true。
+func TestWriteTicketGenerationsAndStateCleanup(t *testing.T) {
+	c, _ := newManageTestCache(t)
+
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	t1 := c.BeginWrite(key)
+	c.stateMu.Lock()
+	st, exists := c.writeStates[key]
+	active := -1
+	if exists && st != nil {
+		active = st.active
+	}
+	c.stateMu.Unlock()
+	if !exists || active != 1 {
+		t.Errorf("BeginWrite 后 writeStates[key] 存在=%v active=%d, want true 1", exists, active)
+	}
+	if !t1.Valid() {
+		t.Error("新领取的写令牌 Valid() = false, want true")
+	}
+	if !c.PartWriteAllowed(t1) {
+		t.Error("新领取的写令牌 PartWriteAllowed() = false, want true")
+	}
+	t2 := c.BeginWrite(key)
+	c.stateMu.Lock()
+	active2 := c.writeStates[key].active
+	c.stateMu.Unlock()
+	if active2 != 2 {
+		t.Errorf("两次 BeginWrite 后 active = %d, want 2", active2)
+	}
+	t1.End()
+	t1.End() // 幂等，不能重复减 active
+	c.stateMu.Lock()
+	st2 := c.writeStates[key]
+	activeAfter := -1
+	if st2 != nil {
+		activeAfter = st2.active
+	}
+	c.stateMu.Unlock()
+	if activeAfter != 1 {
+		t.Errorf("t1.End() 两次后 active = %d, want 1（End 幂等）", activeAfter)
+	}
+	if t1.Valid() {
+		t.Error("End 后 t1.Valid() = true, want false（已释放）")
+	}
+
+	// 删除推进代际：t2 失效；删除后状态仍存在（active>0），gen=1。
+	c.DeleteKey(key)
+	if t2.Valid() {
+		t.Error("DeleteKey 后旧令牌 t2.Valid() = true, want false（代际已变化）")
+	}
+	if c.PartWriteAllowed(t2) {
+		t.Error("DeleteKey 后旧令牌 PartWriteAllowed() = true, want false")
+	}
+	c.stateMu.Lock()
+	stAfterDelete := c.writeStates[key]
+	genAfterDelete := -1
+	if stAfterDelete != nil {
+		genAfterDelete = int(stAfterDelete.gen)
+	}
+	c.stateMu.Unlock()
+	if genAfterDelete != 1 {
+		t.Errorf("DeleteKey 后 writeStates[key].gen = %d, want 1", genAfterDelete)
+	}
+	t2.End()
+	c.stateMu.Lock()
+	_, stillThere := c.writeStates[key]
+	stateCount := len(c.writeStates)
+	c.stateMu.Unlock()
+	if stillThere || stateCount != 0 {
+		t.Errorf("所有令牌 End 后 writeStates 仍有残留：stillThere=%v len=%d, want false 0",
+			stillThere, stateCount)
+	}
+
+	// 旧令牌写入被拒且不产生缓存文件。
+	if err := c.SetWithTicket(key, t2, &Entry{Status: http.StatusOK, Body: []byte("stale"), StoredAt: time.Now()}); !errors.Is(err, ErrWriteStale) {
+		t.Errorf("SetWithTicket(旧令牌) err = %v, want ErrWriteStale", err)
+	}
+	if _, serr := os.Stat(c.path(key)); !errors.Is(serr, os.ErrNotExist) {
+		t.Errorf("旧令牌写入不应产生缓存文件，Stat err = %v, want NotExist", serr)
+	}
+
+	// 新请求领取新令牌后可正常写入。
+	t3 := c.BeginWrite(key)
+	if err := c.SetWithTicket(key, t3, &Entry{
+		Status: http.StatusOK, Body: []byte("fresh"), StoredAt: time.Now(), TTL: time.Hour,
+		TargetKind: TargetKindPath, TargetHost: "registry.example:5480", Target: "v2/app/blobs/" + testTargetDigestA,
+	}); err != nil {
+		t.Fatalf("SetWithTicket(新令牌) 意外报错: %v", err)
+	}
+	t3.End()
+	got, ok := c.Get(key)
+	if !ok || string(got.Body) != "fresh" {
+		t.Fatalf("新令牌写入后 Get = (%v, body=%q), want (true, fresh)", ok, got.Body)
+	}
+
+	// 删除与旧令牌：删除后 PartWriteAllowed(t) 为 false；nil 令牌兼容旧行为。
+	t4 := c.BeginWrite(key)
+	c.DeleteKey(key)
+	if c.PartWriteAllowed(t4) {
+		t.Error("删除后 PartWriteAllowed(t4) = true, want false")
+	}
+	t4.End()
+	if !c.PartWriteAllowed(nil) {
+		t.Error("PartWriteAllowed(nil) = false, want true（nil 令牌兼容旧行为）")
+	}
+
+	// 跨 Cache 令牌被拒。
+	c2, _ := newManageTestCache(t)
+	foreign := c2.BeginWrite(key)
+	defer foreign.End()
+	if err := c.SetWithTicket(key, foreign, &Entry{Status: http.StatusOK, Body: []byte("foreign"), StoredAt: time.Now()}); !errors.Is(err, ErrWriteStale) {
+		t.Errorf("SetWithTicket(跨缓存令牌) err = %v, want ErrWriteStale", err)
+	}
+	if c.PartWriteAllowed(foreign) {
+		t.Error("PartWriteAllowed(其他 Cache 的令牌) = true, want false")
+	}
+
+	// nil 令牌：SetWithTicket 退回 Set 语义正常写入。
+	if err := c.SetWithTicket(key, nil, &Entry{Status: http.StatusOK, Body: []byte("nil-ticket"), StoredAt: time.Now(), TTL: time.Hour}); err != nil {
+		t.Fatalf("SetWithTicket(nil 令牌) 意外报错: %v", err)
+	}
+	if got2, ok2 := c.Get(key); !ok2 || string(got2.Body) != "nil-ticket" {
+		t.Errorf("nil 令牌写入后 Get = (%v, body=%q), want (true, nil-ticket)", ok2, got2.Body)
+	}
+
+	// 没有在途写入时 DeleteKey 不向状态表新增表项。
+	emptyKey := Key("http://registry.example:5480/v2/empty/blobs/" + testTargetDigestB)
+	c.DeleteKey(emptyKey)
+	c.stateMu.Lock()
+	_, added := c.writeStates[emptyKey]
+	c.stateMu.Unlock()
+	if added {
+		t.Error("无在途写入时 DeleteKey 不应向 writeStates 添加表项")
+	}
+}
+
+// TestDeleteKeyOutcomeAndIdempotent 验证单 key 删除结果统计、幂等性与不误删：
+// 删除条目 + .part + .partmeta、字节 = 正文 + 半截正文、第二次删除计数全 0；
+// 不删除 .tmp-*、其他 key 的半截、无关文件。
+func TestDeleteKeyOutcomeAndIdempotent(t *testing.T) {
+	c, dir := newManageTestCache(t)
+
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	entryBody := []byte("entry-body-10") // 13 字节
+	if err := c.Set(key, &Entry{Status: http.StatusOK, Body: entryBody, StoredAt: time.Now(), TTL: time.Hour}); err != nil {
+		t.Fatalf("Set(key=%q) 失败: %v", key, err)
+	}
+	partBytes := []byte("12345")
+	if werr := os.WriteFile(c.PartPath(key), partBytes, 0o644); werr != nil {
+		t.Fatalf("写半截失败: %v", werr)
+	}
+	if merr := c.WritePartMeta(key, PartMeta{Digest: testTargetDigestA, Size: int64(len(partBytes)), SHA256: "abc"}); merr != nil {
+		t.Fatalf("WritePartMeta(key) 失败: %v", merr)
+	}
+	// 干扰项：.tmp 文件、其他 key 的半截与条目、无关文件。
+	tmpFile := filepath.Join(dir, ".tmp-keep")
+	if werr := os.WriteFile(tmpFile, []byte("tmp"), 0o644); werr != nil {
+		t.Fatalf("写 .tmp 文件失败: %v", werr)
+	}
+	otherKey := Key("http://registry.example:5480/v2/other/blobs/" + testTargetDigestB)
+	if werr := os.WriteFile(c.PartPath(otherKey), []byte("other-part"), 0o644); werr != nil {
+		t.Fatalf("写其他 key 半截失败: %v", werr)
+	}
+	if oerr := c.Set(otherKey, &Entry{Status: http.StatusOK, Body: []byte("other"), StoredAt: time.Now(), TTL: time.Hour}); oerr != nil {
+		t.Fatalf("Set(otherKey) 失败: %v", oerr)
+	}
+	unrelated := filepath.Join(dir, "notes.txt")
+	if werr := os.WriteFile(unrelated, []byte("notes"), 0o644); werr != nil {
+		t.Fatalf("写无关文件失败: %v", werr)
+	}
+
+	out := c.DeleteKey(key)
+	if !out.EntryDeleted || !out.PartDeleted || !out.PartMetaDeleted {
+		t.Errorf("DeleteKey(%q) 删除标记 = {Entry:%v Part:%v PartMeta:%v}, want {true true true}",
+			key, out.EntryDeleted, out.PartDeleted, out.PartMetaDeleted)
+	}
+	wantBytes := int64(len(entryBody) + len(partBytes))
+	if out.Bytes != wantBytes {
+		t.Errorf("DeleteKey(%q).Bytes = %d, want %d（正文 %d + 半截 %d）",
+			key, out.Bytes, wantBytes, len(entryBody), len(partBytes))
+	}
+	if out.Err != nil {
+		t.Errorf("DeleteKey(%q).Err = %v, want nil", key, out.Err)
+	}
+	for _, path := range []string{c.path(key), c.PartPath(key), c.PartMetaPath(key)} {
+		if _, serr := os.Stat(path); !errors.Is(serr, os.ErrNotExist) {
+			t.Errorf("删除后 path=%q Stat err = %v, want NotExist", path, serr)
+		}
+	}
+	for _, path := range []string{tmpFile, c.PartPath(otherKey), c.path(otherKey), unrelated} {
+		if _, serr := os.Stat(path); serr != nil {
+			t.Errorf("DeleteKey 不应删除无关文件 path=%q，Stat err = %v", path, serr)
+		}
+	}
+
+	// 幂等：第二次删除返回成功且计数全 0。
+	second := c.DeleteKey(key)
+	if second.EntryDeleted || second.PartDeleted || second.PartMetaDeleted || second.Bytes != 0 || second.Err != nil {
+		t.Errorf("第二次 DeleteKey(%q) = %+v, want 全部 false/0/nil（幂等）", key, second)
+	}
+	// 不存在的 key 静默成功。
+	missing := c.DeleteKey(strings.Repeat("f", 64))
+	if missing.EntryDeleted || missing.PartDeleted || missing.PartMetaDeleted || missing.Bytes != 0 || missing.Err != nil {
+		t.Errorf("DeleteKey(不存在 key) = %+v, want 全部 false/0/nil", missing)
+	}
+
+	// 仅条目无半截：EntryDeleted=true，Part/PartMeta=false，Bytes=正文大小。
+	onlyKey := Key("http://registry.example:5480/v2/only/manifests/" + testTargetDigestA)
+	onlyBody := []byte("only-entry-body")
+	if oerr := c.Set(onlyKey, &Entry{Status: http.StatusOK, Body: onlyBody, StoredAt: time.Now(), TTL: time.Hour}); oerr != nil {
+		t.Fatalf("Set(onlyKey) 失败: %v", oerr)
+	}
+	onlyOut := c.DeleteKey(onlyKey)
+	if !onlyOut.EntryDeleted || onlyOut.PartDeleted || onlyOut.PartMetaDeleted || onlyOut.Bytes != int64(len(onlyBody)) || onlyOut.Err != nil {
+		t.Errorf("DeleteKey(onlyKey) = %+v, want EntryDeleted=true Part=false PartMeta=false Bytes=%d Err=nil",
+			onlyOut, len(onlyBody))
+	}
+}
+
+// TestDeleteKeyFailureReported 验证删除失败会进入 Err（不 panic），且不存在的产物不算失败：
+// 把正式条目路径与半截路径构造成「非空目录」使 os.Remove 失败，同时 partmeta 仍被正常删除。
+func TestDeleteKeyFailureReported(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	key := strings.Repeat("9", 64)
+	// 正式条目路径做成非空目录 → os.Remove 失败。
+	entryDir := c.path(key)
+	if merr := os.MkdirAll(entryDir, 0o755); merr != nil {
+		t.Fatalf("MkdirAll(entryDir=%q) 失败: %v", entryDir, merr)
+	}
+	if werr := os.WriteFile(filepath.Join(entryDir, "inner"), []byte("x"), 0o644); werr != nil {
+		t.Fatalf("写条目目录内文件失败: %v", werr)
+	}
+	// 半截路径做成非空目录 → os.Remove 失败。
+	partDir := c.PartPath(key)
+	if merr := os.MkdirAll(partDir, 0o755); merr != nil {
+		t.Fatalf("MkdirAll(partDir=%q) 失败: %v", partDir, merr)
+	}
+	if werr := os.WriteFile(filepath.Join(partDir, "inner"), []byte("y"), 0o644); werr != nil {
+		t.Fatalf("写半截目录内文件失败: %v", werr)
+	}
+	// 半截元数据做成普通文件 → 应仍被删除。
+	if merr := c.WritePartMeta(key, PartMeta{Size: 1, SHA256: "abc"}); merr != nil {
+		t.Fatalf("WritePartMeta(key) 失败: %v", merr)
+	}
+
+	out := c.DeleteKey(key)
+	if out.EntryDeleted {
+		t.Error("条目删除失败时 EntryDeleted = true, want false")
+	}
+	if out.PartDeleted {
+		t.Error("半截删除失败时 PartDeleted = true, want false")
+	}
+	if !out.PartMetaDeleted {
+		t.Error("半截元数据独立删除成功时 PartMetaDeleted = false, want true")
+	}
+	if out.Err == nil {
+		t.Fatal("DeleteKey 含失败项时 Err = nil, want 非 nil")
+	}
+	errMsg := out.Err.Error()
+	if !strings.Contains(errMsg, "删除缓存条目") || !strings.Contains(errMsg, "删除半截文件") {
+		t.Errorf("DeleteKey 错误明细 = %q, 期望同时包含条目与半截删除失败信息", errMsg)
+	}
+	if _, serr := os.Stat(c.PartMetaPath(key)); !errors.Is(serr, os.ErrNotExist) {
+		t.Errorf("半截元数据应已被删除，Stat err = %v, want NotExist", serr)
+	}
+
+	// 同目录其他正常 key 仍可成功删除（失败不相互影响）。
+	goodKey := strings.Repeat("8", 64)
+	if err := c.Set(goodKey, &Entry{Status: http.StatusOK, Body: []byte("good"), StoredAt: time.Now(), TTL: time.Hour}); err != nil {
+		t.Fatalf("Set(goodKey) 失败: %v", err)
+	}
+	goodOut := c.DeleteKey(goodKey)
+	if !goodOut.EntryDeleted || goodOut.Err != nil {
+		t.Errorf("DeleteKey(goodKey) = %+v, want EntryDeleted=true Err=nil", goodOut)
+	}
+}
+
+// TestDeleteKeyConcurrentWithWriteAndPart 验证并发场景（-race）：
+//   - 多 goroutine 同时 SetWithTicket/BeginWrite/DeleteKey 同一 key 不竞态、不 panic；
+//   - 并发删除与半截写入（持 PartLock 同时写 .part 与 .partmeta）串行化后两者始终一致
+//     （要么都存在、要么都不存在，绝不残留孤立 partmeta 或孤立 part）；
+//   - 全部结束后写状态表清理干净。
+func TestDeleteKeyConcurrentWithWriteAndPart(t *testing.T) {
+	c, _ := newManageTestCache(t)
+
+	// ① SetWithTicket 与 DeleteKey 并发（跨 goroutine 每轮循环）。
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	const loops = 30
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < loops; i++ {
+				switch id % 2 {
+				case 0:
+					tk := c.BeginWrite(key)
+					_ = c.SetWithTicket(key, tk, &Entry{
+						Status: http.StatusOK, Body: []byte("concurrent"), StoredAt: time.Now(), TTL: time.Hour,
+						TargetKind: TargetKindPath, TargetHost: "registry.example:5480",
+						Target: "v2/app/blobs/" + testTargetDigestA,
+					})
+					_ = c.PartWriteAllowed(tk)
+					tk.End()
+				default:
+					c.DeleteKey(key)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	// 若仍存在条目，必须是完整可读的有效条目（不出现半截正式文件）。
+	if _, serr := os.Stat(c.path(key)); serr == nil {
+		e, oerr := c.Open(key)
+		if oerr != nil {
+			t.Fatalf("并发写删后若条目存在应可 Open，实际 err=%v", oerr)
+		}
+		_ = e.Close()
+	}
+
+	// ② 删除与半截写入并发：写侧持 PartLock 写 part + partmeta；删除持 PartLock 删两者。
+	const rounds = 40
+	for r := 0; r < rounds; r++ {
+		pKey := fmt.Sprintf("%064x", r) // 每轮唯一 key
+		var pw sync.WaitGroup
+		pw.Add(2)
+		go func() {
+			defer pw.Done()
+			mu := c.PartLock(pKey)
+			mu.Lock()
+			defer mu.Unlock()
+			if werr := os.WriteFile(c.PartPath(pKey), []byte("part"), 0o644); werr != nil {
+				t.Errorf("并发写半截失败 pKey=%q: %v", pKey, werr)
+				return
+			}
+			if merr := c.WritePartMeta(pKey, PartMeta{Size: 4, SHA256: "abc"}); merr != nil {
+				t.Errorf("并发写半截元数据失败 pKey=%q: %v", pKey, merr)
+			}
+		}()
+		go func() {
+			defer pw.Done()
+			c.DeleteKey(pKey)
+		}()
+		pw.Wait()
+		_, partErr := os.Stat(c.PartPath(pKey))
+		_, metaErr := os.Stat(c.PartMetaPath(pKey))
+		hasPart := partErr == nil
+		hasMeta := metaErr == nil
+		if hasPart != hasMeta {
+			t.Fatalf("并发删除与半截写入后 part/meta 不一致：hasPart=%v hasMeta=%v (pKey=%q)",
+				hasPart, hasMeta, pKey)
+		}
+	}
+
+	// ③ 写状态表清理：全部 goroutine 结束且令牌 End 后不应有残留 keyState。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.stateMu.Lock()
+		n := len(c.writeStates)
+		c.stateMu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("并发结束后 writeStates 残留 %d 项，期望全部清理", n)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
