@@ -304,7 +304,11 @@ var logKeyZh = map[string]string{
 	"tail_race_blocks":  "尾部竞速块数",
 	"tail_race_sources": "尾部竞速源数",
 	"tail_races":        "尾部竞速次数",
+	"tail_racing":       "尾部竞速中",
 	"ws_steals":         "工作窃取次数",
+	"ws_buf_limit":      "缓冲槽上限",
+	"ws_buf_used":       "已用缓冲槽",
+	"state":             "任务状态",
 	"first_ban":         "是否首次封禁",
 	"expected":          "期望值",
 }

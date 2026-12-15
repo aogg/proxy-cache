@@ -1358,7 +1358,9 @@ func TestChunkWorkStealingDisconnectDuringTailRaceAndVerify(t *testing.T) {
 // TestChunkWorkStealingDisconnectDuringVerify 断开期间后台校验必须停止收口、quota 归零。
 func TestChunkWorkStealingDisconnectDuringVerify(t *testing.T) {
 	baseline := chunkQuota.snapshot().used
-	data := blobPattern(2 << 20)
+	// 必须 ≥ 3MB 硬下限才会进入真分片/后台校验路径（2MB 会被 chunked_shard_too_small 挡回单源读循环）；
+	// 4MB/1MB 块：块 0 校验（20ms）通过后交付并触发 256KB 断开，块 1 校验（300ms）仍在途。
+	data := blobPattern(4 << 20)
 	u := &shardUpstream{data: data, delay: 0}
 	srv := u.start(t)
 	var logBuf bytes.Buffer

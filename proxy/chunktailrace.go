@@ -60,13 +60,17 @@ type tailRaceCopyResult struct {
 	extraPerm bool
 }
 
-// shouldTailRace 判断任务是否走尾部竞速（不改变任务状态）。run.mu 加锁读取。
-func (run *chunkDownloadRun) shouldTailRace(task *chunkTask) bool {
+// chunkTailRaceReadyWait 尾部竞速就绪的最长等待：结构性符合且潜在可用源 ≥2 时，
+// 先等瞬态条件（预探测占用解除 / 未领取 pending 块被领取 / 源 in-flight 槽位释放 /
+// 游标让路解除）就绪再竞速；仅在避免把尾部竞速在探测窗口内一次性错过，超时回落普通 fetch。
+const chunkTailRaceReadyWait = 2 * time.Second
+
+// tailRaceStaticLocked 任务是否结构性符合尾部竞速范围（run.mu 下调用；不含 pending /
+// 游标让路 / 源瞬时占用等瞬态准入条件，供就绪等待判断「值得等一下」）。
+func (run *chunkDownloadRun) tailRaceStaticLocked(task *chunkTask) bool {
 	if run == nil || task == nil || !run.wsMode || !run.tailRace || run.ws == nil {
 		return false
 	}
-	run.mu.Lock()
-	defer run.mu.Unlock()
 	if run.aborted || run.tailRaceStopped || run.fallbackActive || task.abandoned || task.verified {
 		return false
 	}
@@ -89,6 +93,14 @@ func (run *chunkDownloadRun) shouldTailRace(task *chunkTask) bool {
 	if task.index < len(run.tasks)-run.tailRaceBlocks {
 		return false
 	}
+	return true
+}
+
+// tailRaceReadyLocked 尾部竞速的全部准入条件（结构性 + 瞬态就绪）是否成立（run.mu 下调用）。
+func (run *chunkDownloadRun) tailRaceReadyLocked(task *chunkTask) bool {
+	if !run.tailRaceStaticLocked(task) {
+		return false
+	}
 	// 游标让路：游标所在块仍需补路时不提前竞速更靠后的尾块（避免重复流量抢先占用上游）。
 	if task.start > run.next && run.cursorNeedsLaneLocked() {
 		return false
@@ -99,6 +111,101 @@ func (run *chunkDownloadRun) shouldTailRace(task *chunkTask) bool {
 		return false
 	}
 	return len(run.collectTailRaceSourcesLocked(task)) > 1
+}
+
+// shouldTailRace 判断任务是否走尾部竞速（不改变任务状态）。run.mu 加锁读取。
+func (run *chunkDownloadRun) shouldTailRace(task *chunkTask) bool {
+	if run == nil || task == nil || !run.wsMode || !run.tailRace || run.ws == nil {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.tailRaceReadyLocked(task)
+}
+
+// tailRacePotentialSourcesLocked 忽略预探测占用 / 慢源冷却 / 单源 active 上限等瞬时条件，
+// 统计潜在可参与竞速的源数（run.mu 下调用）：只有潜在源 ≥2 才值得等待瞬态条件就绪；
+// 单源 / winner-only / 其它源已被剔除等情况下绝不白等。
+func (run *chunkDownloadRun) tailRacePotentialSourcesLocked(task *chunkTask) int {
+	if run == nil || task == nil {
+		return 0
+	}
+	pool := run.pool
+	main := task.source
+	if main == nil && pool != nil {
+		for _, s := range pool.sources {
+			if s != nil && s.isWinner {
+				main = s
+				break
+			}
+		}
+	}
+	eligible := func(s *chunkSource) bool {
+		if s == nil || s.removed || s.cand.url == "" {
+			return false
+		}
+		if pool != nil && pool.winnerOnly && !s.isWinner {
+			return false
+		}
+		if s.tier != chunkSourceTierFast && !s.isWinner {
+			return false
+		}
+		return true
+	}
+	if !eligible(main) {
+		return 0
+	}
+	seen := map[string]struct{}{main.cand.url: struct{}{}}
+	n := 1
+	if pool != nil {
+		for _, s := range pool.sources {
+			if n >= chunkTailRaceMaxSources {
+				break
+			}
+			if s == nil || s == main || !eligible(s) {
+				continue
+			}
+			if _, ok := seen[s.cand.url]; ok {
+				continue
+			}
+			seen[s.cand.url] = struct{}{}
+			n++
+		}
+	}
+	return n
+}
+
+// waitTailRaceReady 等待尾部竞速瞬态就绪（hold run.mu 期间用 cond.Wait 释放锁）。
+// 返回 true 表示现在应进入 tailRaceTask；false 表示结构性不符合/潜在源不足/超时/终止，
+// 调用方按普通 fetch 继续（绝不无限阻塞下载）。超时上限 chunkTailRaceReadyWait。
+func (run *chunkDownloadRun) waitTailRaceReady(task *chunkTask) bool {
+	if run == nil || task == nil || !run.wsMode || !run.tailRace || run.cond == nil {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.tailRaceReadyLocked(task) {
+		return true
+	}
+	if !run.tailRaceStaticLocked(task) || run.tailRacePotentialSourcesLocked(task) < 2 {
+		return false
+	}
+	deadline := time.Now().Add(chunkTailRaceReadyWait)
+	for {
+		if run.tailRaceReadyLocked(task) {
+			return true
+		}
+		if !run.tailRaceStaticLocked(task) || run.tailRacePotentialSourcesLocked(task) < 2 {
+			return false
+		}
+		if run.clientGone != nil && run.clientGone() {
+			return false
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		run.cond.Wait()
+	}
 }
 
 // collectTailRaceSourcesLocked 收集本次尾部竞速的参与源（run.mu 下调用）：

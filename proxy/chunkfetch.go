@@ -651,7 +651,9 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		}
 		// 尾部竞速（chunked-download-tail-race-enabled，仅 work-stealing 模式）：末尾少量
 		// 未完成块由多源并发竞速，先通过校验者胜出，落败路立即取消且不写缓存。
-		if attempt == 0 && run.wsMode && run.shouldTailRace(task) {
+		// 瞬态条件（预探测占用解除 / 未领取 pending 清空 / 源槽位释放 / 游标让路解除）未就绪
+		// 时短暂等待后再竞速，避免尾块在进入 fetchTask 的一瞬间错过竞速后直接走普通拉取。
+		if attempt == 0 && run.wsMode && run.waitTailRaceReady(task) {
 			if run.tailRaceTask(task, src) {
 				return
 			}
