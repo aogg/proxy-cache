@@ -287,9 +287,11 @@ type DeleteOutcome struct {
 
 // setEntryWithTicket 原子写入缓存条目（Set 与 SetWithTicket 的共用实现）：
 // 写临时文件与拷贝正文在锁外完成（大 body 不阻塞删除/其他提交），仅「代际校验 + rename」
-// 在 Cache.stateMu 内完成，从而与 DeleteKey 的「推进代际 + 删除正式条目」互斥：
-// 要么提交先发生随后被删除清掉，要么删除先发生、旧令牌校验失败放弃落盘。
-// ticket==nil 时退回无协调的 Set 语义（兼容旧调用方/测试）。
+// 在该 key 的条目锁（lockEntry，按 key 互斥且引用计数可回收）内完成，从而与 DeleteKey 的
+// 「推进代际 + 删除正式条目」按 key 串行：要么提交先发生随后被删除清掉，要么删除先发生、
+// 旧令牌校验失败放弃落盘。全局 stateMu 只在查询/递增代际时短暂持有，不承载文件 IO，
+// 不阻塞同缓存实例其他 key。ticket==nil 时退回无协调的 Set 语义（兼容旧调用方/测试），
+// 仍与 DeleteKey 按 key 串行。
 func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) error {
 	if e == nil {
 		return nil
@@ -319,7 +321,7 @@ func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) er
 			return fmt.Errorf("写入缓存体失败: %w", werr)
 		}
 	}
-	// 正文写完先关闭临时文件（关闭耗时不计入 stateMu 临界区），再进入提交互斥区
+	// 正文写完先关闭临时文件（关闭耗时不计入任何锁临界区），再进入提交互斥区
 	if cerr := w.f.Close(); cerr != nil {
 		w.done = true
 		_ = os.Remove(w.tmp)
@@ -328,27 +330,17 @@ func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) er
 	}
 	w.done = true
 	tmpName := w.tmp
-	rename := func() error {
-		if rerr := os.Rename(tmpName, c.path(key)); rerr != nil {
-			_ = os.Remove(tmpName)
-			return fmt.Errorf("缓存文件落盘失败: %w", rerr)
-		}
-		return nil
+	unlockEntry := c.lockEntry(key)
+	if ticket != nil && !ticket.Valid() {
+		unlockEntry()
+		_ = os.Remove(tmpName)
+		return ErrWriteStale
 	}
-	if ticket != nil {
-		c.stateMu.Lock()
-		if !ticket.validLocked() {
-			c.stateMu.Unlock()
-			_ = os.Remove(tmpName)
-			return ErrWriteStale
-		}
-		rerr := rename()
-		c.stateMu.Unlock()
-		if rerr != nil {
-			return rerr
-		}
-	} else if rerr := rename(); rerr != nil {
-		return rerr
+	rerr := os.Rename(tmpName, c.path(key))
+	unlockEntry()
+	if rerr != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("缓存文件落盘失败: %w", rerr)
 	}
 	w.tmp = ""
 	if e.BodyStream != nil {
@@ -361,6 +353,9 @@ func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) er
 			Sum: old.Sum,
 		}
 		e.Body = nil
+		// 正文来源已换成正式缓存文件：解绑调用方附加的读取句柄（例如已打开的半截句柄，
+		// 不接管所有权/不关闭），避免后续回放仍按旧句柄与旧偏移读取。
+		e.file = nil
 		if old.Temp && old.Path != "" && old.Path != e.BodyStream.Path {
 			// 临时落盘来源已完成使命（正文已复制进正式文件）：删除，避免大临时文件滞留
 			_ = os.Remove(old.Path)
@@ -372,8 +367,8 @@ func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) er
 // SetWithTicket 带写令牌的原子写入（语义同 Set）：ticket==nil 时退回 Set；ticket 非 nil
 // 时必须与当前写入同 key 且属于本 Cache（ticket.key != key 或 ticket.c != c 返回
 // ErrWriteStale，防止错配令牌绕过目标 key 的删除代际保护）；随后先校验代际再写临时
-// 文件，提交时再次在 stateMu 内校验并在锁内 rename；代际已变化（下载期间该 key 被删除）
-// 则删除临时文件并返回 ErrWriteStale，不覆盖删除结果。
+// 文件，提交时在按 key 的条目锁内再次校验代际并 rename；代际已变化（下载期间该 key
+// 被删除）则删除临时文件并返回 ErrWriteStale，不覆盖删除结果。
 func (c *Cache) SetWithTicket(key string, ticket *WriteTicket, e *Entry) error {
 	if ticket == nil {
 		return c.Set(key, e)
@@ -385,22 +380,27 @@ func (c *Cache) SetWithTicket(key string, ticket *WriteTicket, e *Entry) error {
 }
 
 // DeleteKey 原子删除单个缓存键对应的全部缓存产物，顺序严格按「并发安全约定」执行：
-//  1. 在 stateMu 外统计正式条目正文大小（允许轻微竞态，仅影响返回字节数）；
-//  2. 持 stateMu：若该 key 有在途写状态则删除代际 gen++，并删除正式条目文件（rename 级
-//     操作，很快）；随后立即释放 stateMu（临界区只保留 gen++ 与 os.Remove，不阻塞同缓存
-//     实例其他 key 的写令牌/删除；也不与 PartLock 嵌套，避免死锁）；
-//  3. 先无锁 os.Stat 探测 .part-<key> / .partmeta-<key> 是否存在，两者都不存在则跳过
-//     PartLock（避免给无半截的 key 在 partLocks 表永久留下 Mutex）；存在才持
-//     PartLock(key)，锁内复查后删除（与半截写侧共用同一把锁，避免 TOCTOU 与并发删写）；
+//  1. 在锁外统计正式条目正文大小（允许轻微竞态，仅影响返回字节数）；
+//  2. 获取该 key 的条目锁（lockEntry）与半截写锁（LockPart，按 key 引用计数可回收）：
+//     始终取两把锁，与写侧在所有情况下串行——即使删除时 .part/.partmeta 尚不存在，
+//     也要等待「已通过代际检查、正在复制大前缀」的旧写侧完成后再删除，绝不在删除返回
+//     后残留旧写侧写出的半截/元数据；
+//  3. 持锁期间在 stateMu 内只做 gen++（若该 key 有在途写状态），文件删除（正式条目
+//     os.Remove 与半截/元数据删除）都在按 key 锁内完成，不阻塞同缓存实例其他 key；
 //  4. 返回实际删除结果；不存在的文件视为成功（幂等），其他 IO 错误汇入 Err。
 //
+// 锁顺序固定为「条目锁 -> 半截锁 -> stateMu」，与写侧（提交只取条目锁；半截写侧只取
+// 半截锁后查询 stateMu）一致，无反向获取路径，不存在死锁。
 // 删除不主动关闭已打开的文件句柄：Linux 下正在读取旧条目的请求可继续读完，新请求按未命中。
 func (c *Cache) DeleteKey(key string) DeleteOutcome {
 	var out DeleteOutcome
 	var errs []error
 
-	// //////////////////  状态锁外统计正式条目字节数  start  ////////////////////////////////////////////////
 	entryPath := c.path(key)
+	partPath := c.PartPath(key)
+	metaPath := c.PartMetaPath(key)
+
+	// //////////////////  锁外统计正式条目字节数  start  ////////////////////////////////////////////////////
 	var entryBody int64
 	if st, serr := os.Stat(entryPath); serr == nil {
 		// 计算正文大小用于返回字节统计（只读文件头与元信息，不读响应体；stat 与删除之间
@@ -412,61 +412,50 @@ func (c *Cache) DeleteKey(key string) DeleteOutcome {
 			_ = f.Close()
 		}
 	}
-	// //////////////////  状态锁外统计正式条目字节数  end  //////////////////////////////////////////////////
+	// //////////////////  锁外统计正式条目字节数  end  //////////////////////////////////////////////////////
 
-	// //////////////////  临界区：推进删除代际并删除正式条目  start  //////////////////////////////////////////
+	// //////////////////  按 key 串行：条目锁 -> 半截锁  start  //////////////////////////////////////////////
+	unlockEntry := c.lockEntry(key)
+	defer unlockEntry()
+	unlockPart := c.LockPart(key)
+	defer unlockPart()
+	// //////////////////  按 key 串行：条目锁 -> 半截锁  end  ////////////////////////////////////////////////
+
+	// //////////////////  临界区：推进删除代际（只做状态变更）  start  ////////////////////////////////////////
 	c.stateMu.Lock()
 	if st, ok := c.writeStates[key]; ok {
 		st.gen++
 	}
-	rerr := os.Remove(entryPath)
 	c.stateMu.Unlock()
-	if rerr == nil {
+	// //////////////////  临界区：推进删除代际（只做状态变更）  end  //////////////////////////////////////////
+
+	// //////////////////  删除正式条目（条目锁内，与提交互斥）  start  ////////////////////////////////////////
+	if rerr := os.Remove(entryPath); rerr == nil {
 		out.EntryDeleted = true
 		out.Bytes += entryBody
 	} else if !errors.Is(rerr, fs.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("删除缓存条目 %s 失败: %w", entryPath, rerr))
 	}
-	// //////////////////  临界区：推进删除代际并删除正式条目  end  ////////////////////////////////////////////
+	// //////////////////  删除正式条目（条目锁内，与提交互斥）  end  //////////////////////////////////////////
 
-	// //////////////////  持半截锁删除半截与半截元数据  start  ////////////////////////////////////////////////
-	partPath := c.PartPath(key)
-	metaPath := c.PartMetaPath(key)
-	// 先无锁探测：两者都不存在（确定 ErrNotExist）时不取 PartLock，避免无半截 key 在
-	// partLocks 表里永久留下 Mutex（锁表无界增长）；其他 stat 异常按「可能存在」处理，
-	// 交由锁内删除路径暴露真实错误。
-	partExists := pathPresent(partPath)
-	metaExists := pathPresent(metaPath)
-	if partExists || metaExists {
-		mu := c.PartLock(key)
-		mu.Lock()
-		// 锁内复查后删除（与半截写侧共用同一把锁，锁内结果才是权威）
-		var partSize int64
-		if st, serr := os.Stat(partPath); serr == nil {
-			partSize = st.Size()
-		}
-		if rerr := os.Remove(partPath); rerr == nil {
-			out.PartDeleted = true
-			out.Bytes += partSize
-		} else if !errors.Is(rerr, fs.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("删除半截文件 %s 失败: %w", partPath, rerr))
-		}
-		if rerr := os.Remove(metaPath); rerr == nil {
-			out.PartMetaDeleted = true
-		} else if !errors.Is(rerr, fs.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("删除半截元数据 %s 失败: %w", metaPath, rerr))
-		}
-		mu.Unlock()
+	// //////////////////  删除半截与半截元数据（半截锁内，与写侧互斥）  start  ////////////////////////////////
+	var partSize int64
+	if st, serr := os.Stat(partPath); serr == nil {
+		partSize = st.Size()
 	}
-	// //////////////////  持半截锁删除半截与半截元数据  end  //////////////////////////////////////////////////
+	if rerr := os.Remove(partPath); rerr == nil {
+		out.PartDeleted = true
+		out.Bytes += partSize
+	} else if !errors.Is(rerr, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("删除半截文件 %s 失败: %w", partPath, rerr))
+	}
+	if rerr := os.Remove(metaPath); rerr == nil {
+		out.PartMetaDeleted = true
+	} else if !errors.Is(rerr, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("删除半截元数据 %s 失败: %w", metaPath, rerr))
+	}
+	// //////////////////  删除半截与半截元数据（半截锁内，与写侧互斥）  end  //////////////////////////////////
 
 	out.Err = errors.Join(errs...)
 	return out
-}
-
-// pathPresent 判断路径是否存在或无法确认（stat 成功或返回非 ErrNotExist 错误都视为
-// 「可能存在」，用于避免为确定不存在的半截文件创建锁表条目，同时不吞掉权限等异常）。
-func pathPresent(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil || !errors.Is(err, fs.ErrNotExist)
 }

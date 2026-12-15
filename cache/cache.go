@@ -320,20 +320,73 @@ func (e *Entry) Close() error {
 	return err
 }
 
+// keyLockEntry 按 key 的互斥锁条目：refs 记录当前持有/等待该锁的调用方数量，
+// 归零且未被 pinned（经兼容接口 PartLock 直接获取）时从注册表回收，避免锁表随历史 key
+// 无界增长。mu 用于串行化同一 key 的操作；refs/pinned 受所属注册表的 *Mu 保护。
+type keyLockEntry struct {
+	// mu key 级互斥锁。
+	mu sync.Mutex
+	// refs 当前持有或等待该锁的引用数（受注册表锁保护）。
+	refs int
+	// pinned 是否通过兼容接口 PartLock 直接获取（调用方不报告释放，条目常驻不回收）。
+	pinned bool
+}
+
 // Cache 是文件缓存实例，所有方法可并发调用。
 type Cache struct {
 	// dir 缓存目录（初始化后只读）。
 	dir string
-	// partLocksMu 保护 partLocks 的并发访问与惰性补建。
+	// partLocksMu 保护 partLocks 的并发访问、引用计数与回收。
 	partLocksMu sync.Mutex
 	// partLocks blob 半截文件的按 key 写锁注册表：串行化同一 key 的半截文件写侧、
 	// 校验、删除与后台清理（Clean / RemovePart 同样持锁，杜绝 TOCTOU 与并发删写）。
-	partLocks map[string]*sync.Mutex
-	// stateMu 保护 writeStates（写令牌 + 删除代际状态表，见 cache/manage.go）。
+	// 生产代码通过 LockPart 获取并在释放时引用计数归零回收（锁表不随历史 key 增长）。
+	partLocks map[string]*keyLockEntry
+	// entryLocksMu 保护 entryLocks 的并发访问、引用计数与回收。
+	entryLocksMu sync.Mutex
+	// entryLocks 正式缓存条目的按 key 提交/删除互斥锁注册表：串行化同一 key 的
+	// rename 落盘（SetWithTicket）与 os.Remove（DeleteKey），把文件 IO 从全局 stateMu
+	// 移出（不阻塞同缓存实例其他 key）；释放后引用计数归零即回收。
+	entryLocks map[string]*keyLockEntry
+	// stateMu 保护 writeStates（写令牌 + 删除代际状态表，见 cache/manage.go）：
+	// 临界区只做状态查询/递增，绝不包含文件 IO。
 	stateMu sync.Mutex
 	// writeStates 当前有在途写入的 key 状态表（key -> 删除代际与活跃写入数）：
 	// 仅保存 active>0 的 key，写入结束（End）后自动清理，避免长期增长。
 	writeStates map[string]*keyState
+}
+
+// acquireRefLock 从按 key 锁注册表获取 key 的锁（不存在则创建）并增加引用计数，返回
+// 幂等的释放函数：释放时解锁、减引用，引用归零且未 pinned 时回收表项。注册表锁只在
+// 查找/计数时短暂持有，不跨越文件 IO。
+func acquireRefLock(mu *sync.Mutex, m *map[string]*keyLockEntry, key string) func() {
+	mu.Lock()
+	if *m == nil {
+		*m = make(map[string]*keyLockEntry)
+	}
+	e := (*m)[key]
+	if e == nil {
+		e = &keyLockEntry{}
+		(*m)[key] = e
+	}
+	e.refs++
+	mu.Unlock()
+
+	e.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			mu.Lock()
+			if e.refs > 0 {
+				e.refs--
+			}
+			if e.refs == 0 && !e.pinned && (*m)[key] == e {
+				delete(*m, key)
+			}
+			mu.Unlock()
+		})
+	}
 }
 
 // New 创建缓存目录并返回 Cache 实例。
@@ -346,27 +399,43 @@ func New(dir string) (*Cache, error) {
 	}
 	return &Cache{
 		dir:         dir,
-		partLocks:   make(map[string]*sync.Mutex),
+		partLocks:   make(map[string]*keyLockEntry),
+		entryLocks:  make(map[string]*keyLockEntry),
 		writeStates: make(map[string]*keyState),
 	}, nil
 }
 
-// PartLock 返回 key 对应的半截文件互斥锁（无则创建）：同一 cache 实例内所有半截
-// 文件写侧操作、校验与删除（含 RemovePart / Clean）共用这把锁。
-// 注意：仅为确实存在/将要产生半截的 key 调用（或先用 os.Stat(PartPath) 判定无半截直接
-// 返回），避免无半截请求按不同 key 长期增长 partLocks 内存。
+// LockPart 获取 key 对应的半截文件互斥锁并返回幂等的释放函数（生产代码统一走本方法）：
+// 同一 cache 实例内所有半截文件写侧操作、校验与删除（含 cache.DeleteKey / RemovePart /
+// Clean）共用这把锁。锁按需创建、释放时引用计数归零即回收，锁表大小只与并发在途 key
+// 数相关，不随历史 key 无界增长；因此 DeleteKey 可以始终取锁与写侧串行，无需无锁探测
+// 跳过（后者会与「已通过代际检查正在写半截的写侧」产生竞态）。
+func (c *Cache) LockPart(key string) func() {
+	return acquireRefLock(&c.partLocksMu, &c.partLocks, key)
+}
+
+// lockEntry 获取 key 对应的正式条目提交/删除互斥锁并返回幂等的释放函数（内部方法）：
+// 与 LockPart 同为引用计数可回收锁表；stateMu 只保护代际状态，不承载文件 IO。
+func (c *Cache) lockEntry(key string) func() {
+	return acquireRefLock(&c.entryLocksMu, &c.entryLocks, key)
+}
+
+// PartLock 返回 key 对应的半截文件互斥锁（兼容旧调用方与测试直接 Lock/Unlock 的接口）：
+// 通过本接口拿到的条目会被标记为 pinned（调用方无法报告释放），不再自动回收，避免
+// 旧指针与新指针互斥失效。生产代码统一使用 LockPart；PartLock 仅用于兼容旧调用方。
 func (c *Cache) PartLock(key string) *sync.Mutex {
 	c.partLocksMu.Lock()
 	defer c.partLocksMu.Unlock()
 	if c.partLocks == nil {
-		c.partLocks = make(map[string]*sync.Mutex)
+		c.partLocks = make(map[string]*keyLockEntry)
 	}
-	m, ok := c.partLocks[key]
-	if !ok {
-		m = &sync.Mutex{}
-		c.partLocks[key] = m
+	e := c.partLocks[key]
+	if e == nil {
+		e = &keyLockEntry{}
+		c.partLocks[key] = e
 	}
-	return m
+	e.pinned = true
+	return &e.mu
 }
 
 // PartLockCount 返回半截锁注册表当前条目数（观测/测试用：验证非 blob 与无半截请求不增长锁表）。
@@ -487,15 +556,14 @@ func (c *Cache) ReadPartMeta(key string) (PartMeta, error) {
 
 // PartSize 返回半截文件当前大小（字节）；文件不存在返回 ok=false。并发语义：调用方
 // （proxy 包）以按 key 的写锁串行化半截文件的写侧操作，本读取仅作快照观测。
-// 无半截时先无锁探测直接返回，避免为不存在半截的 key 在 partLocks 中分配并永久保留条目
-// （无半截请求零锁表增长）。
+// 无半截时先无锁探测直接返回（避免无半截请求无谓抢锁）；LockPart 引用计数可回收，
+// 即使进入锁路径也不会在锁表留下历史条目。
 func (c *Cache) PartSize(key string) (int64, bool) {
 	if _, err := os.Stat(c.PartPath(key)); err != nil {
 		return 0, false
 	}
-	mu := c.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := c.LockPart(key)
+	defer unlock()
 	st, err := os.Stat(c.PartPath(key))
 	if err != nil {
 		return 0, false
@@ -507,23 +575,21 @@ func (c *Cache) PartSize(key string) (int64, bool) {
 // Clean 的孤儿清理规则兜底，不影响主流程）。调用时机：对应 blob 正式缓存条目落盘后
 // （半截使命完成）或半截判定不可续传需丢弃时。
 func (c *Cache) RemovePart(key string) {
-	mu := c.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := c.LockPart(key)
+	defer unlock()
 	c.RemovePartLocked(key)
 }
 
 // RemovePartIfSameFile 仅在当前路径仍指向 fh 同一 inode 时才删除半截文件与元数据：
-// 持 PartLock 内 os.Stat 路径 + fh.Stat 后 os.SameFile 核对，避免并发请求/预取已将
+// 持分 key 锁内 os.Stat 路径 + fh.Stat 后 os.SameFile 核对，避免并发请求/预取已将
 // 路径替换为新的正确半截时按路径误删新文件。fh 为 nil、路径已不存在或已被替换均返回
 // false 且不删除任何文件。返回 true 表示已执行删除（part + meta 一并清理）。
 func (c *Cache) RemovePartIfSameFile(key string, fh *os.File) bool {
 	if fh == nil {
 		return false
 	}
-	mu := c.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := c.LockPart(key)
+	defer unlock()
 	pst, perr := os.Stat(c.PartPath(key))
 	fst, ferr := fh.Stat()
 	if perr != nil || ferr != nil || !os.SameFile(pst, fst) {
@@ -533,8 +599,9 @@ func (c *Cache) RemovePartIfSameFile(key string, fh *os.File) bool {
 	return true
 }
 
-// RemovePartLocked 与 RemovePart 同语义，但要求调用方已持有 PartLock(key)（避免
-// 同一把锁重入死锁）：供 proxy 在持有半截写锁的临界区内一并清理 part + meta 用。
+// RemovePartLocked 与 RemovePart 同语义，但要求调用方已持有 key 对应的半截写锁
+// （LockPart 或兼容接口 PartLock，避免同一把锁重入死锁）：供 proxy 在持有半截写锁的
+// 临界区内一并清理 part + meta 用。
 func (c *Cache) RemovePartLocked(key string) {
 	if err := os.Remove(c.PartPath(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		slog.Warn("删除 blob 半截文件失败", "file", c.PartPath(key), "err", err)
@@ -980,22 +1047,20 @@ func (c *Cache) Clean() int {
 			key := strings.TrimPrefix(name, partPrefix)
 			// 与 proxy 写侧共用分 key 锁：删除前在同一把锁内复查，避免删掉刚被续传
 			// 写入/校验的新半截（TOCTOU），也避免与 RemovePart 并发。
-			mu := c.PartLock(key)
-			mu.Lock()
+			unlock := c.LockPart(key)
 			info, ierr := os.Stat(full)
 			if ierr == nil && (info.Size() == 0 || now.Sub(info.ModTime()) >= partMaxAge) {
 				// 同一 key 的 part + meta 作为一次清理计数（不重复 removed++）
 				c.RemovePartLocked(key)
 				removed++
 			}
-			mu.Unlock()
+			unlock()
 			continue
 		}
 		// blob 半截校验元数据（.partmeta-<key>）：对应半截不存在即孤儿，清理掉
 		if strings.HasPrefix(name, partMetaPrefix) {
 			key := strings.TrimPrefix(name, partMetaPrefix)
-			mu := c.PartLock(key)
-			mu.Lock()
+			unlock := c.LockPart(key)
 			if _, serr := os.Stat(c.PartPath(key)); errors.Is(serr, fs.ErrNotExist) {
 				if rmErr := os.Remove(full); rmErr == nil {
 					removed++
@@ -1003,7 +1068,7 @@ func (c *Cache) Clean() int {
 					slog.Warn("清理 blob 半截元数据失败", "file", full, "err", rmErr)
 				}
 			}
-			mu.Unlock()
+			unlock()
 			continue
 		}
 		// 逐个解析条目元信息（不读正文），过期或损坏即删除

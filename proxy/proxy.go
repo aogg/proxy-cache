@@ -106,13 +106,9 @@ type Server struct {
 	// 条目，客户端请求撞上在途预取时拼接已落盘前缀与实时增量回放，上游仅预取一路下载
 	//（见 prefetch_hub.go；New 预构建，防御性惰性补建见 prefetchHubOrInit）。
 	prefetchHub *prefetchStreamHub
-	// partialMu 保护 partialWriters 的并发访问/惰性补建。
+	// partialMu 防御性兜底锁：仅在缓存实例为 nil（理论上不会发生）时由 lockPartWriter
+	// 直接充当半截写锁；正常路径统一走 cache.Cache.LockPart（按 key 引用计数可回收）。
 	partialMu sync.Mutex
-	// partialWriters blob 半截文件的按 key 写锁注册表：串行化同一 blob 半截文件的全部
-	// 写侧操作（续传执行方逐块追加 / 失败前缀整体保存 / 预取半截改名），杜绝并发写
-	// 交错产生「非前缀」内容（半截必须是 blob 原文前缀，续传拼接正确性的前提）。
-	// 见 partial_resume.go（New 预构建，防御性惰性补建见 partWriter）。
-	partialWriters map[string]*sync.Mutex
 	// progressMu 保护 progressReg 的并发访问/惰性补建（活跃下载周期进度汇总，见 progress_summary.go）。
 	progressMu sync.Mutex
 	// progressReg 活跃下载注册表：全部下载流（client / ridealong / resume / prefetch）开始写时
@@ -202,8 +198,6 @@ func New(cfg *config.Config, caches *cache.Manager, logger *slog.Logger) (*Serve
 	s.prefetchInflight = make(map[string]struct{})
 	// docker 预取 blob 在途流共享注册表（搭车，见 prefetch_hub.go）
 	s.prefetchHub = newPrefetchStreamHub()
-	// blob 半截文件的按 key 写锁注册表（半截保留与无感续传，见 partial_resume.go）
-	s.partialWriters = make(map[string]*sync.Mutex)
 	// 活跃下载注册表（周期进度汇总，见 progress_summary.go）：New 只预构建注册表，
 	// 定时汇总 goroutine 由 main.go 调 StartProgressSummary(ctx) 启动（生命周期归调用方）
 	s.progressReg = newProgressRegistry()
@@ -1196,11 +1190,10 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 				"reason", "deleted_generation_stale")...)
 		return fetchFinalizeResult{status: fetchFinalizeStale, err: cache.ErrWriteStale}
 	}
-	// 令牌已失效（下载期间该 key 被删除）时立即以 stale 收尾：不再做摘要复核/写盘，
-	// 避免对已被删除文件（半截 BodyStream）的读取被误判成真实失败。
-	if ticket := writeTicketFromRequest(r); ticket != nil && !ticket.Valid() {
-		return staleResult()
-	}
+	// 注意：写令牌失效（stale，下载期间该 key 被删除）只跳过「写盘」，绝不提前跳过硬校验：
+	// 成功判据 / HTML 防毒 / blob sha256 摘要强校验仍必须基于真实字节完成（调用方传入了
+	// 已打开的稳定句柄时同样校验该句柄），校验失败走原有拒绝入库/降级路径，绝不把未校验
+	// 的毒内容当成功发出去；校验通过后才在写盘处由 SetWithTicket 以 ErrWriteStale 收尾。
 	if ent.Status == http.StatusOK && checkSuccess(ent, eff.SuccessCheck, http.MethodGet) {
 		// HTML 页面防毒化（写缓存侧兜底，现场动机同 probePassed：2026-11-07
 		// deepseek-harness:my——dockerpull.cn 对 registry 路径目标回 200 text/html 反爬页，
@@ -1245,12 +1238,14 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 			// 毒内容绝不入库；任何写者（client / prefetch / resume）摘要不符都必须立即
 			// 删除该 key 的半截 + 元数据（毒半截绝不能再被续传复用）。落盘临时 body 同样
 			// 立即释放（767MB 级临时文件不滞留到后台清理）。
-			ent.ReleaseBody()
+			// 先按身份令牌清理半截再 ReleaseBody：ReleaseBody 会 Close 条目绑定的读取
+			// 句柄（例如续传传入的已打开 partFile），同 inode 令牌核对需要句柄仍可 Stat。
 			if _, isBlob := parseDockerBlobTarget(target); isBlob && disk != nil {
 				// 仅删除本次链路开始前已有且未被并发替换/改写的半截（身份令牌核对）；
 				// 毒源全量下载摘要不符绝不连带误删其它源并发保存的好半截。
 				s.safeRemovePart(disk, key, partTok)
 			}
+			ent.ReleaseBody()
 			if contentMismatch {
 				dgst, _ := parseDockerBlobTarget(target)
 				// 只有响应体 100% 来自单一候选（无本地半截前缀复用、无多源合并）时，ent.Source

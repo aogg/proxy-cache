@@ -225,27 +225,18 @@ func (s *Server) renamePartFile(oldpath, newpath string) error {
 	return os.Rename(oldpath, newpath)
 }
 
-// partWriter 返回 key 对应的半截文件写锁（无则创建）：串行化同一 blob 半截文件的全部
-// 写侧操作（续传执行方逐块追加 / 失败前缀整体保存 / 预取半截改名），杜绝并发写交错
-// 产生「非前缀」内容——半截文件必须是 blob 原文的前缀，这是续传拼接正确性的前提。
-// 键为 blob 缓存键，仅在出现过半截活动的 blob 上产生条目（单条目 = 一个 sync.Mutex，
-// 内存量级可忽略），随进程生命周期驻留。
-func (s *Server) partWriter(disk *cache.Cache, key string) *sync.Mutex {
+// lockPartWriter 获取 key 对应的半截文件写锁并返回幂等的释放函数：串行化同一 blob
+// 半截文件的全部写侧操作（续传执行方逐块追加 / 失败前缀整体保存 / 预取半截改名），
+// 杜绝并发写交错产生「非前缀」内容——半截文件必须是 blob 原文的前缀，这是续传拼接
+// 正确性的前提。使用 cache.LockPart（按 key 引用计数可回收）避免锁表随历史 key 增长。
+func (s *Server) lockPartWriter(disk *cache.Cache, key string) func() {
 	if disk != nil {
-		return disk.PartLock(key)
+		return disk.LockPart(key)
 	}
-	// 防御：理论上所有半截操作都有缓存实例；nil 时退回 Server 级锁表避免 panic。
+	// 防御：理论上所有半截操作都有缓存实例；nil 时退回 Server 级互斥锁避免 panic
+	//（全部 key 共用一把锁，串行性只强不弱；不按 key 建表，避免无界增长）。
 	s.partialMu.Lock()
-	defer s.partialMu.Unlock()
-	if s.partialWriters == nil {
-		s.partialWriters = make(map[string]*sync.Mutex)
-	}
-	m, ok := s.partialWriters[key]
-	if !ok {
-		m = &sync.Mutex{}
-		s.partialWriters[key] = m
-	}
-	return m
+	return s.partialMu.Unlock
 }
 
 // partDeleteToken finalizeFetchEntry 的可选「半截删除身份令牌」：finalize 写缓存成功
@@ -282,8 +273,8 @@ func partTokenForFile(f *os.File) partDeleteToken {
 
 // capturePartDeleteToken 在下载开始前抓取半截身份快照（client/prefetch 路径用）：
 // 开始时无半截 → snapshot=nil（之后并发新保存的半截一律不删）。
-// 无半截时先 os.Stat 直接返回，绝不调用 PartLock（避免在 partLocks 中新建并永久保留
-// 无半截 key 的锁条目）；有半截才加锁抓取，保持删除身份核对语义不变。
+// 无半截时先 os.Stat 直接返回，不加锁也不建锁表条目（LockPart 本身引用计数可回收，
+// 无半截场景无需无谓抢锁）；有半截才加锁抓取，保持删除身份核对语义不变。
 func capturePartDeleteToken(disk *cache.Cache, key string) partDeleteToken {
 	if disk == nil {
 		return partDeleteToken{captured: true}
@@ -291,13 +282,12 @@ func capturePartDeleteToken(disk *cache.Cache, key string) partDeleteToken {
 	if _, err := os.Stat(disk.PartPath(key)); err != nil {
 		return partDeleteToken{captured: true}
 	}
-	mu := disk.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := disk.LockPart(key)
+	defer unlock()
 	return partDeleteToken{snapshot: snapshotPartLocked(disk, key), captured: true}
 }
 
-// snapshotPartLocked 抓取半截身份（调用方须已持有 PartLock(key)）。
+// snapshotPartLocked 抓取半截身份（调用方须已持有 key 对应的半截写锁）。
 func snapshotPartLocked(disk *cache.Cache, key string) *partSnapshot {
 	st, err := os.Stat(disk.PartPath(key))
 	if err != nil {
@@ -319,14 +309,13 @@ func (s *Server) safeRemovePart(disk *cache.Cache, key string, tok partDeleteTok
 	if disk == nil {
 		return false
 	}
-	// 开始时无半截（captured 且 snapshot=nil）：没有可删目标，直接返回且不调用 PartLock
-	//（避免无半截请求的 finalize 在 partLocks 中留下 key 条目）。
+	// 开始时无半截（captured 且 snapshot=nil）：没有可删目标，直接返回（无需抢锁；
+	// LockPart 本身引用计数可回收，不留锁表条目）。
 	if tok.file == nil && tok.captured && tok.snapshot == nil {
 		return false
 	}
-	mu := disk.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := disk.LockPart(key)
+	defer unlock()
 	if tok.file != nil {
 		pst, perr := os.Stat(disk.PartPath(key))
 		fst, ferr := tok.file.Stat()
@@ -412,9 +401,8 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 	}
 	lab := dockerLogInfoOf(labels)
 	total := src.Len()
-	mu := s.partWriter(disk, key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.lockPartWriter(disk, key)
+	defer unlock()
 	// 删除代际检查：该 key 在本次下载期间被管理命令删除时跳过保存（绝不回填已删半截）
 	if !disk.PartWriteAllowed(lab.ticket) {
 		s.log.Debug("blob 半截保存因缓存删除失效，已跳过",
@@ -534,9 +522,8 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 		return
 	}
 	lab := dockerLogInfoOf(labels)
-	mu := s.partWriter(disk, key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.lockPartWriter(disk, key)
+	defer unlock()
 	// 删除代际检查：该 key 在预取期间被管理命令删除时跳过保存（绝不回填已删半截）
 	if !disk.PartWriteAllowed(lab.ticket) {
 		s.log.Debug("预取 blob 半截保存因缓存删除失效，已跳过",
@@ -613,9 +600,8 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 // 本流立即失败收尾（半截保留更长前缀、进度不回退），绝不产生错位拼接的损坏内容。
 // expect 为追加前的期望字节数（追加后由调用方推进游标）。
 func (s *Server) appendPartChunk(disk *cache.Cache, key string, f *os.File, expect int64, p []byte, tickets ...*cache.WriteTicket) error {
-	mu := s.partWriter(disk, key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.lockPartWriter(disk, key)
+	defer unlock()
 	// 删除代际检查：删除后旧续传不再回填半截（跳过本次追加但不中断正在发给客户端的响应；
 	// 最终写缓存时 SetWithTicket 同样会拒绝失效令牌）。
 	var ticket *cache.WriteTicket
@@ -1176,9 +1162,8 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	}
 	// samePartInode 检查路径仍指向校验时的同一 inode（并发保存方 rename 替换则不匹配）。
 	samePartInode := func() bool {
-		mu := s.partWriter(disk, key)
-		mu.Lock()
-		defer mu.Unlock()
+		unlock := s.lockPartWriter(disk, key)
+		defer unlock()
 		pst, perr := os.Stat(disk.PartPath(key))
 		fst, ferr := vp.file.Stat()
 		return perr == nil && ferr == nil && os.SameFile(pst, fst)
@@ -1576,8 +1561,13 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 				Source:   "part-resume", // 观测：内容来自半截文件整体回放（写缓存前由 finalize 强校验摘要）
 			}
 			// 半截文件就是完整 blob（416 已证实）：直接作为流式 body 来源（不读进内存），
-			// 写缓存时按区间流式复制，摘要复核同样流式
+			// 写缓存时按区间流式复制，摘要复核同样流式。绑定已打开的稳定句柄（vp.file）：
+			// 即使路径在 finalize 前被删除/替换，摘要强校验仍基于已打开句柄完成，且
+			// SetWithTicket 成功落盘后会清掉该句柄（正文改指正式缓存文件）。
 			entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: n}
+			if vp.file != nil {
+				entry.AttachOpenFile(vp.file)
+			}
 			// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 			// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方）
 			finRes := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file))
@@ -2063,8 +2053,13 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 			Source:   upRes.url,
 		}
 		// 半截文件（前缀 + 逐块追加的剩余区间）就是完整 blob：作为流式 body 来源（不读进
-		// 内存），写缓存时按区间流式复制，摘要复核同样流式（滚动摘要由 finalize 现读现算）
+		// 内存），写缓存时按区间流式复制，摘要复核同样流式（滚动摘要由 finalize 现读现算）。
+		// 绑定已打开的稳定句柄（vp.file）：stale 时路径可能已删除，仍可基于句柄完成
+		// sha256 强校验；SetWithTicket 成功落盘后会清掉句柄，正文改指正式缓存文件。
 		entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: written}
+		if vp.file != nil {
+			entry.AttachOpenFile(vp.file)
+		}
 		finRes = s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file))
 	} else {
 		finRes = fetchFinalizeResult{status: fetchFinalizeStale, err: cache.ErrWriteStale}
@@ -2158,6 +2153,12 @@ func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key
 		Source:   "part-resume", // 观测：内容来自半截文件整体回放（写缓存前由 finalize 强校验摘要）
 	}
 	entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: partSize}
+	// 绑定已打开的半截句柄：stale（删除代际失效）只跳过写盘，摘要强校验仍基于已打开
+	// 句柄完成——即使路径已被删除/替换也能校验真实字节，毒半截不会绕过安全兜底；
+	// 非 stale 成功落盘时 SetWithTicket 会清掉句柄（正文改指正式缓存文件）。
+	if partFile != nil {
+		entry.AttachOpenFile(partFile)
+	}
 	// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 	// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方；
 	// blob 落盘成功即删半截见 finalizeFetchEntry 钩子）

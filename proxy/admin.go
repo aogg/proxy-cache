@@ -37,7 +37,8 @@ type adminErrorResponse struct {
 
 // serveAdmin 管理命令统一入口：启用开关 -> 子路径 -> 来源 IP -> 令牌 -> 方法 -> 业务处理。
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
-	// 未启用时返回与普通不存在路径一致的通用 404：不提示管理命令/配置项是否存在
+	// 未启用时返回与未知管理子路径一致的通用 404：不提示管理命令/配置项是否存在
+	//（注意普通非管理未知路径仍走代理流程，并非该 404）
 	if s.cfg == nil || !s.cfg.Admin.Enabled {
 		s.writeAdminError(w, http.StatusNotFound, adminNotFoundMessage)
 		return

@@ -8,7 +8,9 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -163,8 +165,15 @@ type adminDockerCacheResponse struct {
 // parseAdminDockerQuery 解析并校验查询参数（GET / DELETE 共用），返回生效筛选条件、
 // GET 明细上限与是否预演（GET 恒为 true）。违反任何规则返回中文错误说明（调用方回 400）。
 func parseAdminDockerQuery(r *http.Request) (adminDockerFilter, int, bool, error) {
-	q := r.URL.Query()
 	filter := adminDockerFilter{Images: make([]string, 0), Digests: make([]string, 0)}
+	// 使用 url.ParseQuery 并显式检查解析错误（不能用忽略错误的 r.URL.Query()）：
+	// 畸形百分号编码（如 dry_run=%zz）或未转义分号（如 dry_run=true;foo=bar）等会导致
+	// 参数被静默丢弃/截断，若继续按默认 dryRun=false 处理会变成真实删除——解析出错一律
+	// 直接返回 400，绝不降级为默认值执行。
+	q, qerr := url.ParseQuery(r.URL.RawQuery)
+	if qerr != nil {
+		return filter, 0, false, fmt.Errorf("查询参数解析失败（存在非法百分号编码、未转义分号或格式错误），已拒绝执行: %v", qerr)
+	}
 
 	// //////////////////  校验参数  start  ////////////////////////////////////////////////
 	// 按 tag 删除明确拒绝：tag 本身不缓存，无法按 tag 删除

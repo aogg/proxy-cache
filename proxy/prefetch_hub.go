@@ -101,13 +101,15 @@ var errPrefetchEntryStale = errors.New("预取缓存写入因删除失效，未�
 var errPrefetchEntryNotCached = errors.New("预取内容未写入缓存")
 
 // prefetchStreamState 在途流条目状态：running = 预取流式下载中（可搭车）；
-// done = 完整落盘且缓存已写；failed = 预取失败（已广播并移除）。
+// done = 完整落盘且缓存已写；failed = 预取失败（已广播并移除）；
+// stale = 预取已完整广播给订阅者但缓存写入因删除失效未落盘（未缓存但成功，非失败）。
 type prefetchStreamState int
 
 const (
 	prefetchStreamRunning prefetchStreamState = iota
 	prefetchStreamDone
 	prefetchStreamFailed
+	prefetchStreamStale
 )
 
 // prefetchStreamHub Server 级在途流共享注册表：blob 缓存键 -> 在途下载条目。
@@ -460,10 +462,17 @@ func (e *prefetchStreamEntry) subscribe() (sub *prefetchStreamSub, prefixLen int
 
 // unsubscribe 注销订阅（客户端断开 / 降级 / 完成；幂等）。不 close channel——广播端
 // 对已注销订阅者不再发送，channel 随订阅者退出由 GC 回收。
+// stale 终态的临时文件清理延后到最后一个订阅者注销：预取内容已完整广播，仍有搭车方
+// 在读磁盘前缀/缓冲增量时必须保留临时文件，避免把「未缓存但成功」误判成读文件失败。
 func (e *prefetchStreamEntry) unsubscribe(sub *prefetchStreamSub) {
 	e.mu.Lock()
 	delete(e.subs, sub)
+	empty := len(e.subs) == 0
+	st := e.state
 	e.mu.Unlock()
+	if empty && st == prefetchStreamStale {
+		e.cleanupFile()
+	}
 }
 
 // subOverflow 返回订阅者是否因消费过慢被广播端摘除（e.mu 下读写保证可见性）。
@@ -551,6 +560,36 @@ func (e *prefetchStreamEntry) finishFailed(err error) {
 	e.notifyChanged()
 	e.hub.removeIf(e.key, e)
 	e.cleanupFile()
+}
+
+// finishStale 预取「未缓存但成功」终态收尾（删除代际失效，stale）：预取内容已完整广播
+// 给订阅者（EOF 后才进入 finalize），因此关闭订阅 channel 让订阅者收完增量后按正常完成
+// 收尾（终态是 prefetchStreamStale 而非 failed，订阅侧不误报预取失败）；同时与 failed
+// 一样立即从 hub 移除条目（未缓存，不滞留 done linger），无订阅者时立即清理临时文件；
+// 仍有搭车订阅者时临时文件保留到最后一个订阅者注销（其仍需读磁盘前缀/完整内容）。
+// 幂等（仅 running 生效）。
+func (e *prefetchStreamEntry) finishStale() {
+	cleanupNow := false
+	e.mu.Lock()
+	if e.state == prefetchStreamRunning {
+		e.state = prefetchStreamStale
+		e.err = cache.ErrWriteStale
+		if e.tmpFile != nil {
+			_ = e.tmpFile.Close()
+			e.tmpFile = nil
+		}
+		for sub := range e.subs {
+			close(sub.ch)
+		}
+		cleanupNow = len(e.subs) == 0
+	}
+	e.mu.Unlock()
+	e.closePrefixGate()
+	e.notifyChanged()
+	e.hub.removeIf(e.key, e)
+	if cleanupNow {
+		e.cleanupFile()
+	}
 }
 
 // cleanupFile 删除预取临时文件（幂等；删除失败留 Debug 痕——残留 .tmp- 前缀文件由
@@ -764,15 +803,21 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 						labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "sent", total, "err", terr)...)
 					return true
 				}
-				// done：磁盘前缀 + 增量恰好拼出完整 body，搭车完成（早响应路径此刻若
-				// 执行方快照已就绪，补记实际命中的候选 URL 供观测）
+				// done / stale：磁盘前缀 + 增量恰好拼出完整 body，搭车完成（早响应路径
+				// 此刻若执行方快照已就绪，补记实际命中的候选 URL 供观测）。stale 表示预取
+				// 内容已完整广播但缓存写入因删除失效未落盘（未缓存但成功，非失败）——按
+				// 正常完成 Info 收尾，绝不误报预取失败/要求客户端重试。
 				doneSource := source
 				if doneSource == "" {
 					if _, _, late := ent.snapshot(); late != "" {
 						doneSource = late
 					}
 				}
-				s.log.Info("搭车完成（在途预取层已完整回放）",
+				doneMsg := "搭车完成（在途预取层已完整回放）"
+				if st == prefetchStreamStale {
+					doneMsg = "搭车完成（在途预取层已完整回放；预取缓存写入因删除失效未落盘）"
+				}
+				s.log.Info(doneMsg,
 					labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "bytes", total,
 						"upstream", doneSource, "cost", time.Since(start).Round(time.Millisecond).String())...)
 				s.log.Info("代理请求完成",
@@ -1024,7 +1069,7 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 			s.log.Info("预取 blob 未写入缓存（缓存键已因删除失效，不置成功落盘）",
 				dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "digest", digest,
 					"key", key, "bytes", written, "reason", "deleted_generation_stale")...)
-			ent.finishFailed(cache.ErrWriteStale)
+			ent.finishStale()
 			prog.finish("未缓存")
 			return nil, errPrefetchEntryStale
 		}

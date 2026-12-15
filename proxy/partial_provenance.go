@@ -171,7 +171,7 @@ func partSourceHost(raw string) string {
 
 // partMetaMatchesFile 校验现有半截的元数据与实际文件内容（版本/键目标 digest/长度/
 // 前缀 sha256 全一致）：写侧「进度不回退」判断必须用这个，绝不能只看长度自洽。
-// 调用方须已持有 disk.PartLock(key)。
+// 调用方须已持有 key 对应的半截写锁（LockPart）。
 func partMetaMatchesFile(disk *cache.Cache, key, targetDigest string, size int64) bool {
 	if disk == nil || size <= 0 {
 		return false
@@ -238,7 +238,7 @@ func (f filePrefixSource) SectionReader(off, n int64) (io.ReadCloser, error) {
 
 // prefixesAgree 比较现有半截与待写入新前缀在重叠区间上的采样字节是否一致：不一致
 // 说明二者至少有一个不是同 digest 原文前缀（例如旧半截是毒前缀），保存方绝不能因
-// 「旧半截更长」就丢弃新前缀。调用方须已持有 disk.PartLock(key)。
+// 「旧半截更长」就丢弃新前缀。调用方须已持有 key 对应的半截写锁（LockPart）。
 func prefixesAgree(disk *cache.Cache, key string, existingSize int64, src partialPrefixSource, newSize int64) bool {
 	overlap := existingSize
 	if newSize < overlap {
@@ -285,12 +285,11 @@ func prefixesAgree(disk *cache.Cache, key string, existingSize int64, src partia
 // 不再按路径重新打开，消除校验与使用之间的 TOCTOU）；高风险毒前缀抽样检测由调用方再用
 // 上游 Range 样本对账（见 probePrefixSamplesAgainstCandidate）。
 func (s *Server) verifyPartialPart(disk *cache.Cache, key, target string, labels dockerLogInfo, eff config.Options) (vp *verifiedPartial, invalid bool) {
-	mu := disk.PartLock(key)
-	mu.Lock()
+	unlock := disk.LockPart(key)
+	defer unlock()
 	path := disk.PartPath(key)
 	st, err := os.Stat(path)
 	if err != nil || st.Size() <= 0 {
-		mu.Unlock()
 		return nil, false // 不存在/空文件：按无半截处理（不告警）
 	}
 	fileSize := st.Size()
@@ -301,7 +300,7 @@ func (s *Server) verifyPartialPart(disk *cache.Cache, key, target string, labels
 			fh = nil
 		}
 		disk.RemovePartLocked(key)
-		mu.Unlock()
+		unlock()
 		s.log.Warn("blob 半截文件来源不可信，已丢弃（绝不复用未校验/被篡改半截，本次按无半截重新回源）",
 			labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "part_bytes", fileSize, "reason", reason)...)
 		return nil, true
@@ -358,7 +357,7 @@ func (s *Server) verifyPartialPart(disk *cache.Cache, key, target string, labels
 			labels.attrs(dockerLogSourceResume, "rule", eff.Rule,
 				"verified_bytes", meta.Size, "truncated_bytes", fileSize-meta.Size)...)
 	}
-	mu.Unlock()
+	unlock()
 	return &verifiedPartial{size: meta.Size, hash: h, file: fh, meta: meta}, false
 }
 
@@ -481,7 +480,7 @@ type partMetaWriteExtra struct {
 
 // updatePartialPartMeta 续传失败/滚动更新时把已校验前缀 + 追加增量写回校验元数据
 // （进度不回退：下次仍可复用更长前缀）。文件已被替换/长度不符/句柄与路径不是同一
-// inode 时跳过，绝不覆盖更新前缀；来源只落盘脱敏主机。写入前在 PartLock 内做删除
+// inode 时跳过，绝不覆盖更新前缀；来源只落盘脱敏主机。写入前在半截写锁内做删除
 // 代际检查（写令牌失效即跳过，不把已删半截的元数据写回来）。
 func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source string, size int64, hasher hash.Hash, fh *os.File, extras ...partMetaWriteExtra) {
 	if disk == nil || size <= 0 || hasher == nil {
@@ -493,9 +492,8 @@ func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source st
 	}
 	summary := hex.EncodeToString(hasher.Sum(nil))
 	digest, _ := parseDockerBlobTarget(target)
-	mu := disk.PartLock(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := disk.LockPart(key)
+	defer unlock()
 	if !disk.PartWriteAllowed(extra.ticket) {
 		s.log.Debug("blob 半截元数据更新因缓存删除失效，已跳过",
 			"key", key, "bytes", size, "reason", "deleted_generation_stale")
