@@ -1578,3 +1578,299 @@ func TestDeleteKeyConcurrentIdempotentCounts(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestDeleteKeyWaitsForPartWriterEvenWhenPartAbsent 验证 P1 修复：即使删除开始时
+// .part/.partmeta 都不存在（写侧刚通过 PartWriteAllowed、仍在复制大前缀到临时文件），
+// DeleteKey 也必须持半截写锁等待，并在写侧落盘 part+meta 后将其一并删除，不得残留。
+func TestDeleteKeyWaitsForPartWriterEvenWhenPartAbsent(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	key := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+
+	ticket := c.BeginWrite(key)
+	defer ticket.End()
+	if !c.PartWriteAllowed(ticket) {
+		t.Fatal("新领取写令牌 PartWriteAllowed() = false, want true（写侧应获准保存半截）")
+	}
+
+	// 模拟写侧已通过 PartWriteAllowed 并持有半截写锁：此刻正在复制前缀到临时文件，
+	// 正式的 .part/.partmeta 尚未出现（删除此刻 stat 两者都不存在）。
+	unlockWriter := c.LockPart(key)
+	if _, serr := os.Stat(c.PartPath(key)); !errors.Is(serr, fs.ErrNotExist) {
+		unlockWriter()
+		t.Fatalf("模拟写侧持锁初期 .part 不应存在，Stat err = %v, want NotExist", serr)
+	}
+	if _, serr := os.Stat(c.PartMetaPath(key)); !errors.Is(serr, fs.ErrNotExist) {
+		unlockWriter()
+		t.Fatalf("模拟写侧持锁初期 .partmeta 不应存在，Stat err = %v, want NotExist", serr)
+	}
+
+	deleteDone := make(chan DeleteOutcome, 1)
+	go func() { deleteDone <- c.DeleteKey(key) }()
+
+	// 等待 DeleteKey 进入并阻塞在分 key 半截写锁上（refs 从 1 增至 2）。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c.partLocksMu.Lock()
+		e := c.partLocks[key]
+		refs := -1
+		if e != nil {
+			refs = e.refs
+		}
+		c.partLocksMu.Unlock()
+		if refs >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			unlockWriter()
+			t.Fatalf("DeleteKey 未在 3s 内进入分 key 半截写锁等待（partLocks[%q].refs 未达到 2）", key)
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	select {
+	case out := <-deleteDone:
+		unlockWriter()
+		t.Fatalf("DeleteKey 在写侧仍持锁时提前返回（out=%+v），半截写侧随后落盘将残留", out)
+	default:
+	}
+
+	// 写侧完成复制并发布 part + meta（仍在写锁内），随后释放锁。
+	partData := []byte("large-prefix-while-delete-waits")
+	if werr := os.WriteFile(c.PartPath(key), partData, 0o644); werr != nil {
+		unlockWriter()
+		t.Fatalf("写侧写半截失败: %v", werr)
+	}
+	if merr := c.WritePartMeta(key, PartMeta{
+		Digest: testTargetDigestA, Size: int64(len(partData)), SHA256: strings.Repeat("c", 64),
+	}); merr != nil {
+		unlockWriter()
+		t.Fatalf("写侧写半截元数据失败: %v", merr)
+	}
+	unlockWriter()
+
+	var out DeleteOutcome
+	select {
+	case out = <-deleteDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("释放写侧锁后 DeleteKey 3s 内未完成")
+	}
+	if out.Err != nil {
+		t.Fatalf("DeleteKey(key=%q) 意外错误: %v", key, out.Err)
+	}
+	if !out.PartDeleted || !out.PartMetaDeleted {
+		t.Errorf("DeleteKey 结果 = %+v, want PartDeleted=true PartMetaDeleted=true（写侧落盘后应被删除）", out)
+	}
+	for _, path := range []string{c.PartPath(key), c.PartMetaPath(key)} {
+		if _, serr := os.Stat(path); !errors.Is(serr, fs.ErrNotExist) {
+			t.Errorf("DeleteKey 返回后不得残留半截产物 path=%q, Stat err = %v, want NotExist", path, serr)
+		}
+	}
+	if got := c.PartLockCount(); got != 0 {
+		t.Errorf("写锁释放且删除完成后 PartLockCount = %d, want 0（引用计数应回收锁表条目）", got)
+	}
+}
+
+// TestBatchDeleteKeyDoesNotGrowPartLocks 验证批量 DeleteKey（正式条目 / 仅 part / 仅
+// partmeta / part+meta 混合）结束后半截锁表与条目锁表都不随历史 key 增长。
+func TestBatchDeleteKeyDoesNotGrowPartLocks(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	const n = 64
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("%064x", i+1)
+		withEntry := i%2 == 0
+		withPart := i%3 != 0
+		withMeta := i%4 != 0
+		if withEntry {
+			if err := c.Set(key, &Entry{
+				Status: http.StatusOK, Body: []byte(fmt.Sprintf("body-%d", i)),
+				StoredAt: time.Now(), TTL: time.Hour,
+			}); err != nil {
+				t.Fatalf("i=%d Set(key=%q) 失败: %v", i, key, err)
+			}
+		}
+		if withPart {
+			if err := os.WriteFile(c.PartPath(key), []byte(fmt.Sprintf("part-%d", i)), 0o644); err != nil {
+				t.Fatalf("i=%d 写 part 失败: %v", i, err)
+			}
+		}
+		if withMeta {
+			if err := c.WritePartMeta(key, PartMeta{Digest: testTargetDigestA, Size: 1, SHA256: "x"}); err != nil {
+				t.Fatalf("i=%d 写 partmeta 失败: %v", i, err)
+			}
+		}
+		out := c.DeleteKey(key)
+		if out.Err != nil {
+			t.Fatalf("i=%d DeleteKey(key=%q) 意外错误: %v", i, key, out.Err)
+		}
+		if out.EntryDeleted != withEntry || out.PartDeleted != withPart || out.PartMetaDeleted != withMeta {
+			t.Errorf("i=%d DeleteKey 结果 = %+v, want Entry=%v Part=%v PartMeta=%v",
+				i, out, withEntry, withPart, withMeta)
+		}
+		for _, path := range []string{c.FilePath(key), c.PartPath(key), c.PartMetaPath(key)} {
+			if _, serr := os.Stat(path); !errors.Is(serr, fs.ErrNotExist) {
+				t.Errorf("i=%d DeleteKey 后 path=%q 应不存在，Stat err = %v", i, path, serr)
+			}
+		}
+	}
+	if got := c.PartLockCount(); got != 0 {
+		t.Errorf("批量 DeleteKey 后 PartLockCount = %d, want 0（锁表不得随历史 key 增长）", got)
+	}
+	c.entryLocksMu.Lock()
+	entryLockN := len(c.entryLocks)
+	c.entryLocksMu.Unlock()
+	if entryLockN != 0 {
+		t.Errorf("批量 DeleteKey 后条目锁表条目数 = %d, want 0（锁表不得随历史 key 增长）", entryLockN)
+	}
+}
+
+// TestDeleteKeyDoesNotBlockOtherKeyEntryOps 验证 P4 锁粒度：keyA 的 DeleteKey 已持有
+// 其条目锁并等待自己的分 key 半截锁时，同缓存实例其他 key 的 BeginWrite 与
+// SetWithTicket 必须能立即完成（全局 stateMu 未被删除临界区占用），且 keyA 释放后
+// 正常删除、keyB 数据完整。
+func TestDeleteKeyDoesNotBlockOtherKeyEntryOps(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	keyA := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	keyB := Key("http://registry.example:5480/v2/other/blobs/" + testTargetDigestB)
+
+	if err := c.Set(keyA, &Entry{
+		Status: http.StatusOK, Body: []byte("entry-A"), StoredAt: time.Now(), TTL: time.Hour,
+	}); err != nil {
+		t.Fatalf("Set(keyA) 失败: %v", err)
+	}
+	if err := os.WriteFile(c.PartPath(keyA), []byte("part-A"), 0o644); err != nil {
+		t.Fatalf("写 keyA 半截失败: %v", err)
+	}
+
+	// 人为占住 keyA 的分 key 半截写锁，让 DeleteKey(keyA) 停在持条目锁之后的阶段。
+	unlockPartA := c.LockPart(keyA)
+	deleteDone := make(chan DeleteOutcome, 1)
+	go func() { deleteDone <- c.DeleteKey(keyA) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c.partLocksMu.Lock()
+		e := c.partLocks[keyA]
+		refs := -1
+		if e != nil {
+			refs = e.refs
+		}
+		c.partLocksMu.Unlock()
+		if refs >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			unlockPartA()
+			t.Fatalf("DeleteKey(keyA) 未在 3s 内进入分 key 半截锁等待（refs 未达到 2）")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	select {
+	case out := <-deleteDone:
+		unlockPartA()
+		t.Fatalf("DeleteKey(keyA) 在持锁等待阶段提前返回: %+v", out)
+	default:
+	}
+
+	// 全局状态锁必须空闲：删除的临界区不应在等待分 key 锁时占着 stateMu。
+	if !c.stateMu.TryLock() {
+		unlockPartA()
+		t.Fatal("DeleteKey(keyA) 等待分 key 锁时仍占用 stateMu（会阻塞其他 key 的 BeginWrite/SetWithTicket）")
+	}
+	c.stateMu.Unlock()
+
+	// 其他 key 的 BeginWrite + SetWithTicket 必须能在此刻完成。
+	wantB := []byte("keyB-written-while-keyA-deleting")
+	otherDone := make(chan error, 1)
+	go func() {
+		tk := c.BeginWrite(keyB)
+		err := c.SetWithTicket(keyB, tk, &Entry{
+			Status: http.StatusOK, Body: wantB, StoredAt: time.Now(), TTL: time.Hour,
+			TargetKind: TargetKindPath, TargetHost: "registry.example:5480",
+			Target: "v2/other/blobs/" + testTargetDigestB,
+		})
+		tk.End()
+		otherDone <- err
+	}()
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			unlockPartA()
+			t.Fatalf("DeleteKey(keyA) 进行中 SetWithTicket(keyB) 意外错误: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		unlockPartA()
+		t.Fatal("DeleteKey(keyA) 进行中其他 key 的 BeginWrite/SetWithTicket 2s 未完成（被阻塞）")
+	}
+	if got, ok := c.Get(keyB); !ok || string(got.Body) != string(wantB) {
+		c.Remove(keyB)
+		unlockPartA()
+		t.Fatalf("其他 key 写入后 Get(keyB) = (ok=%v body=%q), want (true, %q)", ok, got.Body, wantB)
+	}
+
+	// 放行 keyA 的半截锁：删除正常完成。
+	unlockPartA()
+	var out DeleteOutcome
+	select {
+	case out = <-deleteDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("放行后 DeleteKey(keyA) 3s 内未完成")
+	}
+	if out.Err != nil {
+		t.Fatalf("DeleteKey(keyA) 意外错误: %v", out.Err)
+	}
+	if !out.EntryDeleted || !out.PartDeleted {
+		t.Errorf("DeleteKey(keyA) 结果 = %+v, want EntryDeleted=true PartDeleted=true", out)
+	}
+	for _, path := range []string{c.FilePath(keyA), c.PartPath(keyA)} {
+		if _, serr := os.Stat(path); !errors.Is(serr, fs.ErrNotExist) {
+			t.Errorf("DeleteKey(keyA) 后 path=%q 应不存在，Stat err = %v", path, serr)
+		}
+	}
+	if got, ok := c.Get(keyB); !ok || string(got.Body) != string(wantB) {
+		t.Errorf("keyA 删除后 keyB 不应受影响，Get(keyB) = (ok=%v body=%q)", ok, got.Body)
+	}
+	if got := c.PartLockCount(); got != 0 {
+		t.Errorf("全部操作完成后 PartLockCount = %d, want 0", got)
+	}
+	c.entryLocksMu.Lock()
+	entryLockN := len(c.entryLocks)
+	c.entryLocksMu.Unlock()
+	if entryLockN != 0 {
+		t.Errorf("全部操作完成后条目锁表条目数 = %d, want 0", entryLockN)
+	}
+}
+
+// TestPartLockPinnedVsLockPartRecycled 验证兼容接口 PartLock 的 pinned 语义与生产
+// LockPart 引用计数回收语义：直接 PartLock 获取的条目标记 pinned，不随引用归零回收
+// （旧调用方无法报告释放，避免旧指针与新指针互斥失效）；生产路径 LockPart 释放后
+// 引用归零即回收，不随历史 key 增长锁表。
+func TestPartLockPinnedVsLockPartRecycled(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	pinnedKey := "k-pinned-lock"
+	recycledKey := "k-recycled-lock"
+
+	mu := c.PartLock(pinnedKey)
+	mu.Lock()
+	mu.Unlock()
+	if got := c.PartLockCount(); got != 1 {
+		t.Fatalf("PartLock 获取后 PartLockCount = %d, want 1", got)
+	}
+	// 通过 LockPart 获取同一 key 复用同一条目；释放后因 pinned 仍保留。
+	unlockPinned := c.LockPart(pinnedKey)
+	if got := c.PartLockCount(); got != 1 {
+		t.Errorf("锁定 key 经 LockPart 后 PartLockCount = %d, want 1（同 key 复用条目）", got)
+	}
+	unlockPinned()
+	if got := c.PartLockCount(); got != 1 {
+		t.Errorf("pinned 条目释放成员引用后 PartLockCount = %d, want 1（pinned 不自动回收）", got)
+	}
+
+	// 另一 key 走生产 LockPart：释放后引用归零回收（总条目数只剩 pinned 那条）。
+	unlockRecycled := c.LockPart(recycledKey)
+	if got := c.PartLockCount(); got != 2 {
+		t.Errorf("LockPart(新 key) 期间 PartLockCount = %d, want 2", got)
+	}
+	unlockRecycled()
+	if got := c.PartLockCount(); got != 1 {
+		t.Errorf("LockPart(新 key) 释放后 PartLockCount = %d, want 1（可回收 key 不残留）", got)
+	}
+}

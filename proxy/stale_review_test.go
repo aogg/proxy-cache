@@ -10,7 +10,11 @@ package proxy
 //     200/206 内容，不触发全量重下、不写缓存；
 //   - appendPartChunk 令牌失效返回 cache.ErrWriteStale；
 //   - 预取链路：stale/未过守卫 finalize 非 Cached，不置 finishDone、不输出写入成功日志、
-//     改记未写入缓存并及时清理 .tmp-prefetch-*；正常成功路径日志与落盘行为不变。
+//     改记未写入缓存并及时清理 .tmp-prefetch-*；stale 终态为 prefetchStreamStale（非
+//     failed），无订阅者时立即清理临时文件，有搭车订阅者时保留到最后一个订阅者注销
+//     （订阅者按正常完成 Info 收尾，不误报失败）；正常成功路径日志与落盘行为不变。
+//   - stale 仍执行成功判据 / HTML 防毒 / blob 摘要强校验：毒内容或校验失败返回
+//     NotCached / Failed 而非 Stale，有效内容 stale 仍返回 Stale（不写缓存）。
 
 import (
 	"bytes"
@@ -673,9 +677,10 @@ func (fx *stalePrefetchFixture) effFor(r *http.Request, target string) config.Op
 	return fx.s.cfg.ResolveOptions(r.Host, target, false)
 }
 
-// TestPrefetchStaleNotDoneAndCleansTmp 验证预取链路 stale 收尾：finalize 返回非 Cached
-// 时不得置 finishDone、不得输出“预取 blob 写入缓存完成”，改记未写入缓存，且及时清理
-// .tmp-prefetch-* 临时文件。
+// TestPrefetchStaleNotDoneAndCleansTmp 验证预取链路 stale 收尾（无订阅者）：finalize
+// 返回非 Cached 时不得置 finishDone、不得输出“预取 blob 写入缓存完成”，改记未写入缓存；
+// 终态为 prefetchStreamStale（非 failed）、不输出「预取失败广播」Warn，且无订阅者时
+// 立即清理 .tmp-prefetch-* 临时文件。
 func TestPrefetchStaleNotDoneAndCleansTmp(t *testing.T) {
 	fx := newStalePrefetchFixture(t)
 	name := prefetchName
@@ -707,8 +712,12 @@ func TestPrefetchStaleNotDoneAndCleansTmp(t *testing.T) {
 		t.Fatal("预取 stale 收尾 10s 内未结束")
 	}
 
+	if st, terr := ent.terminal(); st != prefetchStreamStale || !errors.Is(terr, cache.ErrWriteStale) {
+		t.Errorf("预取 stale 后 hub 条目终态 = (state=%v err=%v), want (prefetchStreamStale, cache.ErrWriteStale)",
+			st, terr)
+	}
 	if got := fx.s.prefetchHubOrInit().lookup(key); got != nil {
-		t.Errorf("预取 stale 后 hub 条目应已移除（finishFailed），lookup 仍返回 %+v", got)
+		t.Errorf("预取 stale 后 hub 条目应已移除（finishStale），lookup 仍返回 %+v", got)
 	}
 	if _, serr := os.Stat(tmpPath); !errors.Is(serr, fs.ErrNotExist) {
 		t.Errorf("预取 stale 后临时文件 %s 应及时删除，Stat err = %v", tmpPath, serr)
@@ -728,6 +737,14 @@ func TestPrefetchStaleNotDoneAndCleansTmp(t *testing.T) {
 	}
 	if !strings.Contains(logs, "缓存写入因删除失效") {
 		t.Errorf("应留痕 finalize stale 放弃落盘日志，实际:\n%s", logs)
+	}
+	if strings.Contains(logs, "预取失败广播") || strings.Contains(logs, "预取 blob 回源失败") {
+		t.Errorf("stale 是非失败终态，不应输出「预取失败广播」/回源失败 Warn，实际:\n%s", logs)
+	}
+	for _, ln := range logLinesOf(logs, "预取 blob 未写入缓存（缓存键已因删除失效") {
+		if !strings.Contains(ln, "level=INFO") {
+			t.Errorf("预取 stale 未写入缓存日志应为 Info（非 Warn/Error），实际: %s", ln)
+		}
 	}
 }
 

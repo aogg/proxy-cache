@@ -425,3 +425,46 @@ func TestAdminDisabledAndUnknownPath404Identical(t *testing.T) {
 		}
 	}
 }
+
+// TestAdminMalformedQueryRejectedWithoutDeleting 验证 P2 修复：查询串含畸形百分号编码
+// （dry_run=%zz）或未转义分号（dry_run=true;foo=bar）时，DELETE/GET 一律返回 400 且
+// 不执行删除（绝不因解析错误静默丢弃 dry_run 而降级为默认 dry_run=false 真实删除）。
+func TestAdminMalformedQueryRejectedWithoutDeleting(t *testing.T) {
+	const host = "registry.example:5480"
+	const img = "x"
+	dm := adminTestDigest("a")
+	target := "v2/" + img + "/blobs/" + dm
+
+	cases := []struct {
+		name   string
+		method string
+		query  string
+	}{
+		{"DELETE_畸形百分号_400", http.MethodDelete, "image=" + img + "&dry_run=%zz"},
+		{"DELETE_未转义分号_400", http.MethodDelete, "image=" + img + "&dry_run=true;foo=bar"},
+		{"GET_畸形百分号_400", http.MethodGet, "image=" + img + "&dry_run=%zz"},
+		{"GET_未转义分号_400", http.MethodGet, "image=" + img + "&dry_run=true;foo=bar"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, disk, _, _ := newAdminTestServer(t, true, adminTestToken, nil)
+			key := seedAdminPathEntry(t, disk, host, target, []byte("keep-me"), time.Now(), 0)
+			seedAdminPart(t, disk, key, host, target, dm, []byte("keep-part"), true)
+
+			rec := doAdminReq(t, s, tc.method, adminDockerURL(tc.query), adminTestToken, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400；body=%s", rec.Code, rec.Body.String())
+			}
+			errResp := decodeAdminError(t, rec)
+			if errResp.OK {
+				t.Errorf("400 响应 ok = true, want false；body=%s", rec.Body.String())
+			}
+			if !strings.Contains(errResp.Error, "查询参数解析失败") {
+				t.Errorf("400 响应 error = %q, want 包含「查询参数解析失败」", errResp.Error)
+			}
+			assertFileExists(t, disk.FilePath(key), "畸形查询 400 后正式条目不得被删除")
+			assertFileExists(t, disk.PartPath(key), "畸形查询 400 后半截不得被删除")
+			assertFileExists(t, disk.PartMetaPath(key), "畸形查询 400 后半截元数据不得被删除")
+		})
+	}
+}
