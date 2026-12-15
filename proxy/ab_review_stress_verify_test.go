@@ -289,6 +289,53 @@ func TestABVerifyFailureOnlyBlockAndPanicFatal(t *testing.T) {
 				t.Fatalf("其它块不应重下: offset=%d RangeCalls=%d all=%v", off, n, reqs)
 			}
 		}
+		// 换源断言：坏块首次由某源下载并在校验失败后被判坏（verify_failed），
+		// 重下请求必须来自另一健康源（两源都收到过该块 Range，且坏源仅首次那一次）
+		countOn := func(srv *abRangeServer) int {
+			n := 0
+			for _, rng := range srv.seenRequests() {
+				start, end := parseBytesRange(rng, len(data))
+				if start < 0 || end < start || int64(end-start+1) != blockSize {
+					continue
+				}
+				if int64(start) == failOffset {
+					n++
+				}
+			}
+			return n
+		}
+		c1, c2 := countOn(u1), countOn(u2)
+		if c1 < 1 || c2 < 1 {
+			t.Fatalf("坏块重下必须换源（两源各至少收到一次该块 Range）: u1=%d u2=%d all=%v", c1, c2, reqs)
+		}
+		run.mu.Lock()
+		var badSrc *chunkSource
+		for _, src := range run.pool.sources {
+			if src != nil && src.removed {
+				if badSrc != nil {
+					run.mu.Unlock()
+					t.Fatalf("校验失败换源只应剔除坏源，实际多个源被剔除\n%s", logBuf.String())
+				}
+				badSrc = src
+			}
+		}
+		run.mu.Unlock()
+		if badSrc == nil || badSrc.removeReason != chunkSourceReasonVerifyFailed {
+			t.Fatalf("校验失败应把坏源标记 verify_failed 剔除，得到 %v", badSrc)
+		}
+		badCount, goodCount := 0, 0
+		switch {
+		case strings.HasPrefix(badSrc.cand.url, s1.URL):
+			badCount, goodCount = c1, c2
+		case strings.HasPrefix(badSrc.cand.url, s2.URL):
+			badCount, goodCount = c2, c1
+		default:
+			t.Fatalf("无法识别坏源 URL: %q", badSrc.cand.url)
+		}
+		if badCount != 1 || goodCount < 1 {
+			t.Fatalf("重下必须由另一健康源完成（坏源仅首次该块 1 次）: bad=%d good=%d u1=%d u2=%d",
+				badCount, goodCount, c1, c2)
+		}
 		if q := ChunkQuotaSnapshot(); q.used != 0 {
 			t.Fatalf("完成后账本应归零: %+v", q)
 		}
@@ -425,9 +472,14 @@ func TestABKeyMatchesCacheKeyAndNormalizeDefault(t *testing.T) {
 	if runFull.abKeyOrDefault() == runPath.abKeyOrDefault() {
 		t.Fatal("完整 URL 与路径目标键不应相同")
 	}
-	// 默认 A 卡顿阈值字面 0.60（normalize=false）
+	// 默认值断言：总开关默认关闭、A 卡顿阈值默认字面 0.60（normalize=false）
 	cfg := config.Default()
-	_ = cfg
+	if cfg.GlobalChunkedDownloadMultiSourceAB() {
+		t.Fatal("多源分片 AB 总开关默认必须关闭")
+	}
+	if cfg.GlobalChunkedDownloadASlowShareNormalize() {
+		t.Fatal("A 卡顿阈值默认应按字面 0.60（normalize=false）")
+	}
 	eff := abTestEff(nil)
 	if eff.ChunkedDownloadASlowShareNormalize {
 		t.Fatal("abTestEff 默认应使用字面 0.60（normalize=false）")

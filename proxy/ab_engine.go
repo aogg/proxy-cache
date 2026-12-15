@@ -802,6 +802,10 @@ func (run *chunkDownloadRun) registerABRaceCancel(cancel context.CancelFunc) uin
 		return 0
 	}
 	run.mu.Lock()
+	if run.abRaceStopped {
+		run.mu.Unlock()
+		return 0
+	}
 	run.abRaceNext++
 	id := run.abRaceNext
 	if run.abRaceCancels == nil {

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -358,4 +359,142 @@ func TestABBPauseCancelsRateLimitWait(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("清理后 merge 未退出")
 	}
+}
+
+// TestABProbeAndGuardNetRecvSingleCountAndRateCancel：probe/guard 首块链路 netRecv 单次计量
+// 与限速等待可被 ctx 取消：
+//   - probeSource 首块（readProbeFirst 唯一计量点）不得重复计数，进程 netRecv == 实际读入；
+//   - probe 限速等待在父 ctx 取消后立即返回，不悬挂；
+//   - feedGuardPrefix 消费 readProbeFirst 已计量的首块时只更新本层统计，不再计进程 netRecv；
+//   - guard body 读取触发限速等待时，run 取消上下文可立即唤醒并返回取消错误。
+func TestABProbeAndGuardNetRecvSingleCountAndRateCancel(t *testing.T) {
+	t.Run("probe_first_block_single_count", func(t *testing.T) {
+		abTestReset(t)
+		u := &abRangeServer{data: blobPattern(256 << 10)}
+		srv := u.start(t)
+		run, _, _ := abTestRunWithServers(t, 256<<10, abTestEff(nil), srv)
+		src := abFindSourceByURL(run, srv.URL)
+		if src == nil {
+			t.Fatal("源池缺少源")
+		}
+		chunkNetReset()
+		out := run.probeSource(context.Background(), src)
+		if !out.ok {
+			t.Fatalf("probeSource 应成功: %+v", out)
+		}
+		recv, _ := ChunkNetStats()
+		want := chunkSourceProbeBytes
+		if recv != want {
+			t.Fatalf("probe 首块 netRecv 应精确等于读入 %d（不得重复计数），得到 %d", want, recv)
+		}
+	})
+	t.Run("probe_rate_limit_ctx_cancel", func(t *testing.T) {
+		abTestReset(t)
+		t.Cleanup(chunkRateLimitReset)
+		ConfigureChunkRateLimit(1<<10, 1)
+		u := &abRangeServer{data: blobPattern(256 << 10)}
+		srv := u.start(t)
+		run, _, _ := abTestRunWithServers(t, 256<<10, abTestEff(nil), srv)
+		src := abFindSourceByURL(run, srv.URL)
+		if src == nil {
+			t.Fatal("源池缺少源")
+		}
+		chunkNetReset()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		resCh := make(chan sourceProbeOutcome, 1)
+		go func() { resCh <- run.probeSource(ctx, src) }()
+		waitThrottled := time.Now().Add(2 * time.Second)
+		for {
+			if _, throttled := ChunkRateLimitStats(); throttled > 0 {
+				break
+			}
+			if time.Now().After(waitThrottled) {
+				cancel()
+				t.Fatal("probe 读取未进入限速等待")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		start := time.Now()
+		cancel()
+		select {
+		case out := <-resCh:
+			if out.ok || out.err == nil {
+				t.Fatalf("ctx 取消后 probe 应失败返回: %+v", out)
+			}
+			if d := time.Since(start); d > time.Second {
+				t.Fatalf("probe 限速等待未被 ctx 立即取消，耗时 %s", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("probe 限速等待在 ctx 取消后悬挂")
+		}
+	})
+	t.Run("guard_first_block_precounted_no_duplicate", func(t *testing.T) {
+		abTestReset(t)
+		run, _ := newMultiSourceTestRun(t, multiSourceURLs(1), 1, 1, false)
+		guard := blobPattern(64 << 10)
+		task := &chunkTask{index: 0, start: 0, end: int64(len(guard)) - 1, state: chunkTaskRunning}
+		stream := &chunkStream{first: append([]byte(nil), guard...)}
+		chunkNetReset()
+		if err := run.feedGuardPrefix(task, stream, 0, guard); err != nil {
+			t.Fatalf("guard 对账应通过: %v", err)
+		}
+		if recv, _ := ChunkNetStats(); recv != 0 {
+			t.Fatalf("guard 首块已在 readProbeFirst 计 netRecv，feedGuardPrefix 不得重复计，得到 %d", recv)
+		}
+		run.mu.Lock()
+		layerRecv, windowRecv := run.netRecvTotal, run.windowRecv
+		run.mu.Unlock()
+		if layerRecv != int64(len(guard)) || windowRecv != int64(len(guard)) {
+			t.Fatalf("guard 首块应只更新本层/窗口统计: layer=%d window=%d want=%d",
+				layerRecv, windowRecv, len(guard))
+		}
+	})
+	t.Run("guard_rate_limit_wait_canceled_by_run_ctx", func(t *testing.T) {
+		abTestReset(t)
+		t.Cleanup(chunkRateLimitReset)
+		ConfigureChunkRateLimit(1<<10, 1)
+		run, _ := newMultiSourceTestRun(t, multiSourceURLs(1), 1, 1, false)
+		run.mu.Lock()
+		oldCancel := run.resetRunContextLocked()
+		runCancel := run.cancelLimit
+		run.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		if runCancel == nil {
+			t.Fatal("run 取消上下文未建立")
+		}
+		guard := blobPattern(64 << 10)
+		task := &chunkTask{index: 0, start: 0, end: int64(len(guard)) - 1, state: chunkTaskRunning}
+		wd := newProgressWatchdog(context.Background(), 0)
+		defer wd.Stop()
+		stream := &chunkStream{body: bytes.NewReader(guard), wd: wd}
+		errCh := make(chan error, 1)
+		go func() { errCh <- run.feedGuardPrefix(task, stream, 0, guard) }()
+		waitThrottled := time.Now().Add(2 * time.Second)
+		for {
+			if _, throttled := ChunkRateLimitStats(); throttled > 0 {
+				break
+			}
+			if time.Now().After(waitThrottled) {
+				runCancel()
+				t.Fatal("guard body 读取未进入限速等待")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		start := time.Now()
+		runCancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, errRateLimitCanceled) && !errors.Is(err, context.Canceled) {
+				t.Fatalf("guard 限速等待取消应返回取消错误，得到 %v", err)
+			}
+			if d := time.Since(start); d > time.Second {
+				t.Fatalf("guard 限速等待未被 run 上下文立即取消，耗时 %s", d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("guard 限速等待在上下文取消后悬挂")
+		}
+	})
 }

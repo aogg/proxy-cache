@@ -129,19 +129,31 @@ func TestABRaceMainPathRejectsBadResponses(t *testing.T) {
 		t.Run(m.name, func(t *testing.T) {
 			abTestReset(t)
 			data := blobPattern(4 << 20)
+			// 坏源响应写出信号：健康备源的前缀读取必须等坏源响应已被主路处理后才开始，
+			// 确保主路坏响应先于备源达到门槛被拒绝并判坏（消除时序依赖导致的 flaky）。
+			badServed := make(chan struct{})
+			var badServedOnce sync.Once
+			markBadServed := func() { badServedOnce.Do(func() { close(badServed) }) }
 			goodU := &abRangeServer{data: data}
-			if m.kind == "corrupt" {
-				// 让备源（good）大前缀请求稍慢，确保主路先读完前缀并完成 guard 对账，
-				// 从而真实覆盖「guard 不一致拒绝主路」而不是被备源胜出提前取消。
-				goodU.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
-					if end-start+1 > 64<<10 {
-						time.Sleep(60 * time.Millisecond)
-					}
-					return false
+			goodU.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+				if end-start+1 <= 64<<10 {
+					return false // guard 小请求快速返回，避免拖慢主路对账
 				}
+				select {
+				case <-badServed:
+				case <-r.Context().Done():
+					return true
+				}
+				select {
+				case <-time.After(100 * time.Millisecond):
+				case <-r.Context().Done():
+					return true
+				}
+				return false
 			}
 			badU := &abRangeServer{data: data}
 			badU.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+				defer markBadServed()
 				rng := r.Header.Get("Range")
 				if rng == "" {
 					w.WriteHeader(http.StatusOK)
@@ -204,6 +216,11 @@ func TestABRaceMainPathRejectsBadResponses(t *testing.T) {
 				t.Fatal("竞速策略A应接管首块任务")
 			}
 			run.abRaceWG.Wait()
+			select {
+			case <-badServed:
+			default:
+				t.Fatal("坏源响应未命中：测试未真实覆盖主路坏响应")
+			}
 			run.mu.Lock()
 			done := task.state == chunkTaskDone
 			removed := badSrc.removed
@@ -793,6 +810,11 @@ func TestABAArrivalReclaimsBRaceTickets(t *testing.T) {
 		o.ChunkedDownloadMaxConcurrency = 1
 		o.ChunkedDownloadPerSource = 2
 		o.ChunkedDownloadFastPerSource = 2
+		// 单任务（整对象一块）：避免其它 lane 的普通 Range 请求与竞速两路抢「前两条
+		// 在途请求」信号，确保 startedCh 两次对应竞速主路 + 备份两路。
+		o.ChunkedDownloadShardSize = total
+		o.ChunkedDownloadFirstShardSize = total
+		o.ChunkedDownloadBlockSize = total
 	})
 	runB, _, logBuf := abTestRunWithServersLS(t, total, eff, dockerLogSourcePrefetch, mainSrv, backupSrv)
 	doneB := make(chan error, 1)
@@ -1965,6 +1987,238 @@ func TestABFirstGateProgressDuringRaceAndConcurrentLaterShard(t *testing.T) {
 	}
 }
 
+// TestABFirstGateMultiBlockShardRealDataplane：首片多块场景下，闸门关闭时首片其余块可继续
+// 拉取，但后续分片被阻塞；竞速前缀读到 256KB 后闸门打开，后续分片立即并发启动。
+func TestABFirstGateMultiBlockShardRealDataplane(t *testing.T) {
+	abTestReset(t)
+	const shardSize = 8 << 20
+	const total = 2 * shardSize
+	const blockSize = 4 << 20
+	const gateBytes = 256 << 10
+	data := blobPattern(total)
+	firstBlockEnd := int64(blockSize - 1)
+	step1 := make(chan struct{})
+	step2 := make(chan struct{})
+	otherRelease := make(chan struct{})
+	var step1Once, step2Once, otherOnceRel sync.Once
+	releaseStep1 := func() { step1Once.Do(func() { close(step1) }) }
+	releaseStep2 := func() { step2Once.Do(func() { close(step2) }) }
+	releaseOther := func() { otherOnceRel.Do(func() { close(otherRelease) }) }
+	defer releaseStep1()
+	defer releaseStep2()
+	defer releaseOther()
+	firstPaused := make(chan struct{}, 4)
+	otherSeen := make(chan struct{})
+	var otherOnce sync.Once
+	var shard1Req atomic.Int32
+	var shard0OtherReq atomic.Int32
+	fn := func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		// 首片首块（竞速大 Range）：先写 128KB（<256KB 闸门、<5% 门槛）后暂停
+		if start == 0 && end == firstBlockEnd {
+			body := data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			fl, _ := w.(http.Flusher)
+			for off := int64(0); off < 128<<10; off += 64 << 10 {
+				if _, err := w.Write(body[off : off+(64<<10)]); err != nil {
+					return true
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			firstPaused <- struct{}{}
+			select {
+			case <-step1:
+			case <-r.Context().Done():
+				return true
+			}
+			// 再写 192KB 到 320KB：越过 256KB 闸门但仍在 5% 门槛（419431）前暂停
+			for off := int64(128 << 10); off < 320<<10; off += 64 << 10 {
+				if _, err := w.Write(body[off : off+(64<<10)]); err != nil {
+					return true
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			select {
+			case <-step2:
+			case <-r.Context().Done():
+				return true
+			}
+			if _, err := w.Write(body[320<<10:]); err != nil {
+				return true
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			return true
+		}
+		// 首片其余块（blockSize..shardSize-1）：先写 64KB（<256KB 闸门）后暂停，
+		// 验证闸门关闭时首片其余块可继续拉取，但不会因它写满 256KB 提前放行后续分片。
+		if start == blockSize && end == int64(shardSize-1) {
+			body := data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			fl, _ := w.(http.Flusher)
+			if _, err := w.Write(body[:64<<10]); err != nil {
+				return true
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			shard0OtherReq.Add(1)
+			otherOnce.Do(func() { close(otherSeen) })
+			select {
+			case <-otherRelease:
+			case <-r.Context().Done():
+				return true
+			}
+			if _, err := w.Write(body[64<<10:]); err != nil {
+				return true
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			return true
+		}
+		if start >= shardSize {
+			shard1Req.Add(1)
+		} else if start > 0 && end < shardSize {
+			shard0OtherReq.Add(1)
+			otherOnce.Do(func() { close(otherSeen) })
+		}
+		return false
+	}
+	u1 := &abRangeServer{data: data, fn: fn}
+	u2 := &abRangeServer{data: data, fn: fn}
+	srv1 := u1.start(t)
+	srv2 := u2.start(t)
+	eff := abTestEff(func(o *config.Options) {
+		o.ChunkedDownloadShardSize = shardSize
+		o.ChunkedDownloadFirstShardSize = shardSize
+		o.ChunkedDownloadBlockSize = blockSize
+		o.ChunkedDownloadFirstRaceGateBytes = gateBytes
+		o.ChunkedDownloadFirstRaceGateTimeout = 10 * time.Second
+		o.ChunkedDownloadVerifyEnabled = false
+		o.ChunkedDownloadTailRaceEnabled = false
+		o.ChunkedDownloadASlowResliceEnabled = false
+		o.ChunkedDownloadRaceStrategyAEnabled = true
+		o.ChunkedDownloadRaceSources = 2
+		o.ChunkedDownloadRaceStrategyARatio = 0.05
+		o.ChunkedDownloadConcurrency = 4
+		o.ChunkedDownloadMaxConcurrency = 4
+		o.ChunkedDownloadPerSource = 2
+		o.ChunkedDownloadFastPerSource = 2
+		o.ChunkedDownloadMaxSources = 3
+	})
+	run, _, logBuf := abTestRunWithServers(t, total, eff, srv1, srv2)
+	// 首片应切成多块（两个 4MB 块）
+	if len(run.tasks) < 2 || run.tasks[0].end != firstBlockEnd || run.tasks[1].shardIndex != 0 {
+		t.Fatalf("首片应为多块场景，tasks=%d first=%v", len(run.tasks), run.tasks[0])
+	}
+	var gotMu sync.Mutex
+	var got bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run.merge(func(p []byte) {
+			gotMu.Lock()
+			got.Write(p)
+			gotMu.Unlock()
+		}, func() bool { return false }, func(time.Time, int) {})
+	}()
+	// 主路 + 备份两路竞速首块均暂停在 128KB（闸门关闭）
+	for i := 0; i < 2; i++ {
+		select {
+		case <-firstPaused:
+		case <-time.After(4 * time.Second):
+			run.abortAll("timeout")
+			<-done
+			t.Fatalf("等待两路首块竞速暂停超时\n%s", logBuf.String())
+		}
+	}
+	// 闸门关闭期间：首片其余块必须能被继续拉取，后续分片必须被阻塞
+	select {
+	case <-otherSeen:
+	case <-time.After(4 * time.Second):
+		run.abortAll("timeout")
+		<-done
+		t.Fatalf("闸门关闭时首片其余块未被拉取\n%s", logBuf.String())
+	}
+	run.mu.Lock()
+	gateClosed := !run.ab.firstGateOpen
+	run.mu.Unlock()
+	if !gateClosed {
+		run.abortAll("timeout")
+		<-done
+		t.Fatalf("首片仅 128KB 时闸门不应打开\n%s", logBuf.String())
+	}
+	if n := shard1Req.Load(); n != 0 {
+		run.abortAll("timeout")
+		<-done
+		t.Fatalf("闸门关闭时后续分片不应发起请求，实际 %d 次\n%s", n, logBuf.String())
+	}
+	if shard0OtherReq.Load() == 0 {
+		t.Fatal("首片其余块应已发起真实 Range 请求")
+	}
+	// 推进到 320KB（>256KB 闸门，<419KB 竞速门槛）：后续分片应立即并发启动
+	releaseStep1()
+	deadline := time.After(5 * time.Second)
+	for {
+		if shard1Req.Load() > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			run.abortAll("timeout")
+			<-done
+			t.Fatalf("首片前缀越过 256KB 后后续分片未并发启动\n%s", logBuf.String())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	run.mu.Lock()
+	gateOpen := run.ab.firstGateOpen
+	gateReason := run.ab.firstGateReason
+	gateSeen := run.ab.firstGateSeen
+	run.mu.Unlock()
+	if !gateOpen || gateReason != "threshold" {
+		run.abortAll("timeout")
+		<-done
+		t.Fatalf("闸门应按 threshold 在 256KB 放行: open=%v reason=%q seen=%d", gateOpen, gateReason, gateSeen)
+	}
+	if gateSeen < gateBytes {
+		run.abortAll("timeout")
+		<-done
+		t.Fatalf("闸门进度应 >=256KB，得到 %d", gateSeen)
+	}
+	releaseOther()
+	releaseStep2()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("下载失败: %v\n%s", err, logBuf.String())
+		}
+	case <-time.After(40 * time.Second):
+		run.abortAll("timeout")
+		t.Fatal("下载未完成")
+	}
+	gotMu.Lock()
+	body := append([]byte(nil), got.Bytes()...)
+	gotMu.Unlock()
+	if len(body) != len(data) || !bytes.Equal(body, data) {
+		t.Fatalf("内容不一致: got=%d want=%d", len(body), len(data))
+	}
+	if !strings.Contains(logBuf.String(), "首片竞速放行") {
+		t.Fatalf("应记录首片闸门放行\n%s", logBuf.String())
+	}
+	if q := ChunkQuotaSnapshot(); q.used != 0 {
+		t.Fatalf("完成后账本应归零: %+v", q)
+	}
+}
+
 // TestABResliceTriggeredByRealDownload（问题 10）：真实下载数据面（takeBlock/appendBlock/
 // 周期采样）触发 A 卡顿再分片：默认字面 0.60×v_avg（normalize=false）、3 样本/窗口、
 // 5s 预估、原片止于第二新片起点、合并后逐字节一致。
@@ -2229,5 +2483,128 @@ func TestABPrefetchBIndependentContextsTimeout(t *testing.T) {
 	if chunkLevelMgr.activeBCount() != 0 || chunkQuota.preemptorCount() != 0 {
 		t.Fatalf("完成后 B 状态应清理: activeB=%d preemptors=%d",
 			chunkLevelMgr.activeBCount(), chunkQuota.preemptorCount())
+	}
+}
+
+// TestABSlowSourceSwitchedMidDownload：新 AB 引擎下慢源中途换源真实数据面用例：
+// 一源先快后慢（首块前 64KB 全速、之后降到约 13KB/s）触发慢分片看门狗按偏移续拉换源，
+// 内容逐字节正确、账本归零、健康源不被误伤。
+func TestABSlowSourceSwitchedMidDownload(t *testing.T) {
+	abTestReset(t)
+	const total = 6 << 20
+	data := blobPattern(total)
+	fastU := &abRangeServer{data: data}
+	slowU := &abRangeServer{data: data}
+	slowU.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+		rng := r.Header.Get("Range")
+		body := data[start : end+1]
+		if rng == "" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return true
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		fl, _ := w.(http.Flusher)
+		// guard / 预探测（<=128KB）快速返回，不影响能力判定
+		if len(body) <= 128<<10 {
+			_, _ = w.Write(body)
+			if fl != nil {
+				fl.Flush()
+			}
+			return true
+		}
+		// 先快后慢：前 64KB 全速，之后 4KB/300ms（约 13KB/s）
+		if _, err := w.Write(body[:64<<10]); err != nil {
+			return true
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		for off := 64 << 10; off < len(body); off += 4 << 10 {
+			select {
+			case <-r.Context().Done():
+				return true
+			default:
+			}
+			end := off + 4<<10
+			if end > len(body) {
+				end = len(body)
+			}
+			if _, err := w.Write(body[off:end]); err != nil {
+				return true
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return true
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		return true
+	}
+	fastSrv := fastU.start(t)
+	slowSrv := slowU.start(t)
+	eff := abTestEff(func(o *config.Options) {
+		o.ChunkedDownloadVerifyEnabled = false
+		o.ChunkedDownloadTailRaceEnabled = false
+		o.ChunkedDownloadRaceStrategyAEnabled = false
+		o.ChunkedDownloadASlowResliceEnabled = false
+		o.ChunkedDownloadBlockSize = 512 << 10
+		o.ChunkedDownloadShardSize = 3 << 20
+		o.ChunkedDownloadFirstShardSize = 3 << 20
+		o.ChunkedDownloadConcurrency = 2
+		o.ChunkedDownloadMaxConcurrency = 2
+		o.ChunkedDownloadPerSource = 1
+		o.ChunkedDownloadFastPerSource = 1
+		o.ChunkedDownloadMaxSources = 3
+	})
+	run, _, logBuf := abTestRunWithServers(t, total, eff, fastSrv, slowSrv)
+	fastSrc := abFindSourceByURL(run, fastSrv.URL)
+	slowSrc := abFindSourceByURL(run, slowSrv.URL)
+	if fastSrc == nil || slowSrc == nil {
+		t.Fatal("源池缺少源")
+	}
+	var gotMu sync.Mutex
+	var got bytes.Buffer
+	if err := run.merge(func(p []byte) {
+		gotMu.Lock()
+		got.Write(p)
+		gotMu.Unlock()
+	}, func() bool { return false }, func(time.Time, int) {}); err != nil {
+		t.Fatalf("慢源中途换源应完整交付: %v\n%s", err, logBuf.String())
+	}
+	gotMu.Lock()
+	body := append([]byte(nil), got.Bytes()...)
+	gotMu.Unlock()
+	if len(body) != len(data) || !bytes.Equal(body, data) {
+		t.Fatalf("慢源换源后内容不一致: got=%d want=%d\n%s", len(body), len(data), logBuf.String())
+	}
+	log := logBuf.String()
+	if !strings.Contains(log, "多源分片检测到慢源，按偏移续拉换源") {
+		t.Fatalf("应记录慢分片按偏移续拉换源日志\n%s", log)
+	}
+	if strings.Contains(log, "分片下载失败") {
+		t.Fatalf("换源不应演变成整条流失败\n%s", log)
+	}
+	run.mu.Lock()
+	healthyBad := fastSrc.removed || fastSrc.failures > 0 || fastSrc.slowHits > 0
+	slowSwitched := slowSrc.slowHits > 0 || (slowSrc.removed && slowSrc.removeReason == chunkSourceReasonSlowSource)
+	run.mu.Unlock()
+	if healthyBad {
+		t.Fatalf("健康源被误伤: removed=%v failures=%d slowHits=%d\n%s",
+			fastSrc.removed, fastSrc.failures, fastSrc.slowHits, log)
+	}
+	if !slowSwitched {
+		t.Fatalf("慢源应被看门狗判慢并换源: slowHits=%d removed=%v reason=%q",
+			slowSrc.slowHits, slowSrc.removed, slowSrc.removeReason)
+	}
+	if q := ChunkQuotaSnapshot(); q.used != 0 || q.usedA != 0 || q.usedB != 0 {
+		t.Fatalf("完成后账本应归零: %+v", q)
 	}
 }

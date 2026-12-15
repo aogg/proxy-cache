@@ -108,6 +108,26 @@ func (run *chunkDownloadRun) checkABRaceResponse(ctx context.Context, task *chun
 	return guard, nil, chunkSourceFailure{}, false, false
 }
 
+// startABRaceGoroutine 在 run.mu 保护下登记并启动策略A竞速协程：
+// merge 收口置 abRaceStopped 后一律拒绝，避免 Wait 与 Add 并发（WaitGroup misuse/race）。
+func (run *chunkDownloadRun) startABRaceGoroutine(fn func()) bool {
+	if run == nil || fn == nil {
+		return false
+	}
+	run.mu.Lock()
+	if run.abRaceStopped {
+		run.mu.Unlock()
+		return false
+	}
+	run.abRaceWG.Add(1)
+	run.mu.Unlock()
+	go func() {
+		defer run.abRaceWG.Done()
+		fn()
+	}()
+	return true
+}
+
 // raceShardTask 尝试对任务所属分片执行竞速策略A。返回 true = 本任务已由竞速流程处理
 // （完成/重新排队/失败），调用方必须 return；false = 不适用（继续走普通 fetchTask）。
 func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource, useWinner bool) bool {
@@ -123,6 +143,10 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	var sh *chunkShard
 	var shLen int64
 	run.mu.Lock()
+	if run.abRaceStopped || run.aborted {
+		run.mu.Unlock()
+		return true
+	}
 	if ab.shards == nil {
 		run.mu.Unlock()
 		return false
@@ -287,6 +311,20 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		cancelRace()
 		closeAllTracked()
 	})
+	if cancelID == 0 {
+		// merge 收口已开始（abRaceStopped）：归还本次预占的备源票/active，恢复 raced，
+		// 不再启动任何竞速协程。
+		for _, p := range paths {
+			releasePath(p, nil)
+		}
+		run.mu.Lock()
+		sh.raced = false
+		run.mu.Unlock()
+		if !run.isAborted() && !run.completed() {
+			run.requeueTask(task)
+		}
+		return true
+	}
 	defer func() {
 		trackMu.Lock()
 		rest := append([]*probeResult(nil), trackedStreams...)
@@ -309,9 +347,7 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	// 主路流：首块允许接管胜者既有连接（快速出首字节，不额外建连）
 	results := make(chan raceReadResult, len(paths)+1)
 	// 主路读取协程
-	run.abRaceWG.Add(1)
-	go func() {
-		defer run.abRaceWG.Done()
+	if !run.startABRaceGoroutine(func() {
 		st, usedWinner, err := run.openTaskStreamContext(raceCtx, task, task.start, mainSrc, useWinner)
 		if err != nil {
 			results <- raceReadResult{which: 0, err: err,
@@ -345,7 +381,19 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 			return
 		}
 		results <- raceReadResult{which: 0, prefix: prefix, stream: st}
-	}()
+	}) {
+		cancelRace()
+		for _, p := range paths {
+			releasePath(p, nil)
+		}
+		run.mu.Lock()
+		sh.raced = false
+		run.mu.Unlock()
+		if !run.isAborted() && !run.completed() {
+			run.requeueTask(task)
+		}
+		return true
+	}
 	// 备路协程（顺序启动，每路独立源配置/严格 Range 校验/HTML 判据/跨源 guard 对账）
 	for i, p := range paths {
 		p.which = i + 1
@@ -357,9 +405,9 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 			results <- raceReadResult{which: path.which, err: errChunkAborted, canceled: true}
 			continue
 		}
-		run.abRaceWG.Add(1)
-		go func(which int, streamResCh chan raceReadResult, path *abRacePath, ctx context.Context) {
-			defer run.abRaceWG.Done()
+		if !run.startABRaceGoroutine(func() {
+			which := path.which
+			ctx := pathCtx
 			st, err := run.openRaceStream(ctx, task, path.src)
 			if err != nil {
 				results <- raceReadResult{which: which, err: err,
@@ -393,7 +441,12 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 				return
 			}
 			results <- raceReadResult{which: which, prefix: prefix, stream: st}
-		}(path.which, results, path, pathCtx)
+		}) {
+			untrackPath(path)
+			cancelPath()
+			releasePath(path, nil)
+			results <- raceReadResult{which: path.which, err: errChunkAborted, canceled: true}
+		}
 	}
 
 	// 等待第一路达到门槛；主/备源失败按红线剔除，绝不整体回退未对账字节。
@@ -471,9 +524,7 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		winnerWhich = winner.which
 	}
 	if remaining > 0 || canceledEarly {
-		run.abRaceWG.Add(1)
-		go func(rem int, winnerWhich int, winnerStream *chunkStream, task *chunkTask) {
-			defer run.abRaceWG.Done()
+		drain := func(rem int, winnerWhich int, winnerStream *chunkStream, task *chunkTask) {
 			for rem > 0 {
 				r := <-results
 				rem--
@@ -502,7 +553,14 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 					}
 				}
 			}
-		}(remaining, winnerWhich, winnerStream, task)
+		}
+		if !run.startABRaceGoroutine(func() {
+			drain(remaining, winnerWhich, winnerStream, task)
+		}) {
+			// 收口阶段拒绝新增 WG 成员：同步 drain 收完结果并释放票（结果通道有缓冲，
+			// 已启动的读取协程不会因此阻塞）。
+			drain(remaining, winnerWhich, winnerStream, task)
+		}
 	}
 
 	if winner == nil {

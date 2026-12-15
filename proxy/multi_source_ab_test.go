@@ -470,16 +470,23 @@ func TestABResliceDecisionPure(t *testing.T) {
 		block, shardSize, 1<<20, 1<<20, 1, 5*time.Second, 0); ok {
 		t.Fatal("c5 越过对象末尾不应再分片")
 	}
-	// 原片收缩终点 < c（极端：R1 太早）应放弃
+	// 越界拒绝：客户端游标已越过对象终点（c > planEnd）时绝不产生再分片方案
 	planEnd2 := int64(100 * mb)
 	shardEnd2 := int64(200 * mb)
 	shardStart2 := int64(150 * mb)
-	// c=150MB, R0~151MB, R1=R0+3MB, oldEndAfter=min(shardEnd2, R1-1) >= c 正常；
-	// 构造 shardSize 极小（< forecast 增量）使 oldEndAfter < c 不可能因为 oldEndAfter>=R0>=c；
-	// 这里只验证边界不产生负长度
-	if _, ok := computeResliceDecision(shardEnd2-1, 0, planEnd2, shardStart2, shardEnd2,
+	decOver, okOver := computeResliceDecision(shardEnd2-1, 0, planEnd2, shardStart2, shardEnd2,
+		block, shardSize, 10<<20, 10<<20, 1, 5*time.Second, 0)
+	if okOver || len(decOver.NewShards) != 0 {
+		t.Fatalf("c 越过 planEnd 必须拒绝再分片（不得产生越界新网格）: ok=%v dec=%+v", okOver, decOver)
+	}
+	// 参数越界（游标不在原片区间 / 原片终点小于起点）同样拒绝
+	if _, ok := computeResliceDecision(shardStart2-1, 0, planEnd2, shardStart2, shardEnd2,
 		block, shardSize, 10<<20, 10<<20, 1, 5*time.Second, 0); ok {
-		// 越界目标在本构造中可能满足；只要求返回 plan 合法
+		t.Fatal("游标小于原分片起点应拒绝再分片")
+	}
+	if _, ok := computeResliceDecision(1*mb, 0, 8*mb-1, 4*mb-1, 3*mb-1,
+		block, shardSize, 10<<20, 10<<20, 1, 5*time.Second, 0); ok {
+		t.Fatal("原分片终点小于起点应拒绝再分片")
 	}
 }
 
@@ -580,10 +587,30 @@ func TestABResliceSamplerAndApply(t *testing.T) {
 	if run.ab.droppedBytes <= oldDroppedBefore {
 		t.Fatalf("重叠区旧任务字节应被丢弃计冗余: before=%d after=%d", oldDroppedBefore, run.ab.droppedBytes)
 	}
-	// maxReslice 限制：count 达上限后不再应用
+	// maxReslice 限制：count 达上限后 resliceTick 必须实际拒绝（样本/间隔均满足，
+	// 确保拒绝原因只能是 maxReslice）
 	run.ab.resliceCount = run.ab.maxReslice
-	if run.applyResliceLocked(dec, 0, run.ab.shards[0], time.Now(), 1, 1, 1, 1) {
-		// apply 本身不检查 maxReslice（由 resliceTick 检查）；验证 resliceTick 拒绝
+	run.ab.lastResliceAt = time.Time{}
+	run.ab.level = levelA
+	run.ab.resliceEnabled = true
+	tMax := time.Now()
+	run.ab.sampler.windowStart = tMax.Add(-2 * time.Second)
+	run.ab.sampler.lastClient = run.next
+	run.ab.sampler.lastShardRecv = run.ab.shards[0].received
+	run.ab.sampler.samples = 3
+	run.ab.sampler.avgBps = 4 << 20
+	run.ab.sampler.recent = []float64{4 << 20, 4 << 20, 4 << 20}
+	run.ab.sampler.stalledWindows = 0
+	tasksBefore := len(run.tasks)
+	countBefore := run.ab.resliceCount
+	run.mu.Unlock()
+	if run.resliceTick(tMax) {
+		t.Fatal("达到 maxReslice 上限后 resliceTick 必须拒绝再分片")
+	}
+	run.mu.Lock()
+	if run.ab.resliceCount != countBefore || len(run.tasks) != tasksBefore {
+		t.Fatalf("resliceTick 越限拒绝不应改动计划: count=%d tasks=%d",
+			run.ab.resliceCount, len(run.tasks))
 	}
 	run.mu.Unlock()
 	// 清理引用的连接
@@ -1217,6 +1244,79 @@ func TestABResliceTickControls(t *testing.T) {
 	run.mu.Lock()
 	run.aborted = true
 	run.mu.Unlock()
+}
+
+// TestABOffPreservesLegacyWinnerDataPlane：总开关关闭（MultiSourceAB=false）时旧路径数据面
+// 回归：不挂 AB 引擎、winner 模式保持 8 路、单源 Range 分片逐字节交付正确、默认限速 0
+// 不产生等待。
+func TestABOffPreservesLegacyWinnerDataPlane(t *testing.T) {
+	abTestReset(t)
+	chunkRateLimitReset()
+	t.Cleanup(chunkRateLimitReset)
+	data := blobPattern(24 << 20)
+	u := &shardUpstream{data: data, delay: 5 * time.Millisecond}
+	srv := u.start(t)
+	eff := chunkEff(func(o *config.Options) {
+		o.ChunkedDownloadMultiSourceAB = false
+		o.ChunkedDownloadMultiSourceShard = false
+		o.ChunkedDownloadABScheduling = false
+		o.ChunkedDownloadSources = config.ChunkedDownloadSourcesWinner
+		o.ChunkedDownloadConcurrency = 8
+		o.ChunkedDownloadMaxConcurrency = 8
+		o.ChunkedDownloadShardSize = 3 << 20
+		o.ChunkedDownloadFirstShardSize = 3 << 20
+		o.ChunkedDownloadPerSource = 1
+		o.ChunkedDownloadFastPerSource = 1
+	})
+	eff.URLRedirect = []config.URLRedirectItem{{Template: srv.URL + "/$1"}}
+	var logBuf bytes.Buffer
+	s := newSlowTestServer(t, &logBuf)
+	req := httptest.NewRequest(http.MethodGet, "http://"+slowHost+"/"+slowPath, nil)
+	cands := ExpandCandidates(eff.URLRedirect, NewRequestVars(req, slowPath), eff)
+	if len(cands) == 0 {
+		t.Fatal("候选展开为空")
+	}
+	run := newChunkDownloadRun(s, req, cands[0], cands, eff, dockerLogInfo{},
+		dockerLogSourceClient, slowPath, nil, 0, int64(len(data)-1), int64(len(data)), 8, 8, false)
+	if run.ab != nil {
+		t.Fatal("总开关关闭时不得挂载 AB 新引擎（run.ab 必须为 nil）")
+	}
+	if run.wsMode {
+		t.Fatal("总开关关闭且未启用 work-stealing 时不应走新调度")
+	}
+	run.mu.Lock()
+	desired := run.desired
+	run.mu.Unlock()
+	if desired != 8 {
+		t.Fatalf("winner 模式旧行为应保持 8 路，得到 desired=%d", desired)
+	}
+	// 真实数据面：单源 winner 多路分片完整交付
+	start := time.Now()
+	rec, _, _, err := runStreamFetch(t, s, eff, slowPath, "", func(*cache.Entry) {})
+	if err != nil {
+		t.Fatalf("总开关关闭时旧路径应完整交付: %v\n%s", err, logBuf.String())
+	}
+	if len(rec.Body.Bytes()) != len(data) || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatalf("旧路径内容不一致: got=%d want=%d", rec.Body.Len(), len(data))
+	}
+	if u.hits.Load() == 0 || len(u.ranges.all()) == 0 {
+		t.Fatalf("旧路径应走胜者单源 Range 分片（hits=%d ranges=%d）", u.hits.Load(), len(u.ranges.all()))
+	}
+	if got := u.maxActive.Load(); got < 2 {
+		t.Fatalf("winner 8 路旧行为应有多路并发，maxActive=%d", got)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("默认限速 0 下不应被限速拖慢，耗时 %s", elapsed)
+	}
+	if waitMs, throttled := ChunkRateLimitStats(); waitMs != 0 || throttled != 0 {
+		t.Fatalf("默认限速 0 不应产生限速等待: waitMs=%d throttled=%d", waitMs, throttled)
+	}
+	log := logBuf.String()
+	for _, noAB := range []string{"A级目标已登记", "B级目标已登记", "竞速策略A"} {
+		if strings.Contains(log, noAB) {
+			t.Fatalf("总开关关闭时不应出现新引擎日志 %q:\n%s", noAB, log)
+		}
+	}
 }
 
 // 指针辅助（bytesPtr/strPtr/boolPtr/intPtr）复用本包既有测试定义。

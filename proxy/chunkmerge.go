@@ -390,6 +390,9 @@ type chunkDownloadRun struct {
 	abRaceCancels map[uint64]context.CancelFunc
 	// abRaceWG 追踪策略A竞速协程（merge 返回前等待全部退出，无 goroutine/连接/票泄漏）。
 	abRaceWG sync.WaitGroup
+	// abRaceStopped merge 收口开始后置位（run.mu 保护）：禁止再登记策略A竞速协程，
+	// 保证 Wait 不会与 Add 并发（WaitGroup misuse / data race）。
+	abRaceStopped bool
 }
 
 // newChunkDownloadRun 创建一次分片下载运行态：
@@ -1331,6 +1334,9 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 	defer func() {
 		run.stopTailRaces()
 		run.mu.Lock()
+		// 收口标记与 Add 在同一把 run.mu 下串行：置位后 raceShardTask 不再 Add，
+		// 因此随后 Wait 不会与任何新的 Add 并发。
+		run.abRaceStopped = true
 		for k, c := range run.abRaceCancels {
 			if c != nil {
 				go c()
