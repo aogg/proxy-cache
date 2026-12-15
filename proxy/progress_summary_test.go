@@ -864,7 +864,7 @@ func TestProgressRegisterResumeInFlight(t *testing.T) {
 	fx.reg.setChunkConfig(8<<10, 10*time.Millisecond)
 	fx.setManifestSize(digest, int64(len(content))) // manifest 先行：立即响应登记的 total 依据
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	hold := fx.reg.armHold(digest) // 首路（续传那一路）首块后阻塞
 	var holdOnce sync.Once

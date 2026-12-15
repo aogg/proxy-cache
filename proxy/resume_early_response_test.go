@@ -81,7 +81,7 @@ func TestBlobResumeEarlyResponseBeforeUpstream(t *testing.T) {
 		defer release()
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		resp, err := http.DefaultClient.Do(fx.earlyBlobGet(name, digest))
 		if err != nil {
@@ -153,7 +153,7 @@ func TestBlobResumeEarlyResponseBeforeUpstream(t *testing.T) {
 		defer release()
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		resp, err := http.DefaultClient.Do(fx.earlyBlobGet(name, digest))
 		if err != nil {
@@ -200,7 +200,7 @@ func TestBlobResumeEarlyResponseClientRange206(t *testing.T) {
 	defer func() { fx.reg.holdHeadersClose(gate) }()
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	req := fx.earlyBlobGet(name, digest)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
@@ -252,7 +252,7 @@ func TestRidealongEarlyCommitBeforeSnapshot(t *testing.T) {
 	content := hubBlobContent(0xe4, 8192)
 	half := 1500
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	// 白盒登记快照未就绪的续传条目（不 setSnapshot、不触发扫描——模拟执行方在候选扫描中）
 	ent := fx.s.prefetchHubOrInit().registerResume(key, "early-ridealong", name, digest, int64(half), quietLogger())

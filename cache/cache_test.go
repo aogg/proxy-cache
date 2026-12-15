@@ -264,3 +264,52 @@ func TestCleanPartialFiles(t *testing.T) {
 		t.Error("超过 partMaxAge 的孤儿半截应被 Clean 删除")
 	}
 }
+
+// TestPartMetaRoundTripAndClean 验证半截校验元数据侧车文件：写/读往返、RemovePart
+// 一并删除、Clean 清理无主孤儿元数据并随半截清理删除对应元数据。
+func TestPartMetaRoundTripAndClean(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir)
+	if err != nil {
+		t.Fatalf("New() 意外报错: %v", err)
+	}
+	key := Key("https://registry.example.com/v2/app/blobs/sha256:ff")
+	if got, want := c.PartMetaPath(key), filepath.Join(dir, ".partmeta-"+key); got != want {
+		t.Fatalf("PartMetaPath = %q, want %q", got, want)
+	}
+	meta := PartMeta{Digest: "sha256:ff", Size: 5, SHA256: "abc", Source: "https://up.example/blob"}
+	if err := c.WritePartMeta(key, meta); err != nil {
+		t.Fatalf("WritePartMeta 失败: %v", err)
+	}
+	got, err := c.ReadPartMeta(key)
+	if err != nil {
+		t.Fatalf("ReadPartMeta 失败: %v", err)
+	}
+	if got.Version != PartMetaVersion || got.Key != key || got.Digest != meta.Digest ||
+		got.Size != meta.Size || got.SHA256 != meta.SHA256 || got.Source != meta.Source {
+		t.Errorf("元数据往返不一致: got %+v", got)
+	}
+
+	// 孤儿元数据（对应半截不存在）被 Clean 删除
+	if removed := c.Clean(); removed != 1 {
+		t.Errorf("Clean 应删除 1 个孤儿元数据，实际 %d", removed)
+	}
+	if _, err := os.Stat(c.PartMetaPath(key)); err == nil {
+		t.Error("无主半截元数据应被 Clean 删除")
+	}
+
+	// RemovePart 同时删除半截与元数据（幂等）
+	if err := os.WriteFile(c.PartPath(key), []byte("12345"), 0o644); err != nil {
+		t.Fatalf("写半截失败: %v", err)
+	}
+	if err := c.WritePartMeta(key, meta); err != nil {
+		t.Fatalf("WritePartMeta 失败: %v", err)
+	}
+	c.RemovePart(key)
+	if _, err := os.Stat(c.PartPath(key)); err == nil {
+		t.Error("RemovePart 后半截应不存在")
+	}
+	if _, err := os.Stat(c.PartMetaPath(key)); err == nil {
+		t.Error("RemovePart 后元数据应不存在")
+	}
+}

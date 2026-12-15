@@ -989,7 +989,7 @@ func TestBlobConcurrencyResumePathFullChain(t *testing.T) {
 	fx.fast.setData(content)                      // 补充源：快源（整段立即返回）
 
 	key := prefetchBlobKey(prefetchName, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))
@@ -1100,7 +1100,7 @@ func TestBlobConcurrencyResumeGraceAbortsAllSources(t *testing.T) {
 	fx.fast.setChunk(16<<10, 60*time.Millisecond) // 补充源同样慢：宽限到期前下不完
 
 	key := prefetchBlobKey(prefetchName, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	gw := newBlobConcGatedWriter()
 	served := make(chan struct{})

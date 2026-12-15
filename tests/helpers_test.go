@@ -219,11 +219,37 @@ func (env *testEnv) entryPath(target string) string {
 	return filepath.Join(env.dir, env.keyFor(target))
 }
 
-// seedPart 预置半截文件（内容 = blob 原文前缀 data[:n]），模拟上次中断残留。
+// seedPart 预置半截文件（内容 = blob 原文前缀 data[:n]），模拟上次中断残留；
+// 同步写入与当前版本格式一致的校验元数据（缺失元数据的旧版半截会被来源校验拒绝）。
 func (env *testEnv) seedPart(target string, data []byte, n int) {
 	env.t.Helper()
 	if err := os.WriteFile(env.partPath(target), data[:n], 0o644); err != nil {
 		env.t.Fatalf("预置半截文件失败: %v", err)
+	}
+	sum := sha256.Sum256(data[:n])
+	digest := ""
+	if i := strings.Index(target, "/blobs/"); i >= 0 {
+		digest = target[i+len("/blobs/"):]
+	}
+	// 只有传入的 data 确为目标 digest 对应的原文（校验摘要求值一致）时才写入可信元数据；
+	// 用与目标不符的毒数据预置半截时故意不写元数据（模拟旧版本/来源不明的毒半截）。
+	fullSum := sha256.Sum256(data)
+	if digest != "sha256:"+hex.EncodeToString(fullSum[:]) {
+		return
+	}
+	c, err := cache.New(env.dir)
+	if err != nil {
+		env.t.Fatalf("预置半截元数据：构建缓存实例失败: %v", err)
+	}
+	key := env.keyFor(target)
+	if err := c.WritePartMeta(key, cache.PartMeta{
+		Version: cache.PartMetaVersion,
+		Key:     key,
+		Digest:  digest,
+		Size:    int64(n),
+		SHA256:  hex.EncodeToString(sum[:]),
+	}); err != nil {
+		env.t.Fatalf("预置半截元数据失败: %v", err)
 	}
 }
 

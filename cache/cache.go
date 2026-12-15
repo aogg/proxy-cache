@@ -53,6 +53,9 @@ const (
 	// <digest>）流式下载中断/失败时已下载前缀保留为该文件（文件大小即已下载字节数），
 	// 供下次无 Range 完整 GET 从断点拼接续传（见 proxy 包 partial_resume.go）。
 	partPrefix = ".part-"
+	// partMetaPrefix blob 半截文件校验元数据的文件名前缀（.partmeta-<缓存key>）：
+	// 记录半截前缀长度与 sha256，来源不可信/被篡改/旧版本残留的半截一律不复用。
+	partMetaPrefix = ".partmeta-"
 	// partMaxAge 半截文件的孤儿残留判定年龄：最后修改时间早于该年龄的半截文件视为
 	// 孤儿（对应下载早已结束、再无续传请求），由 Clean 一并清理——量级与缓存条目的
 	// 过期 TTL 相当。活跃续传/下载中的半截文件持续被追加写入（mtime 不断刷新），
@@ -317,6 +320,85 @@ func (c *Cache) path(key string) string { return filepath.Join(c.dir, key) }
 // 半截文件内容 = 该 blob 已下载前缀的原文（无缓存文件头），文件大小即已下载字节数。
 func (c *Cache) PartPath(key string) string { return filepath.Join(c.dir, partPrefix+key) }
 
+// PartMetaVersion 半截文件校验元数据的当前格式版本。
+const PartMetaVersion = 1
+
+// PartMeta 半截文件校验元数据（与 .part-<key> 同目录的 .partmeta-<key> 侧车文件）。
+// 只有元数据存在、版本/缓存键/长度/摘要全部与磁盘实际字节一致时，半截才可信可复用；
+// 缺失/不匹配视为来源不可信（旧版本残留、写入被篡改或截断）。
+type PartMeta struct {
+	// Version 元数据格式版本（当前 PartMetaVersion）。
+	Version int `json:"version"`
+	// Key 所属缓存键（防止元数据与半截文件张冠李戴）。
+	Key string `json:"key"`
+	// Digest 目标 blob digest（可空：历史/白盒测试调用方未提供标签；非空时必须匹配）。
+	Digest string `json:"digest,omitempty"`
+	// Size 元数据覆盖的半截前缀字节数（文件前 Size 字节）。
+	Size int64 `json:"size"`
+	// SHA256 上述 Size 字节前缀的 sha256 十六进制摘要（小写）。
+	SHA256 string `json:"sha256"`
+	// Source 可选观测来源（续传命中的候选 URL）。
+	Source string `json:"source,omitempty"`
+	// UpdatedAt 元数据最后更新时间（Unix 秒）。
+	UpdatedAt int64 `json:"updated_at,omitempty"`
+}
+
+// PartMetaPath 返回半截校验元数据文件完整路径（dir/.partmeta-<key>）。
+func (c *Cache) PartMetaPath(key string) string {
+	return filepath.Join(c.dir, partMetaPrefix+key)
+}
+
+// WritePartMeta 原子写入半截校验元数据（同目录临时文件 + rename；失败返回错误）。
+func (c *Cache) WritePartMeta(key string, m PartMeta) error {
+	m.Version = PartMetaVersion
+	m.Key = key
+	data, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("序列化半截元数据失败: %w", err)
+	}
+	tmp, err := os.CreateTemp(c.dir, tmpPrefix+"partmeta-*")
+	if err != nil {
+		return fmt.Errorf("创建半截元数据临时文件失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, werr := tmp.Write(data); werr != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("写半截元数据失败: %w", werr)
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		cleanup()
+		return fmt.Errorf("关闭半截元数据失败: %w", cerr)
+	}
+	if rerr := os.Rename(tmpName, c.PartMetaPath(key)); rerr != nil {
+		cleanup()
+		return fmt.Errorf("落盘半截元数据失败: %w", rerr)
+	}
+	return nil
+}
+
+// ReadPartMeta 读取半截校验元数据；文件不存在或格式非法返回错误。
+func (c *Cache) ReadPartMeta(key string) (PartMeta, error) {
+	var m PartMeta
+	path := c.PartMetaPath(key)
+	st, err := os.Stat(path)
+	if err != nil {
+		return m, err
+	}
+	if st.Size() <= 0 || st.Size() > 64*1024 {
+		return m, fmt.Errorf("半截元数据文件大小异常（%d）", st.Size())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, fmt.Errorf("解析半截元数据失败: %w", err)
+	}
+	return m, nil
+}
+
 // PartSize 返回半截文件当前大小（字节）；文件不存在返回 ok=false。并发语义：调用方
 // （proxy 包）以按 key 的写锁串行化半截文件的写侧操作，本读取仅作快照观测。
 func (c *Cache) PartSize(key string) (int64, bool) {
@@ -333,6 +415,9 @@ func (c *Cache) PartSize(key string) (int64, bool) {
 func (c *Cache) RemovePart(key string) {
 	if err := os.Remove(c.PartPath(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		slog.Warn("删除 blob 半截文件失败", "file", c.PartPath(key), "err", err)
+	}
+	if err := os.Remove(c.PartMetaPath(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("删除 blob 半截元数据失败", "file", c.PartMetaPath(key), "err", err)
 	}
 }
 
@@ -807,6 +892,25 @@ func (c *Cache) Clean() int {
 					removed++
 				} else if !errors.Is(rmErr, fs.ErrNotExist) {
 					slog.Warn("清理 blob 半截文件失败", "file", full, "err", rmErr)
+				}
+				// 半截随清理删除时一并移除其校验元数据
+				key := strings.TrimPrefix(name, partPrefix)
+				if rmErr := os.Remove(c.PartMetaPath(key)); rmErr == nil {
+					removed++
+				} else if !errors.Is(rmErr, fs.ErrNotExist) {
+					slog.Warn("清理 blob 半截元数据失败", "file", c.PartMetaPath(key), "err", rmErr)
+				}
+			}
+			continue
+		}
+		// blob 半截校验元数据（.partmeta-<key>）：对应半截不存在即孤儿，清理掉
+		if strings.HasPrefix(name, partMetaPrefix) {
+			key := strings.TrimPrefix(name, partMetaPrefix)
+			if _, serr := os.Stat(c.PartPath(key)); errors.Is(serr, fs.ErrNotExist) {
+				if rmErr := os.Remove(full); rmErr == nil {
+					removed++
+				} else if !errors.Is(rmErr, fs.ErrNotExist) {
+					slog.Warn("清理 blob 半截元数据失败", "file", full, "err", rmErr)
 				}
 			}
 			continue

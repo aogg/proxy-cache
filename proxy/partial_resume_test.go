@@ -645,7 +645,7 @@ func TestBlobResumeMainScenario(t *testing.T) {
 	key := prefetchBlobKey(name, digest)
 
 	// 白盒预置半截（模拟上次下载中断保留的前缀）
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
@@ -724,7 +724,7 @@ func TestBlobResumeFallbackOnNon206(t *testing.T) {
 	fx.setManifestSize(digest, int64(len(content)))
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
@@ -789,7 +789,7 @@ func TestBlobResumeCompleteOn416(t *testing.T) {
 	fx.reg.setChunkConfig(1024, 0)
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content) // 半截 = 完整内容（上次下载只差最后确认）
+	fx.s.savePartialPart(fx.disk, key, content, dockerLogInfo{digest: digest}) // 半截 = 完整内容（上次下载只差最后确认）
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
@@ -859,7 +859,7 @@ func TestBlobResumeDistrustsUnverifiable416(t *testing.T) {
 		fx.setManifestSize(digest, int64(len(content)))
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:1000])
+		fx.s.savePartialPart(fx.disk, key, content[:1000], dockerLogInfo{digest: digest})
 		w := httptest.NewRecorder()
 		fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
 		assertSafeAbort(t, fx, 1000, key, w)
@@ -882,7 +882,7 @@ func TestBlobResumeDistrustsUnverifiable416(t *testing.T) {
 		fx.setManifestSize(digest, int64(len(content)))
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:1000])
+		fx.s.savePartialPart(fx.disk, key, content[:1000], dockerLogInfo{digest: digest})
 		w := httptest.NewRecorder()
 		fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
 		assertSafeAbort(t, fx, 1000, key, w)
@@ -937,7 +937,7 @@ func TestBlobResumeReminderLogsIsolatedGap(t *testing.T) {
 	fx.reg.setChunkConfig(2048, 0)
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:1000])
+	fx.s.savePartialPart(fx.disk, key, content[:1000], dockerLogInfo{digest: digest})
 	// 半截 mtime 回拨 90s：模拟「客户端断开 90 秒后才回来重试」（半截 mtime = 上次中断时刻）
 	partPath := fx.disk.PartPath(key)
 	past := time.Now().Add(-90 * time.Second)
@@ -980,7 +980,7 @@ func TestBlobResumeTruncateOnShortEOF(t *testing.T) {
 	fx.reg.setShort(digest, int64(short)) // 只发剩余区间前 short 字节后干净 EOF
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
@@ -1031,7 +1031,7 @@ func TestBlobResumeConcurrentMerge(t *testing.T) {
 
 	target := "v2/" + name + "/blobs/" + digest
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:half])
+	fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 	// 执行方：首个客户端完整 GET，成为续传执行方（后台运行）
 	execDone := make(chan struct{})
@@ -1142,7 +1142,7 @@ func TestBlobResumeBoundaries(t *testing.T) {
 		fx.reg.setChunkConfig(4096, 0)
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		// 起点 100 > 半截 40：续传不接管（缺口无法补齐），维持旧版 206 透传——客户端
 		// Range 原样发上游、不写缓存、不消费半截，只留一条缺口 Warn 供运维定位。
@@ -1222,7 +1222,7 @@ func TestBlobResumeBoundaries(t *testing.T) {
 		fx.setManifestSize(digest, int64(len(content))) // manifest 先行：立即响应的 CL 依据
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		// 起点 0 = 等价完整 GET（docker/containerd 首次请求的真实形态）：入口剥离 Range
 		// 后走既有半截续传（X-Cache: RESUME），响应侧改写成 206 + 完整 Content-Range；
@@ -1271,7 +1271,7 @@ func TestBlobResumeBoundaries(t *testing.T) {
 		fx.reg.setChunkConfig(4096, 0)
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		w := httptest.NewRecorder()
 		fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
@@ -1581,7 +1581,7 @@ func TestBlobResumeStallWatchdogCutsDeadUpstream(t *testing.T) {
 	defer releaseHold() // 任何退出路径先放行上游 handler，避免卡死 t.Cleanup 的 Close
 
 	key := prefetchBlobKey(name, digest)
-	fx.s.savePartialPart(fx.disk, key, content[:1000])
+	fx.s.savePartialPart(fx.disk, key, content[:1000], dockerLogInfo{digest: digest})
 
 	done := make(chan struct{})
 	w := httptest.NewRecorder()
@@ -1653,12 +1653,11 @@ func TestFinalizeRejectsBlobDigestMismatch(t *testing.T) {
 	}
 }
 
-// TestBlobResumeCompletePoisonPartDiscardedAndSelfHealOnRetry 端到端回归（2026-11-07 现场
-// 2f1083db 事故形态 + 立即响应语义）：毒半截（长度==总长、内容错误）经「416 证实完整」
-// 路径收尾——立即响应下前缀已先回放给客户端，finalize 摘要强校验拒绝入库并丢弃毒半截，
-// 按安全中断截断本次响应（客户端已收的毒前缀由 docker 摘要校验兜底），重试走干净全量
-// 回源自愈：客户端拿到正确原文、缓存=正确原文、无半截残留。
-func TestBlobResumeCompletePoisonPartDiscardedAndSelfHealOnRetry(t *testing.T) {
+// TestBlobResumeLegacyPoisonPartRejectedFirstAttempt 端到端回归（旧容器遗留毒半截 +
+// 来源可信度校验）：没有校验元数据的旧版半截（或来源不明的半截文件）绝不能被续传复用
+// 回放给客户端——校验层在任何字节写出/响应头 commit 之前丢弃半截并按无半截全量回源，
+// 首次请求就拿到正确原文并写缓存（不再依赖客户端 digest 失败后重试自愈）。
+func TestBlobResumeLegacyPoisonPartRejectedFirstAttempt(t *testing.T) {
 	fx := newResumeFixture(t, nil)
 	fx.s.blobDigestVerify = nil
 	content := hubBlobContent(0xf3, 8192)
@@ -1667,7 +1666,7 @@ func TestBlobResumeCompletePoisonPartDiscardedAndSelfHealOnRetry(t *testing.T) {
 	fx.reg.setContent(digest, content)
 	fx.setManifestSize(digest, int64(len(content)))
 	key := prefetchBlobKey(prefetchName, digest)
-	// 预置毒半截：长度 == 真实总长（416 的 Content-Range 总长与半截一致、可「证实完整」）
+	// 预置旧版毒半截：只有 .part 文件，没有当前版本要求的校验元数据（来源不可信）
 	if err := os.WriteFile(fx.disk.PartPath(key), poison, 0o644); err != nil {
 		t.Fatalf("预置毒半截失败: %v", err)
 	}
@@ -1675,40 +1674,36 @@ func TestBlobResumeCompletePoisonPartDiscardedAndSelfHealOnRetry(t *testing.T) {
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))
 
-	// 立即响应头已 commit（毒前缀已回放给客户端——docker 将因摘要不符重试）
+	// 首次请求即拿到正确原文（绝不回放毒前缀），走干净全量回源
 	if w.Code != http.StatusOK {
-		t.Fatalf("Code = %d, want %d（响应头已先行 commit）", w.Code, http.StatusOK)
+		t.Fatalf("Code = %d, want %d", w.Code, http.StatusOK)
 	}
-	if got := w.Header().Get("X-Cache"); got != resumeCacheStatus {
-		t.Errorf("X-Cache = %q, want %q", got, resumeCacheStatus)
+	if got := w.Header().Get("X-Cache"); got != "MISS" {
+		t.Errorf("X-Cache = %q, want MISS（不可信半截已丢弃，按无半截全量回源）", got)
 	}
-	if !bytes.Equal(w.Body.Bytes(), poison) {
-		t.Errorf("截断 body 应为已回放的毒前缀 %d 字节（got %d 字节）", len(poison), w.Body.Len())
+	if !bytes.Equal(w.Body.Bytes(), content) {
+		t.Errorf("首次请求应直接收到正确原文（got %d 字节, want %d 字节）", w.Body.Len(), len(content))
 	}
-	// 毒内容绝不入库；毒半截已随守卫丢弃
-	if _, ok := fx.disk.Get(key); ok {
-		t.Error("毒内容不得入库")
+	// 正确内容已入库；毒半截与元数据均不残留
+	if e, ok := fx.disk.Get(key); !ok || !bytes.Equal(e.Body, content) {
+		t.Error("首次请求后缓存应为完整正确原文")
 	}
 	if _, err := os.Stat(fx.disk.PartPath(key)); !errors.Is(err, fs.ErrNotExist) {
-		t.Error("毒半截应已丢弃")
+		t.Error("不可信半截应已丢弃")
 	}
-	// 留痕：摘要不符拒绝入库
-	if !strings.Contains(fx.logBuf.String(), "摘要不符") {
-		t.Error("应留痕「blob 回源内容摘要不符」日志")
+	if _, err := os.Stat(fx.disk.PartMetaPath(key)); !errors.Is(err, fs.ErrNotExist) {
+		t.Error("不可信半截的校验元数据不应残留")
 	}
-	// 上游恰 1 路：Range 探测（416 证实完整）；安全中断后不再本请求内降级，全量由重试触发
-	if n := fx.reg.rec.calls(digest); n != 1 {
-		t.Errorf("上游 blob 回源 %d 次, want 1（Range 探测；全量由重试触发）", n)
+	logs := fx.logBuf.String()
+	if !strings.Contains(logs, "半截文件来源不可信") {
+		t.Errorf("应留痕「半截文件来源不可信」日志，实际:\n%s", logs)
 	}
-
-	// docker 重试：无半截 → 干净全量回源拿到正确原文并入库（自愈闭环）
-	w2 := httptest.NewRecorder()
-	fx.s.ServeHTTP(w2, prefetchBlobTestRequest(prefetchName, digest))
-	if !bytes.Equal(w2.Body.Bytes(), content) {
-		t.Errorf("重试应拿到正确原文（got %d 字节, want %d 字节）", w2.Body.Len(), len(content))
+	if !strings.Contains(logs, "校验元数据") && !strings.Contains(logs, "sha256") {
+		t.Errorf("丢弃原因应说明校验元数据缺失/不符，实际:\n%s", logs)
 	}
-	if e, ok := fx.disk.Get(key); !ok || !bytes.Equal(e.Body, content) {
-		t.Error("重试后缓存应为完整正确原文")
+	// 上游恰收到 1 次完整 GET（无 Range）：不回放毒半截，无需重试
+	if rs := fx.reg.rangesOf(digest); !rangesEqual(rs, []string{""}) {
+		t.Errorf("上游收到的 Range 头 = %v, want [\"\"]（干净全量回源）", rs)
 	}
 }
 
@@ -1726,10 +1721,9 @@ func TestBlobResumeStreamingPoisonTailNotCached(t *testing.T) {
 	fx.reg.setContent(digest, content)
 	fx.reg.setPoisonTail(digest, poisonTail)
 	key := prefetchBlobKey(prefetchName, digest)
-	// 预置合法前缀半截
-	if err := os.WriteFile(fx.disk.PartPath(key), prefix, 0o644); err != nil {
-		t.Fatalf("预置半截前缀失败: %v", err)
-	}
+	// 预置带校验元数据的合法前缀半截（来源可信；本用例专测上游剩余区间回毒尾巴时
+	// 写缓存前摘要强校验的最终兜底——来源可信度校验无法提前证明未知尾巴内容）
+	fx.s.savePartialPart(fx.disk, key, prefix, dockerLogInfo{digest: digest})
 
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))

@@ -244,7 +244,7 @@ func TestBlobRangePositiveStartResume(t *testing.T) {
 		fx.reg.setChunkConfig(4096, 0)
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		r := prefetchBlobTestRequest(name, digest)
 		r.Header.Set("Range", fmt.Sprintf("bytes=%d-", half))
@@ -291,7 +291,7 @@ func TestBlobRangePositiveStartResume(t *testing.T) {
 		fx.reg.setChunkConfig(4096, 0)
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		r := prefetchBlobTestRequest(name, digest)
 		r.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
@@ -335,7 +335,7 @@ func TestBlobRangePositiveStartResume(t *testing.T) {
 		fx.reg.setChunkConfig(4096, 0)
 
 		key := prefetchBlobKey(name, digest)
-		fx.s.savePartialPart(fx.disk, key, content[:half])
+		fx.s.savePartialPart(fx.disk, key, content[:half], dockerLogInfo{digest: digest})
 
 		r := prefetchBlobTestRequest(name, digest)
 		r.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))

@@ -99,6 +99,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -271,7 +273,11 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 	defer mu.Unlock()
 	path := disk.PartPath(key)
 	if st, err := os.Stat(path); err == nil && st.Size() >= total {
-		return true // 已有相同或更长前缀：保持不动（进度不回退，视为已保留）
+		// 已有相同/更长前缀且带可信校验元数据：保持不动（进度不回退）；旧版本无元数据
+		// 或元数据不匹配的不可信半截不参与进度比较，直接用本次已校验流重写覆盖
+		if partMetaMatchesSize(disk, key, st.Size()) {
+			return true
+		}
 	}
 	// 流式重写：临时文件逐块写入后原子 rename（正文不整份进内存，也不出现半成品正式半截）
 	tmp, terr := os.CreateTemp(disk.Dir(), bodySpoolPattern)
@@ -291,7 +297,8 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 	if rerr != nil {
 		return fail(fmt.Errorf("读取已下载前缀失败: %w", rerr))
 	}
-	_, cerr := io.CopyBuffer(tmp, rd, make([]byte, streamChunkSize))
+	hasher := sha256.New()
+	_, cerr := io.CopyBuffer(io.MultiWriter(tmp, hasher), rd, make([]byte, streamChunkSize))
 	_ = rd.Close()
 	if cerr != nil {
 		return fail(fmt.Errorf("写入半截临时文件失败: %w", cerr))
@@ -305,6 +312,18 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 	if rnerr := os.Rename(tmpName, path); rnerr != nil {
 		_ = os.Remove(tmpName)
 		return fail(fmt.Errorf("半截文件落盘失败: %w", rnerr))
+	}
+	meta := cache.PartMeta{
+		Version:   cache.PartMetaVersion,
+		Key:       key,
+		Digest:    lab.digest,
+		Size:      total,
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
+		UpdatedAt: time.Now().Unix(),
+	}
+	if merr := disk.WritePartMeta(key, meta); merr != nil {
+		s.log.Warn("写入 blob 半截校验元数据失败（该半截将不可复用）",
+			lab.attrs(dockerLogSourceClient, "key", key, "bytes", total, "file", path, "err", merr)...)
 	}
 	s.log.Info("blob 半截前缀已保留（下载中断，下次无 Range 请求将从断点无感续传）",
 		lab.attrs(dockerLogSourceClient, "key", key, "bytes", total, "file", path)...)
@@ -327,15 +346,34 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 	mu.Lock()
 	defer mu.Unlock()
 	partPath := disk.PartPath(key)
-	if st, err := os.Stat(partPath); err == nil && st.Size() >= size {
+	if st, err := os.Stat(partPath); err == nil && st.Size() >= size && partMetaMatchesSize(disk, key, st.Size()) {
 		s.log.Debug("blob 半截已保留更长前缀，预取半截丢弃（进度不回退）",
 			lab.attrs(dockerLogSourcePrefetch, "key", key, "kept", st.Size(), "dropped", size)...)
 		return
 	}
+	// 先流式计算待改名前缀 sha256（供改名为半截后写校验元数据；常量内存）
+	sum, herr := filePrefixSHA256(tmpPath, size)
 	if err := os.Rename(tmpPath, partPath); err != nil {
 		s.log.Warn("保留预取 blob 半截前缀失败（改名失败，残留由缓存后台清理兜底）",
 			lab.attrs(dockerLogSourcePrefetch, "from", tmpPath, "to", partPath, "err", err)...)
 		return
+	}
+	if herr != nil {
+		s.log.Warn("预取 blob 半截前缀校验摘要计算失败（该半截将不可复用）",
+			lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "err", herr)...)
+	} else {
+		meta := cache.PartMeta{
+			Version:   cache.PartMetaVersion,
+			Key:       key,
+			Digest:    lab.digest,
+			Size:      size,
+			SHA256:    sum,
+			UpdatedAt: time.Now().Unix(),
+		}
+		if merr := disk.WritePartMeta(key, meta); merr != nil {
+			s.log.Warn("写入预取 blob 半截校验元数据失败（该半截将不可复用）",
+				lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "err", merr)...)
+		}
 	}
 	s.log.Info("blob 半截前缀已保留（预取下载中断，下次无 Range 请求将从断点无感续传）",
 		lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "file", partPath)...)
@@ -683,6 +721,22 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	n, ok := disk.PartSize(key)
 	if !ok || n <= 0 {
 		return s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+	}
+	// 半截来源可信度校验（先于任何前缀回放/响应头 commit）：元数据缺失/不匹配或被篡改
+	// 的半截绝不复用，丢弃后按无半截处理（完整 GET 降级全量回源、区间请求走 206 透传）
+	vp, _ := s.verifyPartialPart(disk, key, target, labels, eff)
+	if vp == nil {
+		if hasRange {
+			return nil, false, errResumePartialUnusable
+		}
+		return s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+	}
+	n = vp.size
+	if hasRange && spec.start > n {
+		s.log.Warn("blob 区间请求起点超出已校验半截长度（中间缺一段，改走旧版 206 透传）",
+			labels.attrs(dockerLogSourceResume, "rule", eff.Rule,
+				"range_start", spec.start, "part_bytes", n, "gap_bytes", spec.start-n)...)
+		return nil, false, errResumePartialUnusable
 	}
 
 	// 断开续传提醒（观测需求：客户端断开后再来续传时，日志要一眼可辨「这是断点续传」，
@@ -1224,6 +1278,18 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// written 追加游标 = 半截文件当前字节数（appendPartChunk 以此做一致性校验）：
 	// 它是「已确认输出」的长度（半截文件即完整 blob 的前缀），进度日志/对账/收尾都按它算。
 	written := n
+	// 失败/中断收尾若已追加密钥新前缀：刷新半截校验元数据（进度不回退；成功写缓存或
+	// 丢弃半截时文件已不存在，本 defer 自动跳过；已校验前缀哈希状态随追加滚动更新）
+	defer func() {
+		if written <= vp.size {
+			return
+		}
+		src := ""
+		if upRes != nil {
+			src = upRes.url
+		}
+		s.updatePartialPartMeta(disk, key, target, src, written, vp.hash)
+	}()
 	// 进度日志开关与基线（与客户端流式路径同一节拍；区间速率按自上次输出起算）
 	progressInterval := eff.ProgressLogInterval
 	lastProgressAt := time.Now()
@@ -1258,6 +1324,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		if aerr := s.appendPartChunk(disk, key, paf, written, p); aerr != nil {
 			return aerr
 		}
+		_, _ = vp.hash.Write(p)
 		written += int64(len(p))
 		prog.addBytes(len(p)) // 活跃下载周期汇总累加（剩余区间增量；半截前缀已计入初始值）
 		if berr := ent.writeBroadcast(p); berr != nil {
@@ -1731,6 +1798,20 @@ func (s *Server) tryServeBlobResume(w http.ResponseWriter, r *http.Request, key,
 			parseDockerLogInfo(target).attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
 				"range_start", spec.start, "part_bytes", n, "target", truncate(target, 300))...)
 		rangePassthrough()
+		return true
+	case errors.Is(err, errResumePartialUnusable):
+		// 半截来源不可信/校验失败（已丢弃）：未向客户端写出任何字节，按无半截处理——
+		// 区间请求维持旧版 206 透传兜底（绝不回放毒前缀）；完整 GET 理论上已在执行方内
+		// 降级全量回源，这里兜底再走一次干净全量回源
+		if hasRange {
+			s.log.Warn("blob 半截文件不可复用，区间请求改走旧版 206 透传",
+				parseDockerLogInfo(target).attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
+					"range_start", spec.start, "target", truncate(target, 300))...)
+			rangePassthrough()
+			return true
+		}
+		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+		streamingError(ferr, committed)
 		return true
 	case errors.Is(err, errStreamingCommitted):
 		// 本调用是续传执行方且 commit 后失败：底层原因已留痕（读上游失败=Error、客户端
