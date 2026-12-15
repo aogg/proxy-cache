@@ -864,6 +864,25 @@ func (run *chunkDownloadRun) taskGuardAtContext(ctx context.Context, task *chunk
 	return data, ok
 }
 
+// invalidateGuardAt 失效该片在绝对偏移 offset 的 guard 缓存（尤其 unavailable=true 记录），
+// 使后续重试重新向胜者源取 guard 对账；其它偏移缓存不受影响。guard 不可得不是源坏，
+// 绝不能因为一次取消/胜者源临时失败把「不可用」永久缓存成源内容问题。
+func (run *chunkDownloadRun) invalidateGuardAt(task *chunkTask, offset int64) {
+	if task == nil {
+		return
+	}
+	task.guardMu.Lock()
+	kept := task.guardCache[:0]
+	for _, e := range task.guardCache {
+		if e.offset == offset {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	task.guardCache = kept
+	task.guardMu.Unlock()
+}
+
 // fetchGuardAt 向胜者候选发一条 Range 取 offset 处的 guard 字节（不缓存、不持锁）：
 //   - 长度 = min(64KB, 该片剩余字节)：片尾不足 64KB 时只取剩余部分；
 //   - 复用胜者候选的连接配置（http-proxy/insecure/auth/超时），绝不另造回源逻辑；

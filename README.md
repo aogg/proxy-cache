@@ -675,7 +675,7 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 - 非胜者源拉某片时，从本次 Range 起点（`offset`）起的**这段 64KB**（不足取整片）先与「胜者源**同偏移**的 64KB」逐字节比较：胜者 guard 用一条独立 64KB Range 请求取得，**按偏移缓存**（每片最多缓存 2 个偏移，FIFO 覆盖最早项）；不一致立即判该源坏、该片从 `received` 续拉给其它源，**坏字节绝不进入客户端流与缓存**；
 - 对账的**对齐前提（按偏移，不按片起点）**：`received==0` 时 `offset = 片起点`；换源续拉（`received>0`）时 `offset = start+received`，guard 必须按这个偏移取——**绝不拿片起点 guard 去比片中部字节**（错位 1 字节就会误判该源内容不一致）。这是 review 必修项：换源后的字节同样要做内容对账，不允许「切源后完全不对账」；
 - 对账的**判源口径**：只有 `errors.Is(gerr, errChunkGuardMismatch)` 才判源坏。该片已被并发作废（`errChunkAbandoned`）/ 本流已终止（`errChunkAborted`）/ 客户端断开时只 requeue 或退出，**绝不判源坏**（实测误判：日志里 `err=分片已作废` 却按 `guard_mismatch` 剔除源，而该源与胜者同偏移 64KB 的 sha256 完全一致）；
-- 胜者本身取不到 guard（不支持 Range / 请求失败）时跳过跨源对账，但输出一次 Warn（本次只做 Content-Range + 最终 sha256/长度校验）；
+- 胜者本身取不到 guard（不支持 Range / 请求失败）时：总开关关闭的旧路径跳过跨源对账并输出一次 Warn（本次只做 Content-Range + 最终 sha256/长度校验）；总开关开启时按「该路不可用/非源坏」处理——不标坏源、不计窗口失败，失效该偏移 guard 缓存后退避重试/换源，多次仍不可得走胜者单流兜底，只有真实 guard 字节不一致才按 `guard_mismatch` 判源坏；
 - 写缓存前的 sha256/长度强校验完全不变。
 
 ### 失败与降级（已发字节绝不回退、不重复）

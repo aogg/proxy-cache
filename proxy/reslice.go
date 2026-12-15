@@ -4,10 +4,10 @@
 //  1. 客户端进度 c=run.next 落在某原定分片内；
 //  2. 平均速度可用：1s 窗口采样、至少 3 个有效样本（参考 aria2）；连续 2 个窗口零增长
 //     判为停滞（客户端不读/暂停，非上游慢）→ 不再分片、不换源；
-//  3. 片速 v_k 低于阈值：默认按公平份额归一化 v_k < ratio × v_avg / lanes_eff（ratio
-//     默认 0.60；单路时等价字面 60%），可配置 a-slow-share-normalize=false 切回字面；
-//     <30%（a-severe-ratio）记严重慢速日志；
-//  4. 5 秒预估公式：v_pred=min(v_k, v_avg/lanes_eff)，c5=c+ceil(5s×v_pred)；
+//  3. 片速 v_k 低于阈值：默认按字面 v_k < ratio × v_avg（ratio 默认 0.60），可配置
+//     a-slow-share-normalize=true 切到公平份额 v_k < ratio × v_avg / lanes_eff
+//     （单路时两者等价）；<30%（a-severe-ratio）记严重慢速日志；
+//  4. 5 秒预估公式：v_pred=min(v_k, v_avg/lanes_eff)（lanes_eff≥1），c5=c+ceil(5s×v_pred)；
 //     新分片起点 R0 向上对齐块边界，第二新片起点 R1=R0+常规片大小；原片收缩到
 //     min(原终点, R1-1)，即原片下载到第 2 个新分片开始位置停止；
 //  5. 防抖：每 run 最多 maxReslice（默认 2）次，间隔 ≥ reslice-min-interval（默认 3s）。
@@ -138,11 +138,11 @@ func (run *chunkDownloadRun) resliceLocalProgressLocked() (int, *chunkShard, int
 // 采样与判定在 run.mu 下完成，应用再分片后唤醒等待方。返回是否执行了再分片。
 func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
 	ab := run.ab
-	if ab == nil || !ab.resliceEnabled || ab.level != levelA || run.aborted {
+	if ab == nil || !ab.resliceEnabled {
 		return false
 	}
 	run.mu.Lock()
-	if run.aborted || ab.done || run.next > run.planEnd {
+	if run.aborted || ab.done || ab.level != levelA || run.next > run.planEnd {
 		run.mu.Unlock()
 		return false
 	}
@@ -361,9 +361,12 @@ func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
 		if t == nil || t.abandoned || t.state == chunkTaskFailed {
 			continue
 		}
-		// 被更高代数新网格覆盖且不再需要的旧任务（含跨 R0 边界、游标已到 R0 后不再是驱动的
-		// 旧任务，以及已校验/校验中任务）：作废并释放 WS 缓冲槽，避免占槽塌缩。
-		if t != driver && t.resliceGen < maxGen && t.end >= newGridStart {
+		// 被更高代数新网格覆盖且不再需要的旧任务：仅当任务完全被新网格覆盖（start>=R0），
+		// 或游标已到达/越过新网格起点（next>=R0 && end>=R0，跨 R0 旧任务此时才可弃）时作废；
+		// 游标仍在 R0 前时保留跨 R0 旧任务，否则 [t.start,R0-1] 会形成无驱动任务的区间空洞，
+		// 游标到达时报「分片计划未覆盖偏移」。r0 非块对齐（竞速首块放大）时尤其会命中此场景。
+		if t != driver && t.resliceGen < maxGen &&
+			(t.start >= newGridStart || (next >= newGridStart && t.end >= newGridStart)) {
 			if t.res != nil {
 				res := t.res
 				t.res = nil
@@ -380,14 +383,17 @@ func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
 			run.releaseWSBufferSlotLocked(t)
 			continue
 		}
-		if t.verified || t.verifying {
-			// 已校验/校验中任务：其缓冲受校验线程持有，不在此裁剪；若需要丢弃由合并
-			// 游标自然跳过或上面的取代分支作废。
+		if t.verifying {
+			// 校验中任务缓冲已移交校验线程（task.buf=nil），绝不在校验线程持有时裁剪。
 			continue
 		}
-		if t.state == chunkTaskDone || t.state == chunkTaskFailed {
+		if t.state == chunkTaskFailed {
 			continue
 		}
+		// 注意：state=chunkTaskDone / verified=true 的任务也可能持有超前于游标的缓冲
+		// （reslice 重叠区：新网格任务先读完、游标随后从跨 R0 旧任务越过 R0 才到达新任务
+		// 起点），必须在 actualStart<next 时裁剪已交付前缀，否则会把重叠区字节重复写出。
+		// 已校验任务校验已结束（verifying=false），裁剪头部剩余字节不影响已完成的校验。
 		if t.bufBytes <= 0 {
 			continue
 		}
@@ -504,12 +510,9 @@ func (run *chunkDownloadRun) abSevereRatioVal() float64 {
 	return 0.30
 }
 
-// run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 true）。
+// run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 false=字面 0.60×v_avg）。
 func (run *chunkDownloadRun) abSlowNormalizeVal() bool {
-	// 直接构造 Options 的测试/路径：字段零值为 false 时按默认 true 处理会与显式 false
-	// 歧义；约定 Options 必须经 config.ResolveOptions 或显式设置。为保持默认规划口径，
-	// 只有当 eff 显式关闭（且总开关配置来自 ResolveOptions 默认 true）才关闭：
-	// 这里用 ChunkedDownloadMultiSourceAB 模式下的默认 true 语义——由 newChunkDownloadRun
-	// 写入 abSlowNormalize 快照更明确，见 run.abSlowNormalize。
+	// 由 newChunkDownloadRun 按生效配置写入 abSlowNormalize 快照（默认 false，显式
+	// a-slow-share-normalize=true 才归一化公平份额）。
 	return run.abSlowNormalize
 }

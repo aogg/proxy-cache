@@ -1069,7 +1069,7 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 	// 新引擎（总开关开启且 b-shard 开启）：预取 blob 走统一多源分片引擎（B 级）。
 	chunkHandled := false
 	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadBShardEnabled {
-		handled, cerr := s.runPrefetchBlobChunkEngine(req, res, candidates, key, target, digest, labels, eff, ent,
+		handled, cerr := s.runPrefetchBlobChunkEngine(ctx, req, res, candidates, key, target, digest, labels, eff, ent,
 			func(p []byte) error {
 				if err := ent.writeBroadcast(p); err != nil {
 					return err
@@ -1111,14 +1111,22 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 	if !chunkHandled && res.body != nil {
 		pr := &progressReader{r: res.body, wd: res.wd}
 		buf := make([]byte, streamChunkSize)
-		// 预取单流与 manifest 请求断开解耦（req.Context 在 manifest 响应返回后已取消），
-		// 使用 run 级/WithoutCancel 派生上下文；取消错误必须中止读循环。
-		streamCtx, cancelStream := context.WithCancel(context.WithoutCancel(req.Context()))
+		// 预取单流与 manifest 请求断开解耦，但保留 blob 独立任务 ctx 的 deadline/取消：
+		// 超时能打断阻塞读（关闭上游连接）与限速等待，不能悬挂。
+		streamCtx, cancelStream := context.WithCancel(ctx)
 		defer cancelStream()
+		stopClose := context.AfterFunc(streamCtx, func() { res.Close() })
+		defer stopClose()
 		for {
+			if streamCtx.Err() != nil {
+				return fail(streamCtx.Err())
+			}
 			n, rerr := pr.Read(buf)
 			if n > 0 {
 				if terr := chunkNetRecvThrottle(streamCtx, int64(n)); terr != nil {
+					if ctxErr := streamCtx.Err(); ctxErr != nil {
+						return fail(ctxErr)
+					}
 					return fail(fmt.Errorf("预取流式回源限速等待取消（%s）: %w", res.url, terr))
 				}
 				if err := ent.writeBroadcast(buf[:n]); err != nil {
@@ -1127,6 +1135,9 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 				prog.addBytes(n) // 活跃下载周期汇总累加
 			}
 			if rerr != nil {
+				if ctxErr := streamCtx.Err(); ctxErr != nil {
+					return fail(ctxErr)
+				}
 				if errors.Is(rerr, io.EOF) {
 					break // 完整读完：磁盘前缀即完整 body，半截数据不存在，可以入库
 				}
@@ -1162,6 +1173,19 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 	// maybePrefetchImageLayers 内部静默返回）；写缓存日志按本路来源标注 source=prefetch
 	//（预取写者，与客户端主路径区分）。临时文件归 hub 条目所有（订阅者可能仍在读前缀），
 	// 因此 BodyStream.Temp=false：cache.Set 复制完成后只改指向、不删除该文件。
+	// 任务超时/取消后绝不落盘（即使读到 EOF 也按取消处理）；归属复核：预取 side 的
+	// 归属/activeB 由 prefetchOneBlob 外层持有至 finalize 之后，若期间已被 A 接管
+	// （owner.runID 变化），放弃写缓存避免与 A 双写。
+	if err := ctx.Err(); err != nil {
+		ent.finishFailed(err)
+		return nil, err
+	}
+	if bOwner != nil {
+		if o := chunkLevelMgr.ownerOf(key); o == nil || o.runID != bOwner.runID {
+			ent.finishFailed(errABOwnerConflict)
+			return nil, errABOwnerConflict
+		}
+	}
 	written := ent.writtenOf()
 	entry := &cache.Entry{
 		Status:     res.status,

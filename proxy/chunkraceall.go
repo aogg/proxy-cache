@@ -100,6 +100,7 @@ func (run *chunkDownloadRun) checkABRaceResponse(ctx context.Context, task *chun
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, cerr, chunkSourceFailure{}, false, false
 			}
+			run.invalidateGuardAt(task, task.start)
 			return nil, fmt.Errorf("%w: 偏移 %d", errABGuardUnavailable, task.start),
 				chunkSourceFailure{}, false, true
 		}
@@ -233,6 +234,8 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 
 	// 竞速上下文：A 到达抢占 B 时由 preemptForA 取消（立即关闭备路/落败路）。
 	raceCtx, cancelRace := context.WithCancel(run.runContext())
+	// 所有返回路径（含收口/异常早退）都必须释放 raceCtx，避免 context 泄漏（vet 校验）。
+	defer cancelRace()
 	// 跟踪竞速期间的所有流与备路 ctx：取消时立即关闭/取消（胜出流在选定后 untrack，
 	// 登记 task.res 由 abortAll/pauseB 统一关闭，绝不留悬挂连接）。
 	var trackMu sync.Mutex
@@ -298,14 +301,33 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		trackedStreams = nil
 		trackedPaths = nil
 		trackMu.Unlock()
-		for _, st := range streams {
-			st.Close()
-		}
+		// 先取消各路 ctx 再关闭流：让读取协程看到的是「主动取消」而非源读失败，
+		// 避免落败/被取消的竞速路被误判源坏并计入窗口失败。
 		for _, p := range pathsCopy {
 			if p != nil && p.cancel != nil {
 				p.cancel()
 			}
 		}
+		for _, st := range streams {
+			st.Close()
+		}
+	}
+	// 主路独立可取消 ctx（与备路 pathCtx 对称）：胜出主路的流 ctx 绝不能被 cancelRace
+	// 连带取消（否则 readTask 读到取消错误 → 误重排/重复 Range/误计源失败）。
+	mainPathCtx, cancelMain := context.WithCancel(run.runContext())
+	mainPath := &abRacePath{which: 0, cancel: cancelMain}
+	if !trackPath(mainPath) {
+		cancelMain()
+		for _, p := range paths {
+			releasePath(p, nil)
+		}
+		run.mu.Lock()
+		sh.raced = false
+		run.mu.Unlock()
+		if !run.isAborted() && !run.completed() {
+			run.requeueTask(task)
+		}
+		return true
 	}
 	cancelID := run.registerABRaceCancel(func() {
 		cancelRace()
@@ -314,6 +336,8 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	if cancelID == 0 {
 		// merge 收口已开始（abRaceStopped）：归还本次预占的备源票/active，恢复 raced，
 		// 不再启动任何竞速协程。
+		untrackPath(mainPath)
+		cancelMain()
 		for _, p := range paths {
 			releasePath(p, nil)
 		}
@@ -346,12 +370,12 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 
 	// 主路流：首块允许接管胜者既有连接（快速出首字节，不额外建连）
 	results := make(chan raceReadResult, len(paths)+1)
-	// 主路读取协程
+	// 主路读取协程（使用独立 mainPathCtx，胜出后不被 cancelRace 连带取消）
 	if !run.startABRaceGoroutine(func() {
-		st, usedWinner, err := run.openTaskStreamContext(raceCtx, task, task.start, mainSrc, useWinner)
+		st, usedWinner, err := run.openTaskStreamContext(mainPathCtx, task, task.start, mainSrc, useWinner)
 		if err != nil {
 			results <- raceReadResult{which: 0, err: err,
-				sourceFault: !isRaceCanceled(err, raceCtx) && !run.isPausedB() && !run.isAborted(),
+				sourceFault: !isRaceCanceled(err, mainPathCtx) && !run.isPausedB() && !run.isAborted(),
 				kind:        chunkFailureConnect}
 			return
 		}
@@ -359,16 +383,16 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 			results <- raceReadResult{which: 0, stream: st, err: errChunkAborted}
 			return
 		}
-		guard, verr, kind, fault, guardUnavail := run.checkABRaceResponse(raceCtx, task, mainSrc, st, usedWinner)
+		guard, verr, kind, fault, guardUnavail := run.checkABRaceResponse(mainPathCtx, task, mainSrc, st, usedWinner)
 		if verr != nil {
 			results <- raceReadResult{which: 0, stream: st, err: verr, kind: kind,
-				sourceFault: fault && !isRaceCanceled(verr, raceCtx), guardUnavailable: guardUnavail,
-				canceled: isRaceCanceled(verr, raceCtx)}
+				sourceFault: fault && !isRaceCanceled(verr, mainPathCtx), guardUnavailable: guardUnavail,
+				canceled: isRaceCanceled(verr, mainPathCtx)}
 			return
 		}
 		prefix, rerr := run.readRacePrefix(task, st, threshold)
 		if rerr != nil {
-			fault := !isRaceCanceled(rerr, raceCtx) && !run.isPausedB() && !run.isAborted()
+			fault := !isRaceCanceled(rerr, mainPathCtx) && !run.isPausedB() && !run.isAborted()
 			results <- raceReadResult{which: 0, prefix: prefix, stream: st, err: rerr,
 				sourceFault: fault, kind: chunkFailureRead, canceled: !fault}
 			return
@@ -382,6 +406,8 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		}
 		results <- raceReadResult{which: 0, prefix: prefix, stream: st}
 	}) {
+		untrackPath(mainPath)
+		cancelMain()
 		cancelRace()
 		for _, p := range paths {
 			releasePath(p, nil)
@@ -475,8 +501,13 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 				}
 				untrackPath(winnerPath)
 				winnerCancel = winnerPath.cancel
-			} else if winnerStream != nil && winnerStream.res != nil {
-				untrackStream(winnerStream.res)
+			} else {
+				// 主路胜出：untrack 主流与主路 ctx（胜出流 ctx 不得被 cancelRace 取消）。
+				if winnerStream != nil && winnerStream.res != nil {
+					untrackStream(winnerStream.res)
+				}
+				untrackPath(mainPath)
+				winnerCancel = cancelMain
 			}
 			break
 		}

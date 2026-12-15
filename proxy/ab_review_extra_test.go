@@ -265,16 +265,21 @@ func TestABGuardUnavailableStrictRejectsNonWinner(t *testing.T) {
 	run.mu.Lock()
 	removed := nonWinner.removed
 	reason := nonWinner.removeReason
+	failures := nonWinner.failures
+	windowFailures := run.windowFailures
 	pending := task.state == chunkTaskPending
 	received := task.received
 	bufBytes := task.bufBytes
 	winnerRemoved := winnerSrc.removed
 	run.mu.Unlock()
-	if !removed {
-		t.Fatalf("guard 不可得时非胜者源应被拒绝/换源(剔除)，reason=%q\n%s", reason, logBuf.String())
+	if removed {
+		t.Fatalf("guard 不可得是「该路不可用/非源坏」，绝不能剔除健康非胜者源，reason=%q\n%s", reason, logBuf.String())
+	}
+	if failures != 0 || windowFailures != 0 {
+		t.Fatalf("guard 不可得不得累计源失败或窗口失败：failures=%d windowFailures=%d", failures, windowFailures)
 	}
 	if !pending {
-		t.Fatalf("guard 不可得后任务应重新排队换源，state=%v", task.state)
+		t.Fatalf("guard 不可得后任务应重新排队重试/换源，state=%v", task.state)
 	}
 	if received != 0 || bufBytes != 0 {
 		t.Fatalf("未对账字节绝不能进入缓冲：received=%d buf=%d", received, bufBytes)
@@ -282,8 +287,12 @@ func TestABGuardUnavailableStrictRejectsNonWinner(t *testing.T) {
 	if winnerRemoved {
 		t.Fatal("胜者源不应因 guard 不可得被误判坏（不得默认信任非胜者但也不能误伤胜者）")
 	}
-	if !strings.Contains(logBuf.String(), "跨源 guard 不可用") {
-		t.Fatalf("应记录 guard 不可用拒绝\n%s", logBuf.String())
+	logs := logBuf.String()
+	if !strings.Contains(logs, "跨源 guard 不可用") {
+		t.Fatalf("应记录 guard 不可用拒绝\n%s", logs)
+	}
+	if strings.Contains(logs, "guard_mismatch") || strings.Contains(logs, "多源分片剔除一个源") {
+		t.Fatalf("guard 不可得不得按 guard_mismatch 判源坏/写剔除日志\n%s", logs)
 	}
 }
 

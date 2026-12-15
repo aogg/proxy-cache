@@ -138,8 +138,8 @@ func shardRaceThreshold(shardLen int64, ratio float64) int64 {
 }
 
 // aSlowThreshold 计算 A 级卡顿判定阈值：
-//   - normalize=true（默认）：公平份额归一化，thr = ratio × v_avg / lanes_eff；
-//   - normalize=false：字面 thr = ratio × v_avg；
+//   - normalize=false（默认）：字面 thr = ratio × v_avg；
+//   - normalize=true：公平份额归一化，thr = ratio × v_avg / lanes_eff；
 //
 // lanes_eff 至少 1（单路时两者等价）。
 func aSlowThreshold(vAvg float64, lanesEff int, ratio float64, normalize bool) float64 {

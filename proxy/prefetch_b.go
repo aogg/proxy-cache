@@ -13,6 +13,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,11 +28,14 @@ var errPrefetchChunkWrite = errors.New("预取分片写入失败")
 // runPrefetchBlobChunkEngine 在预取 blob 首次响应已写好、剩余 body 待读时，尝试由
 // 统一分片引擎（B 级）接管。返回值 handled=true 表示已由引擎处理（err 为引擎结果）；
 // handled=false 表示不满足分片条件，调用方继续旧单流读循环。
-func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult, candidates []candidate,
+func (s *Server) runPrefetchBlobChunkEngine(ctx context.Context, req *http.Request, res *probeResult, candidates []candidate,
 	key, target, digest string, labels dockerLogInfo, eff config.Options,
 	ent *prefetchStreamEntry, write func([]byte) error, bOwner *prefetchBOwner) (handled bool, err error) {
 	if res == nil || req == nil || ent == nil || write == nil {
 		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	// 判定已知总长：优先响应头（200 的 Content-Length / Content-Range），缺失回退 manifest
 	// blob size 索引（recordManifestBlobSizes 与预取开关无关，已记录）。
@@ -60,6 +64,9 @@ func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult,
 		// 总开关关闭/未启用新引擎：回落旧路径
 		return false, nil
 	}
+	// 把预取 blob 的独立任务 ctx（含超时/取消）作为 run 父上下文：与 manifest 请求断开
+	// 解耦，但超时能取消读/限速等待并释放票与归属。
+	run.setRunBaseContext(ctx)
 	if bOwner != nil && chunkLevelMgr.ownerLevel(key) == levelA {
 		// 预取预占已被客户端搭车提升为 A：直接以 A 身份启动并复用归属/数据面。
 		run.setAPreclaim(bOwner)

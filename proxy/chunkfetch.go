@@ -769,7 +769,9 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				if !guardOK || len(guard) == 0 {
 					if run.ab != nil {
 						// 总开关开启（严格红线）：非胜者源拿不到跨源 guard 时绝不默认信任其
-						// 字节；关闭连接按换源失败处理（可用胜者流兜底），不把未对账内容拼进流。
+						// 字节；但 guard 不可得根因常在胜者源/限速取消/任务作废，不是该源
+						// 内容坏——按「该路不可用/非源坏」处理：不标坏源、不计窗口失败，
+						// 失效该偏移 guard 缓存后退避重试/换源；多次仍不可得则走胜者单流兜底。
 						run.detachTaskRes(task, stream.res)
 						stream.res.Close()
 						if run.isPausedB() || run.isAborted() {
@@ -780,14 +782,27 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 							run.requeueTask(task)
 							return
 						}
-						run.s.log.Warn("跨源 guard 不可用，拒绝未对账的非胜者源分片（换源/失败，可用胜者流兜底）",
-							run.labels.attrs(run.logSource, "rule", run.eff.Rule,
-								"candidate", truncate(src.cand.url, 300),
-								"shard", task.index, "range_start", offset,
-								"reason", chunkSourceReasonGuardMismatch)...)
-						run.handleSourceTaskFailure(task, src,
-							fmt.Errorf("偏移 %d 跨源 guard 不可用，拒绝未对账的非胜者源", offset),
-							chunkFailureContent)
+						run.invalidateGuardAt(task, offset)
+						if run.s != nil && run.s.log != nil {
+							run.s.log.Warn("跨源 guard 不可用，拒绝未对账的非胜者源分片（非源坏：退避重试/换源，多次不可得走胜者单流兜底）",
+								run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+									"candidate", truncate(src.cand.url, 300),
+									"shard", task.index, "range_start", offset,
+									"reason", "guard_unavailable")...)
+						}
+						run.mu.Lock()
+						task.attempts++
+						attempts := task.attempts
+						run.mu.Unlock()
+						if !run.backoff(attempt) {
+							return
+						}
+						if attempts >= chunkMaxAttempts {
+							run.requeueTask(task)
+							run.activateFallback("guard_unavailable")
+							return
+						}
+						run.requeueTask(task)
 						return
 					}
 					// 旧路径（总开关关闭）保持既有降级语义：Warn 一次后跳过对账
@@ -1218,17 +1233,49 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 		run.mu.Unlock()
 		return errChunkAbandoned
 	}
-	err := task.appendLocked(p)
+	origLen := int64(len(p))
+	appendedLen := int64(0)
+	var err error
+	if task.received+origLen > task.length() {
+		err = fmt.Errorf("上游多给了字节：片 [%d-%d] 已收 %d 字节，本次又 %d 字节",
+			task.start, task.end, task.received, origLen)
+	} else {
+		// reslice 重叠区去重：新网格任务可能已读到游标之后，而游标随后才从跨 R0 旧任务
+		// 越过 R0；任何绝对偏移 < run.next 的到达字节都是已交付重复字节，必须在入缓冲
+		// 前直接丢弃并推进 received（保持上游续拉偏移连续），否则缓冲为空时后续读到的
+		// 仍是重复偏移，会从游标处写出错位内容。丢弃计入 droppedBytes（冗余）。
+		if run.ab != nil {
+			actualStart := task.start + task.received - int64(task.bufBytes)
+			if actualStart < run.next {
+				drop := run.next - actualStart
+				if drop > origLen {
+					drop = origLen
+				}
+				if drop > 0 {
+					task.received += drop
+					if run.ab != nil {
+						run.ab.droppedBytes += drop
+					}
+					p = p[drop:]
+				}
+			}
+		}
+		if len(p) > 0 {
+			err = task.appendLocked(p)
+		}
+		appendedLen = int64(len(p))
+	}
 	progressedChanged := false
 	gateJustOpened := false
+	notifyAStats := false
 	if err == nil {
 		// 全局聚合速率的采样源（慢分片看门狗）：这里累加的是「真的从上游收到的字节」，
 		// 与「写给客户端的字节」（自适应窗口口径）是两个维度，不能混用。
-		run.recvTotal += int64(len(p))
+		run.recvTotal += origLen
 		if run.ab != nil && task.shardIndex >= 0 && task.shardIndex < len(run.ab.shards) {
 			sh := run.ab.shards[task.shardIndex]
-			if sh != nil {
-				sh.received += int64(len(p))
+			if sh != nil && appendedLen > 0 {
+				sh.received += appendedLen
 				if !sh.progressed {
 					sh.progressed = true
 					progressedChanged = true
@@ -1250,11 +1297,12 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 			task.state = chunkTaskDone
 		}
 		if run.ws != nil && task.wsWorker > 0 {
-			run.ws.noteProgress(task.wsWorker, int64(len(p)))
+			run.ws.noteProgress(task.wsWorker, origLen)
 		}
+		notifyAStats = progressedChanged && run.ab != nil && run.ab.level == levelA
 	}
 	run.mu.Unlock()
-	if progressedChanged && run.ab != nil && run.ab.level == levelA {
+	if notifyAStats {
 		// 首次出现进度的分片数变化 → 更新 B 门禁统计（锁外调用 levelManager）
 		run.notifyALevelStats()
 	}

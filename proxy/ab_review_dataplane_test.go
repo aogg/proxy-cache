@@ -1280,9 +1280,9 @@ func TestABPrefetchBIntentGateAndTimeout(t *testing.T) {
 			t.Fatal("过期意图不得再启动")
 		}
 		mu.Unlock()
-		// 取消/完成清理
-		m.recordBIntentStart("k-clear", 5*time.Minute, func() {})
-		m.clearBIntent("k-clear")
+		// 取消/完成清理（按自身 token）
+		clearTok := m.recordBIntentStart("k-clear", 5*time.Minute, func() {})
+		m.clearBIntent("k-clear", clearTok)
 		if m.bIntentPending("k-clear") || m.bQueueLen() != 0 {
 			t.Fatal("clearBIntent 应清理意图")
 		}

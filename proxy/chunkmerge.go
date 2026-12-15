@@ -382,6 +382,9 @@ type chunkDownloadRun struct {
 	// limitCtxVal 当前 run 的限速等待取消上下文（合并循环启动时创建；abort/close 时取消，
 	// 保证限速等待可被客户端断开/抢占/暂停立即唤醒）。原子指针避免读路径加锁/竞争。
 	limitCtxVal atomic.Pointer[context.Context]
+	// baseCtxVal 本 run 的独立父上下文（预取 blob 任务 ctx，含独立超时/取消；nil 时用
+	// WithoutCancel(r.Context())）。原子指针避免读路径加锁/竞争。
+	baseCtxVal  atomic.Pointer[context.Context]
 	cancelLimit context.CancelFunc
 	// notifyLevel 是否需要通知 levelManager 统计变更（reslice/完成等；避免持 run.mu 调用）。
 	levelStatsDirty bool
@@ -1320,6 +1323,27 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 			c()
 		}
 	}()
+	// 独立父上下文（预取 blob 任务 ctx 的 deadline/取消）：到期立即终止本 run（关闭上游、
+	// 取消限速等待、唤醒等待方并让 merge 尽快返回），不依赖读循环自己醒来。
+	if p := run.baseCtxVal.Load(); p != nil && *p != nil {
+		baseCtx := *p
+		watchStop := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-baseCtx.Done():
+				if !run.completed() {
+					run.fail(fmt.Errorf("A/B 任务上下文已取消或超时: %w", baseCtx.Err()))
+				}
+			case <-watchStop:
+			}
+		}()
+		defer func() {
+			close(watchStop)
+			<-watchDone
+		}()
+	}
 	// 多源分片 + A/B 分层新引擎：登记归属/等级/门禁/抢占回调（B 门禁关闭时在此等待，
 	// 期间不发起任何上游请求、不预探测、不占票）。
 	if run.ab != nil {

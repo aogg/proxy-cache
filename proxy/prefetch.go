@@ -324,8 +324,8 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 			return
 		}
 		chunkLevelMgr.setGateConfig(eff.ChunkedDownloadBGateRatio, eff.ChunkedDownloadBGateHysteresis)
-		chunkLevelMgr.recordBIntent(blobKey)
-		defer chunkLevelMgr.clearBIntent(blobKey)
+		intentToken := chunkLevelMgr.recordBIntent(blobKey)
+		defer chunkLevelMgr.clearBIntent(blobKey, intentToken)
 		if !chunkLevelMgr.waitBGate(ctx) {
 			s.log.Debug("预取放弃：等待 B 级门禁被取消",
 				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", ctx.Err())...)

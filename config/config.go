@@ -1197,7 +1197,7 @@ type Config struct {
 	// 从已收字节（received）续拉给快源，绝不重放。11 个候选中通常只留 3 个可用快源。
 	ChunkedDownloadMaxSources *int `yaml:"chunked-download-max-sources"`
 	// ChunkedDownloadShardSize 常规分片大小（字节）：nil / 0 = 自动档
-	//（<1GB 用 4MB，<4GB 用 8MB，更大用 16MB；见 AutoChunkShardSize）；
+	//（旧路径 <1GB 用 4MB、<4GB 用 8MB、<16GB 用 16MB、≥16GB 用 32MB；见 AutoChunkShardSize）；
 	// 显式值必须落在 [3MB, 100MB]（越界启动报错，避免把对象切得过碎或单片过大）。
 	ChunkedDownloadShardSize *Bytes `yaml:"chunked-download-shard-size"`
 	// ChunkedDownloadFirstShardSize 首分片大小（字节）：默认 3MB
