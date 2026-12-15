@@ -13,12 +13,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1322,6 +1324,255 @@ func TestDeleteKeyConcurrentWithWriteAndPart(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Errorf("并发结束后 writeStates 残留 %d 项，期望全部清理", n)
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDeleteKeyNoPartDoesNotGrowPartLocks 验证无 .part/.partmeta 的 key 执行 DeleteKey
+// 后 PartLockCount 不增加；仅存在 partmeta 或仅存在 part 仍正确删除并统计。
+func TestDeleteKeyNoPartDoesNotGrowPartLocks(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	beforeLocks := c.PartLockCount()
+
+	// 仅有正式条目（无半截）：DeleteKey 后锁表不增长。
+	entryKey := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	if err := c.Set(entryKey, &Entry{
+		Status: http.StatusOK, Body: []byte("entry-body"), StoredAt: time.Now(), TTL: time.Hour,
+	}); err != nil {
+		t.Fatalf("Set(entryKey=%q) 失败: %v", entryKey, err)
+	}
+	out := c.DeleteKey(entryKey)
+	if !out.EntryDeleted || out.PartDeleted || out.PartMetaDeleted || out.Err != nil {
+		t.Errorf("DeleteKey(entryKey) = %+v, want EntryDeleted=true Part=false PartMeta=false Err=nil", out)
+	}
+	if got := c.PartLockCount(); got != beforeLocks {
+		t.Errorf("无半截 key DeleteKey 后 PartLockCount = %d, want %d（不得为无半截 key 留下锁表条目）",
+			got, beforeLocks)
+	}
+
+	// 完全不存在的 key：幂等成功且锁表不增长。
+	missingKey := Key("http://registry.example:5480/v2/missing/blobs/" + testTargetDigestB)
+	missingOut := c.DeleteKey(missingKey)
+	if missingOut.EntryDeleted || missingOut.PartDeleted || missingOut.PartMetaDeleted ||
+		missingOut.Bytes != 0 || missingOut.Err != nil {
+		t.Errorf("DeleteKey(missingKey) = %+v, want 全 false/0/nil（幂等）", missingOut)
+	}
+	if got := c.PartLockCount(); got != beforeLocks {
+		t.Errorf("不存在 key DeleteKey 后 PartLockCount = %d, want %d（不得增长）", got, beforeLocks)
+	}
+
+	// 仅有 partmeta（无 part、无正式条目）：正确删除 partmeta。
+	metaOnlyKey := Key("http://registry.example:5480/v2/meta-only/blobs/" + testTargetDigestA)
+	if werr := c.WritePartMeta(metaOnlyKey, PartMeta{
+		Digest: testTargetDigestA, Size: 12, SHA256: strings.Repeat("a", 64),
+		TargetKind: TargetKindPath, Host: "registry.example:5480",
+		Target: "v2/meta-only/blobs/" + testTargetDigestA,
+	}); werr != nil {
+		t.Fatalf("WritePartMeta(metaOnlyKey) 失败: %v", werr)
+	}
+	metaOut := c.DeleteKey(metaOnlyKey)
+	if metaOut.EntryDeleted || metaOut.PartDeleted || !metaOut.PartMetaDeleted ||
+		metaOut.Bytes != 0 || metaOut.Err != nil {
+		t.Errorf("DeleteKey(仅 partmeta) = %+v, want Entry=false Part=false PartMeta=true Bytes=0 Err=nil", metaOut)
+	}
+	if _, serr := os.Stat(c.PartMetaPath(metaOnlyKey)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("仅 partmeta 删除后 Stat(meta) err = %v, want NotExist", serr)
+	}
+
+	// 仅有 part（无 partmeta、无正式条目）：正确删除 part 并统计字节。
+	partOnlyKey := Key("http://registry.example:5480/v2/part-only/blobs/" + testTargetDigestB)
+	partData := []byte("only-part")
+	if werr := os.WriteFile(c.PartPath(partOnlyKey), partData, 0o644); werr != nil {
+		t.Fatalf("写仅 part 文件失败: %v", werr)
+	}
+	partOut := c.DeleteKey(partOnlyKey)
+	if partOut.EntryDeleted || !partOut.PartDeleted || partOut.PartMetaDeleted ||
+		partOut.Bytes != int64(len(partData)) || partOut.Err != nil {
+		t.Errorf("DeleteKey(仅 part) = %+v, want Entry=false Part=true PartMeta=false Bytes=%d Err=nil",
+			partOut, len(partData))
+	}
+	if _, serr := os.Stat(c.PartPath(partOnlyKey)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("仅 part 删除后 Stat(part) err = %v, want NotExist", serr)
+	}
+}
+
+// TestSetWithTicketRejectsCrossKeyTicket 验证 SetWithTicket 校验 ticket.key 与写入 key 一致：
+// BeginWrite(keyA) 令牌写 keyB 返回 ErrWriteStale，不写/不覆盖 keyB；同 key 令牌正常写入。
+func TestSetWithTicketRejectsCrossKeyTicket(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	keyA := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestA)
+	keyB := Key("http://registry.example:5480/v2/app/blobs/" + testTargetDigestB)
+
+	ticketA := c.BeginWrite(keyA)
+	defer ticketA.End()
+
+	// keyB 原本不存在：跨 key 令牌不得写入。
+	crossErr := c.SetWithTicket(keyB, ticketA, &Entry{
+		Status: http.StatusOK, Body: []byte("cross-key"), StoredAt: time.Now(), TTL: time.Hour,
+	})
+	if !errors.Is(crossErr, ErrWriteStale) {
+		t.Errorf("SetWithTicket(keyB, ticketA) err = %v, want ErrWriteStale（令牌与写入 key 不同）", crossErr)
+	}
+	if _, serr := os.Stat(c.FilePath(keyB)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("跨 key 令牌不得写出 keyB 文件，Stat err = %v, want NotExist", serr)
+	}
+
+	// keyB 已有内容：跨 key 令牌不得覆盖。
+	if err := c.Set(keyB, &Entry{
+		Status: http.StatusOK, Body: []byte("keep-keyB"), StoredAt: time.Now(), TTL: time.Hour,
+	}); err != nil {
+		t.Fatalf("Set(keyB 预置) 失败: %v", err)
+	}
+	crossErr2 := c.SetWithTicket(keyB, ticketA, &Entry{
+		Status: http.StatusOK, Body: []byte("overwrite-attempt"), StoredAt: time.Now(), TTL: time.Hour,
+	})
+	if !errors.Is(crossErr2, ErrWriteStale) {
+		t.Errorf("SetWithTicket(keyB 已有条目, ticketA) err = %v, want ErrWriteStale", crossErr2)
+	}
+	gotB, okB := c.Get(keyB)
+	if !okB || string(gotB.Body) != "keep-keyB" {
+		t.Errorf("跨 key 令牌不得覆盖 keyB，Get = (ok=%v body=%q), want (true, keep-keyB)", okB, gotB.Body)
+	}
+
+	// 同 key 令牌可正常写入。
+	ticketB := c.BeginWrite(keyB)
+	if err := c.SetWithTicket(keyB, ticketB, &Entry{
+		Status: http.StatusOK, Body: []byte("valid-keyB"), StoredAt: time.Now(), TTL: time.Hour,
+	}); err != nil {
+		t.Fatalf("SetWithTicket(keyB, ticketB) 意外报错: %v", err)
+	}
+	ticketB.End()
+	gotB2, okB2 := c.Get(keyB)
+	if !okB2 || string(gotB2.Body) != "valid-keyB" {
+		t.Errorf("同 key 令牌写入后 Get = (ok=%v body=%q), want (true, valid-keyB)", okB2, gotB2.Body)
+	}
+	// keyA 本身仍无缓存条目（跨 key 失败不产生副作用）。
+	if _, serr := os.Stat(c.FilePath(keyA)); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("跨 key 写入失败不应写出 keyA 文件，Stat err = %v, want NotExist", serr)
+	}
+}
+
+// TestDeleteKeyConcurrentIdempotentCounts 验证并发 DeleteKey 同一 key 的幂等计数：
+// 多个 goroutine 并发删除同一 key 时，条目/半截/半截元数据各自恰好只被统计一次、
+// 字节只累计一次、均无错误；并发期间其他 key 的 BeginWrite/End 可正常完成（无死锁/长阻塞）。
+func TestDeleteKeyConcurrentIdempotentCounts(t *testing.T) {
+	c, _ := newManageTestCache(t)
+	const rounds = 12
+
+	otherKey := Key("http://registry.example:5480/v2/other/blobs/" + testTargetDigestA)
+	stopOther := make(chan struct{})
+	otherDone := make(chan struct{})
+	go func() {
+		defer close(otherDone)
+		for {
+			select {
+			case <-stopOther:
+				return
+			default:
+			}
+			tk := c.BeginWrite(otherKey)
+			if !tk.Valid() {
+				// 记录错误通过 panic? 用原子标记更安全；这里只在测试主线程断言无法传递，
+				// 用 t.Errorf 不安全（跨 goroutine）；改为直接 End 并返回由下方等待可见。
+				tk.End()
+				return
+			}
+			tk.End()
+		}
+	}()
+
+	for r := 0; r < rounds; r++ {
+		key := fmt.Sprintf("%064x", r+1)
+		entryBody := bytes.Repeat([]byte("E"), 512+r)
+		if err := c.Set(key, &Entry{
+			Status: http.StatusOK, Body: entryBody, StoredAt: time.Now(), TTL: time.Hour,
+		}); err != nil {
+			t.Fatalf("round=%d Set(key=%q) 失败: %v", r, key, err)
+		}
+		partData := bytes.Repeat([]byte("P"), 64+r)
+		if werr := os.WriteFile(c.PartPath(key), partData, 0o644); werr != nil {
+			t.Fatalf("round=%d 写 part 失败: %v", r, werr)
+		}
+		if merr := c.WritePartMeta(key, PartMeta{
+			Digest: testTargetDigestA, Size: int64(len(partData)), SHA256: strings.Repeat("b", 64),
+		}); merr != nil {
+			t.Fatalf("round=%d WritePartMeta 失败: %v", r, merr)
+		}
+
+		var wg sync.WaitGroup
+		var entryDel, partDel, metaDel atomic.Int32
+		var totalBytes atomic.Int64
+		errCh := make(chan error, 3)
+		for g := 0; g < 3; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				out := c.DeleteKey(key)
+				if out.EntryDeleted {
+					entryDel.Add(1)
+				}
+				if out.PartDeleted {
+					partDel.Add(1)
+				}
+				if out.PartMetaDeleted {
+					metaDel.Add(1)
+				}
+				totalBytes.Add(out.Bytes)
+				if out.Err != nil {
+					errCh <- out.Err
+				}
+			}()
+		}
+		roundDone := make(chan struct{})
+		go func() { wg.Wait(); close(roundDone) }()
+		select {
+		case <-roundDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round=%d 并发 DeleteKey 5s 未完成（疑似死锁或临界区阻塞）", r)
+		}
+		close(errCh)
+		for err := range errCh {
+			t.Errorf("round=%d 并发 DeleteKey 意外报错: %v", r, err)
+		}
+		if got := entryDel.Load(); got != 1 {
+			t.Errorf("round=%d EntryDeleted 计数 = %d, want 1（幂等只统计一次）", r, got)
+		}
+		if got := partDel.Load(); got != 1 {
+			t.Errorf("round=%d PartDeleted 计数 = %d, want 1（幂等只统计一次）", r, got)
+		}
+		if got := metaDel.Load(); got != 1 {
+			t.Errorf("round=%d PartMetaDeleted 计数 = %d, want 1（幂等只统计一次）", r, got)
+		}
+		if want := int64(len(entryBody) + len(partData)); totalBytes.Load() != want {
+			t.Errorf("round=%d 总 Bytes = %d, want %d（条目正文 + 半截正文各只计一次）", r, totalBytes.Load(), want)
+		}
+		if _, serr := os.Stat(c.FilePath(key)); !errors.Is(serr, fs.ErrNotExist) {
+			t.Errorf("round=%d 删除后条目仍存在，Stat err = %v", r, serr)
+		}
+		if _, serr := os.Stat(c.PartMetaPath(key)); !errors.Is(serr, fs.ErrNotExist) {
+			t.Errorf("round=%d 删除后 partmeta 仍存在，Stat err = %v", r, serr)
+		}
+	}
+
+	close(stopOther)
+	select {
+	case <-otherDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("并发 DeleteKey 期间其他 key 的 BeginWrite/End 未能完成（疑似锁阻塞）")
+	}
+	// 结束前所有令牌 End 后写状态表清理。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.stateMu.Lock()
+		n := len(c.writeStates)
+		c.stateMu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("并发结束后 writeStates 残留 %d 项，want 0", n)
 			break
 		}
 		time.Sleep(5 * time.Millisecond)

@@ -106,8 +106,8 @@ func TestBlobNonExclusiveDigestMismatchDoesNotBreakCandidate(t *testing.T) {
 		// 续传路径（前缀+剩余）/多源合并：非单一候选来源
 		SourceExclusive: false,
 	}
-	if fx.s.finalizeFetchEntry(r, key, target, ent, eff, fx.disk, dockerLogSourceResume) {
-		t.Fatal("摘要不符不应写缓存")
+	if res := fx.s.finalizeFetchEntry(r, key, target, ent, eff, fx.disk, dockerLogSourceResume); res.Cached() {
+		t.Fatalf("摘要不符不应写缓存（res=%+v）", res)
 	}
 	if _, err := os.Stat(fx.disk.PartPath(key)); !os.IsNotExist(err) {
 		t.Error("摘要不符仍必须删除毒半截")
@@ -591,8 +591,8 @@ func TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial(t *testing.T) {
 		defer oldFH.Close()
 		newData := content[:2048]
 		replacePart(fx.disk, key, digest, newData)
-		if fx.s.finalizeFetchEntry(r, key, target, mkPoisonEntry(target), eff, fx.disk, dockerLogSourceResume, partTokenForFile(oldFH)) {
-			t.Fatal("毒内容不应写缓存")
+		if res := fx.s.finalizeFetchEntry(r, key, target, mkPoisonEntry(target), eff, fx.disk, dockerLogSourceResume, partTokenForFile(oldFH)); res.Cached() {
+			t.Fatalf("毒内容不应写缓存（res=%+v）", res)
 		}
 		got, err := os.ReadFile(fx.disk.PartPath(key))
 		if err != nil || !bytes.Equal(got, newData) {
@@ -609,8 +609,8 @@ func TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial(t *testing.T) {
 		ok := capturePartDeleteToken(fx.disk, key2) // 开始时无半截
 		newData := content[:1536]
 		writePartWithMeta(t, fx.disk, key2, digest, newData, int64(len(newData)), "")
-		if fx.s.finalizeFetchEntry(r2, key2, target2, mkPoisonEntry(target2), eff2, fx.disk, dockerLogSourcePrefetch, ok) {
-			t.Fatal("毒内容不应写缓存")
+		if res := fx.s.finalizeFetchEntry(r2, key2, target2, mkPoisonEntry(target2), eff2, fx.disk, dockerLogSourcePrefetch, ok); res.Cached() {
+			t.Fatalf("毒内容不应写缓存（res=%+v）", res)
 		}
 		got, err := os.ReadFile(fx.disk.PartPath(key2))
 		if err != nil || !bytes.Equal(got, newData) {
@@ -627,8 +627,8 @@ func TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial(t *testing.T) {
 		oldData := content[:1024]
 		writePartWithMeta(t, fx.disk, key3, digest, oldData, int64(len(oldData)), "")
 		tok := capturePartDeleteToken(fx.disk, key3)
-		if fx.s.finalizeFetchEntry(r3, key3, target3, mkPoisonEntry(target3), eff3, fx.disk, dockerLogSourceClient, tok) {
-			t.Fatal("毒内容不应写缓存")
+		if res := fx.s.finalizeFetchEntry(r3, key3, target3, mkPoisonEntry(target3), eff3, fx.disk, dockerLogSourceClient, tok); res.Cached() {
+			t.Fatalf("毒内容不应写缓存（res=%+v）", res)
 		}
 		if _, err := os.Stat(fx.disk.PartPath(key3)); !os.IsNotExist(err) {
 			t.Error("身份未变的原半截在摘要不符时应被删除")
@@ -650,8 +650,8 @@ func TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial(t *testing.T) {
 		}
 		_, _ = f.Write(content[1024:2048])
 		_ = f.Close()
-		if fx.s.finalizeFetchEntry(r4, key4, target4, mkPoisonEntry(target4), eff4, fx.disk, dockerLogSourceClient, tok) {
-			t.Fatal("毒内容不应写缓存")
+		if res := fx.s.finalizeFetchEntry(r4, key4, target4, mkPoisonEntry(target4), eff4, fx.disk, dockerLogSourceClient, tok); res.Cached() {
+			t.Fatalf("毒内容不应写缓存（res=%+v）", res)
 		}
 		got, err := os.ReadFile(fx.disk.PartPath(key4))
 		if err != nil || len(got) != 2048 {

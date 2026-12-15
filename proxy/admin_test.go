@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -134,8 +135,12 @@ func TestAdminDisabledReturns404AndOtherRoutesUnchanged(t *testing.T) {
 		if errResp.OK {
 			t.Errorf("disabled %s 管理路径响应 ok = true, want false", method)
 		}
-		if !strings.Contains(errResp.Error, "未启用") {
-			t.Errorf("disabled %s 管理路径错误说明 = %q, want 包含「未启用」", method, errResp.Error)
+		if errResp.Error != adminNotFoundMessage {
+			t.Errorf("disabled %s 管理路径错误说明 = %q, want %q（与未知子路径一致的通用 404）", method, errResp.Error, adminNotFoundMessage)
+		}
+		if strings.Contains(errResp.Error, "admin") || strings.Contains(errResp.Error, "未启用") ||
+			strings.Contains(errResp.Error, "enabled") || strings.Contains(errResp.Error, "token") {
+			t.Errorf("disabled %s 管理路径错误说明 = %q, 不应泄露管理命令/配置项信息", method, errResp.Error)
 		}
 	}
 
@@ -769,8 +774,8 @@ func TestFinalizeFetchEntryWritesTargetMetadata(t *testing.T) {
 		StoredAt: time.Now(),
 		Source:   "direct",
 	}
-	if ok := s.finalizeFetchEntry(r, key, targetPath, ent, eff, disk, dockerLogSourceClient); !ok {
-		t.Fatal("finalizeFetchEntry(路径目标) = false, want true")
+	if res := s.finalizeFetchEntry(r, key, targetPath, ent, eff, disk, dockerLogSourceClient); !res.Cached() {
+		t.Fatalf("finalizeFetchEntry(路径目标) Cached() = false（res=%+v），want true", res)
 	}
 	e, oerr := disk.Open(key)
 	if oerr != nil {
@@ -805,8 +810,8 @@ func TestFinalizeFetchEntryWritesTargetMetadata(t *testing.T) {
 		StoredAt: time.Now(),
 		Source:   "direct",
 	}
-	if ok := s.finalizeFetchEntry(rURL, urlKey, targetURL, entURL, effURL, disk, dockerLogSourceClient); !ok {
-		t.Fatal("finalizeFetchEntry(URL目标) = false, want true")
+	if res := s.finalizeFetchEntry(rURL, urlKey, targetURL, entURL, effURL, disk, dockerLogSourceClient); !res.Cached() {
+		t.Fatalf("finalizeFetchEntry(URL目标) Cached() = false（res=%+v），want true", res)
 	}
 	eURL, oerr2 := disk.Open(urlKey)
 	if oerr2 != nil {
@@ -854,14 +859,19 @@ func TestFinalizeFetchEntryStaleTicketRejectedAndNewWriteAllowed(t *testing.T) {
 		Status: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
 		Body: []byte(`{"stale":true}`), StoredAt: time.Now(), Source: "direct",
 	}
-	if ok := s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient); ok {
-		t.Error("finalizeFetchEntry(旧令牌) = true, want false（删除后写入应被拒）")
+	if res := s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient); !res.Stale() || res.Cached() || res.Failed() || res.status != fetchFinalizeStale {
+		t.Errorf("finalizeFetchEntry(旧令牌) Stale=%v Cached=%v Failed=%v status=%v（res=%+v），want Stale=true Cached=false Failed=false（删除后写入应被拒）",
+			res.Stale(), res.Cached(), res.Failed(), res.status, res)
+	} else if !errors.Is(res.Error(), cache.ErrWriteStale) {
+		t.Errorf("finalizeFetchEntry(旧令牌) Error() = %v, want ErrWriteStale", res.Error())
 	}
 	if _, serr := os.Stat(disk.FilePath(key)); !os.IsNotExist(serr) {
 		t.Errorf("旧令牌写入不应落盘，Stat(file=%q) err = %v, want NotExist", disk.FilePath(key), serr)
 	}
-	if !strings.Contains(buf.String(), "缓存写入因删除失效") {
+	if lines := logLinesOf(buf.String(), "缓存写入因删除失效"); len(lines) == 0 {
 		t.Errorf("旧令牌写入应输出「缓存写入因删除失效」日志，实际: %s", buf.String())
+	} else if !strings.Contains(lines[0], "level=INFO") {
+		t.Errorf("旧令牌写入的「缓存写入因删除失效」应为 Info 日志，实际: %s", lines[0])
 	}
 	ticket.End()
 
@@ -873,8 +883,8 @@ func TestFinalizeFetchEntryStaleTicketRejectedAndNewWriteAllowed(t *testing.T) {
 		Status: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
 		Body: []byte(`{"fresh":true}`), StoredAt: time.Now(), Source: "direct",
 	}
-	if ok := s.finalizeFetchEntry(r2, key, target, ent2, eff, disk, dockerLogSourceClient); !ok {
-		t.Error("finalizeFetchEntry(新令牌) = false, want true（删除后新请求可重新写入）")
+	if res := s.finalizeFetchEntry(r2, key, target, ent2, eff, disk, dockerLogSourceClient); !res.Cached() {
+		t.Errorf("finalizeFetchEntry(新令牌) Cached() = false（res=%+v），want true（删除后新请求可重新写入）", res)
 	}
 	fresh.End()
 	e, oerr := disk.Open(key)

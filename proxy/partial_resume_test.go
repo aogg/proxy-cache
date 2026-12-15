@@ -1737,8 +1737,8 @@ func TestFinalizeRejectsBlobDigestMismatch(t *testing.T) {
 	}
 
 	// 摘要不符（毒内容）：拒绝入库并留痕
-	if cached := fx.s.finalizeFetchEntry(r, key, target, mkEntry(hubBlobContent(0xf2, 4096)), eff, fx.disk, dockerLogSourceClient); cached {
-		t.Fatal("摘要不符的内容不应写缓存")
+	if res := fx.s.finalizeFetchEntry(r, key, target, mkEntry(hubBlobContent(0xf2, 4096)), eff, fx.disk, dockerLogSourceClient); res.Cached() {
+		t.Fatalf("摘要不符的内容不应写缓存（res=%+v）", res)
 	}
 	if _, ok := fx.disk.Get(key); ok {
 		t.Error("毒内容不应入库")
@@ -1748,8 +1748,8 @@ func TestFinalizeRejectsBlobDigestMismatch(t *testing.T) {
 	}
 
 	// 摘要一致：正常入库
-	if cached := fx.s.finalizeFetchEntry(r, key, target, mkEntry(content), eff, fx.disk, dockerLogSourceClient); !cached {
-		t.Fatal("摘要一致的正常内容应写缓存")
+	if res := fx.s.finalizeFetchEntry(r, key, target, mkEntry(content), eff, fx.disk, dockerLogSourceClient); !res.Cached() {
+		t.Fatalf("摘要一致的正常内容应写缓存（res=%+v）", res)
 	}
 	e, ok := fx.disk.Get(key)
 	if !ok || !bytes.Equal(e.Body, content) {

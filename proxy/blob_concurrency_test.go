@@ -823,7 +823,9 @@ func TestBlobConcurrencyClientPathTimeDriven(t *testing.T) {
 		var finEntry *cache.Entry
 		finalize := func(e *cache.Entry) {
 			finEntry = e
-			s.finalizeFetchEntry(r, key, target, e, eff, disk, dockerLogSourceClient)
+			if res := s.finalizeFetchEntry(r, key, target, e, eff, disk, dockerLogSourceClient); !res.Cached() {
+				t.Errorf("finalizeFetchEntry Cached() = false（res=%+v），want true", res)
+			}
 		}
 
 		rec := httptest.NewRecorder()
@@ -907,7 +909,9 @@ func TestBlobConcurrencyClientPathTimeDriven(t *testing.T) {
 		var finEntry *cache.Entry
 		finalize := func(e *cache.Entry) {
 			finEntry = e
-			s.finalizeFetchEntry(r, key, target, e, eff, disk, dockerLogSourceClient)
+			if res := s.finalizeFetchEntry(r, key, target, e, eff, disk, dockerLogSourceClient); !res.Cached() {
+				t.Errorf("finalizeFetchEntry Cached() = false（res=%+v），want true", res)
+			}
 		}
 		rec := httptest.NewRecorder()
 		if _, _, err := s.fetchViaCandidatesStreaming(rec, r, target, eff, "MISS", finalize, time.Now()); err != nil {

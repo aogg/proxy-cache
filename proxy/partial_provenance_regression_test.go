@@ -237,8 +237,8 @@ func TestBlobDigestMismatchDeletesPartForAllWritersAndBreaksSource(t *testing.T)
 			// 单源完整内容（无本地半截/多源合并）才允许内容不符时熔断该候选
 			SourceExclusive: true,
 		}
-		if fx.s.finalizeFetchEntry(r, key, target, ent, eff, fx.disk, src) {
-			t.Fatalf("writer=%s 摘要不符不应写缓存", src)
+		if res := fx.s.finalizeFetchEntry(r, key, target, ent, eff, fx.disk, src); res.Cached() {
+			t.Fatalf("writer=%s 摘要不符不应写缓存（res=%+v）", src, res)
 		}
 		if _, err := os.Stat(fx.disk.PartPath(key)); !os.IsNotExist(err) {
 			t.Errorf("writer=%s 摘要不符必须删除 .part", src)
