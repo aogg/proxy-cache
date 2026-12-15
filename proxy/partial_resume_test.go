@@ -235,14 +235,13 @@ func (u *resumeUpstream) rangesOf(digest string) []string {
 }
 
 // testPartProbeHeader 测试假上游识别半截前缀抽样探测请求的标记头名：仅测试经
-// PartProbeTestHook 注入（生产探测绝不发任何内部标记头，不污染外部上游）。
+// Server.SetPartProbeHeadersForTest / Server.partProbeHeaders 注入（生产零值 nil，
+// 探测请求绝不附加任何内部标记头，不污染外部上游）；不再使用包级可变全局。
 const testPartProbeHeader = "X-Proxy-Cache-Part-Probe"
 
-// init 测试二进制注入探测识别头（生产代码中 PartProbeTestHook 恒为 nil）。
-func init() {
-	PartProbeTestHook = func() map[string]string {
-		return map[string]string{testPartProbeHeader: "1"}
-	}
+// testPartProbeHeaders 返回测试用探测识别头（由各测试夹具注入到对应 Server 实例）。
+func testPartProbeHeaders() map[string]string {
+	return map[string]string{testPartProbeHeader: "1"}
 }
 
 // isPartProbeRequest 测试假上游识别半截前缀抽样探测请求（按测试注入头判断）。
@@ -566,6 +565,7 @@ func newResumeFixture(t *testing.T, resumeEnabled *bool) *resumeFixture {
 	if err != nil {
 		t.Fatalf("New() 意外报错: %v", err)
 	}
+	s.partProbeHeaders = testPartProbeHeaders
 	// 本夹具的 digest 常量与内容无关（sha256:bbbb... 等伪造值）：关闭写缓存侧的 blob
 	// 摘要强校验，使既有断言维持原语义——防毒缓存校验由真实摘要回归测试覆盖
 	s.blobDigestVerify = func([]byte, string) (string, bool) { return "", true }

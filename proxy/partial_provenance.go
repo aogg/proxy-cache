@@ -32,11 +32,6 @@ import (
 // 已丢弃半截，调用方按无半截处理（完整 GET 在执行方内降级全量回源；区间请求走旧版 206 透传）。
 var errResumePartialUnusable = errors.New("本地 blob 半截不可复用（来源不可信或抽样检测失败）")
 
-// PartProbeTestHook 仅测试注入的探测请求头钩子（生产恒为 nil，绝不给外部上游附加任何
-// 内部标记头）：测试可在 init 中返回识别头（如 X-Proxy-Cache-Part-Probe=1）让假上游
-// 区分探测与业务请求，同时不污染真实上游请求。
-var PartProbeTestHook func() map[string]string
-
 // 半截前缀抽样检测参数（高风险毒前缀抽样检测，非内容级证明；总流量与请求数均有界）：
 //   - partSampleWindow 单个采样窗口字节数（4KB）；
 //   - partProbeMaxSamples 单候选最多采样点数/探测请求数（首/尾 + 至多 2 个随机内点，共 <=4 个、
@@ -377,8 +372,9 @@ const (
 	prefixProbeMatch
 	// prefixProbeMismatch 候选返回了合规 206 样本但字节与本地前缀不同（内容冲突）。
 	prefixProbeMismatch
-	// prefixProbeRangeRejected 候选对探测 Range 明确回非 206（200 全量 / 416 等）：明确不支持按
-	// 断点 Range 续传，扫描方应按 invalid 语义处理（不可用于续传，也不再保留半截反复探测）。
+	// prefixProbeRangeRejected 候选对探测 Range 明确回 200 全量 / 416（明确不支持按断点
+	// Range 续传）：扫描方应按 invalid 语义处理（不可用于续传，也不再保留半截反复探测）。
+	// 其余非 206（401/403/404/429/5xx 等）不代表明确拒绝 Range，归 prefixProbeFailed。
 	prefixProbeRangeRejected
 )
 
@@ -387,9 +383,11 @@ const (
 // 复用候选约定客户端连接与 token 缓存，绝不下整包），对账本地半截前缀采样与上游返回
 // 字节：这是**高风险毒前缀抽样检测**（采样窗口外无法保证发现，写缓存前 sha256 仍是最终
 // 把关）。只有每个采样都返回合规 206 + 对应 Content-Range 且字节一致才判 match；任一
-// 样本字节不同判 mismatch；候选对样本 Range 回非 206 判 rangeRejected；其余（网络失败/
-// 206 头不合规/读取失败）判 failed。每候选探测阶段受 partProbePhaseTimeout（及候选
-// probe-timeout 更小值）约束；返回实际发出的探测请求数（观测/断言用）。
+// 样本字节不同判 mismatch；候选对样本 Range 明确回 200/416（不支持断点续传）判
+// rangeRejected；其余非 206（401/403/404/429/5xx 等临时/鉴权/服务端错误，不表示明确
+// 拒绝 Range）与网络失败/206 头不合规/读取失败一律判 failed（无内容结论，不置 invalid、
+// 不删半截）。每候选探测阶段受 partProbePhaseTimeout（及候选 probe-timeout 更小值）
+// 约束；返回实际发出的探测请求数（观测/断言用）。
 func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http.Request, cand candidate, eff config.Options, samples []prefixSample, partSize int64) (prefixProbeVerdict, int) {
 	phaseLimit := partProbePhaseTimeout
 	if cand.probeTimeout > 0 && cand.probeTimeout < phaseLimit {
@@ -398,8 +396,8 @@ func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http
 	probeCtx, cancel := context.WithTimeout(ctx, phaseLimit)
 	defer cancel()
 	var testHeaders map[string]string
-	if PartProbeTestHook != nil {
-		testHeaders = PartProbeTestHook()
+	if s.partProbeHeaders != nil {
+		testHeaders = s.partProbeHeaders()
 	}
 	requests := 0
 	for _, sm := range samples {
@@ -415,7 +413,13 @@ func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http
 		}
 		if up.status != http.StatusPartialContent {
 			up.Close()
-			return prefixProbeRangeRejected, requests
+			// 仅 200 全量 / 416 表示上游明确不支持按断点 Range 续传（invalid 语义）；
+			// 403/404/429/401/5xx 等临时/鉴权/服务端错误不构成「明确拒绝 Range」的内容
+			// 结论，归探测失败（不置 invalid、不删其它候选可复用的大半截）。
+			if up.status == http.StatusOK || up.status == http.StatusRequestedRangeNotSatisfiable {
+				return prefixProbeRangeRejected, requests
+			}
+			return prefixProbeFailed, requests
 		}
 		ok := false
 		mismatch := false

@@ -133,9 +133,14 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 			if got := candidateScanBudgetFor(tt.target, tt.n, o); got != tt.want {
 				t.Errorf("candidateScanBudgetFor(%q, %d) = %s, want %s", tt.target, tt.n, got, tt.want)
 			}
-			// 续传扫描只服务 blob：在 blob 扫描预算之上叠加逐候选前缀抽样探测额度
-			if got, want := resumeScanBudgetFor(tt.n, o), tt.wantResume; got != want {
-				t.Errorf("resumeScanBudgetFor(%d) = %s, want %s（blob 基础 %s + n×探测额度）", tt.n, got, want, blobCandidateScanBudget(tt.n, o))
+			// 续传扫描只服务 blob：有采样探测时在 blob 扫描预算之上叠加逐候选前缀抽样
+			// 探测额度；无采样（如区间安全降级 clean 再扫描）不叠加探测额度。
+			base := blobCandidateScanBudget(tt.n, o)
+			if got, want := resumeScanBudgetFor(tt.n, o, true), tt.wantResume; got != want {
+				t.Errorf("resumeScanBudgetFor(%d, withProbe=true) = %s, want %s（blob 基础 %s + n×探测额度）", tt.n, got, want, base)
+			}
+			if got := resumeScanBudgetFor(tt.n, o, false); got != base {
+				t.Errorf("resumeScanBudgetFor(%d, withProbe=false) = %s, want %s（不探测不叠加探测额度）", tt.n, got, base)
 			}
 		})
 	}

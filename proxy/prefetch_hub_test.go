@@ -217,6 +217,7 @@ func newHubFixture(t *testing.T, enabled *bool) *hubFixture {
 	if err != nil {
 		t.Fatalf("New() 意外报错: %v", err)
 	}
+	s.partProbeHeaders = testPartProbeHeaders
 	disk, err := cache.New(cacheDir)
 	if err != nil {
 		t.Fatalf("cache.New() 意外报错: %v", err)

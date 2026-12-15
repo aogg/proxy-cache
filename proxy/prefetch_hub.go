@@ -160,6 +160,15 @@ type prefetchStreamEntry struct {
 	// 半截文件本体（written 预置为半截前缀长度，订阅者据此读半截前缀），hub 的临时文件
 	// 清理必须跳过——半截文件的保留/删除归续传逻辑与 cache.Clean 管理，绝不由 hub 删除。
 	resume bool
+	// prefixReady 磁盘前缀是否已通过上游内容级抽样校验、可安全回放给搭车订阅者：
+	// 预取条目恒 true（前缀来自当次上游流）；续传条目在校验通过前为 false，搭车方
+	// 必须等 prefixGate 放行后才读半截文件（校验失败终止且不得输出任何前缀字节）。
+	prefixReady bool
+	// prefixGate 前缀可回放闸门 channel：prefixReady 置 true 或条目进入终态时 close
+	// （close-once），搭车方 select 等待校验结果（调用方自带超时，无 goroutine 泄漏）。
+	prefixGate chan struct{}
+	// prefixGateOnce 保证 prefixGate 只 close 一次。
+	prefixGateOnce sync.Once
 }
 
 // prefetchStreamSub 一个搭车订阅者：独立增量 channel + 消费过慢摘除标记。
@@ -193,15 +202,18 @@ func (s *Server) prefetchHubOrInit() *prefetchStreamHub {
 // （日志统一标签，登记时传入，见 log_attrs.go）。
 func (h *prefetchStreamHub) register(key, rule, image, digest string, log *slog.Logger) *prefetchStreamEntry {
 	ent := &prefetchStreamEntry{
-		key:     key,
-		rule:    rule,
-		image:   image,
-		digest:  digest,
-		hub:     h,
-		log:     log,
-		subs:    make(map[*prefetchStreamSub]struct{}),
-		changed: make(chan struct{}),
+		key:         key,
+		rule:        rule,
+		image:       image,
+		digest:      digest,
+		hub:         h,
+		log:         log,
+		subs:        make(map[*prefetchStreamSub]struct{}),
+		changed:     make(chan struct{}),
+		prefixReady: true, // 预取前缀来自当次上游流，无需抽样校验闸门
+		prefixGate:  make(chan struct{}),
 	}
+	ent.closePrefixGate() // 预取条目初始即可回放前缀（闸门打开；走 close-once 防止终态重复关闭）
 	h.mu.Lock()
 	h.m[key] = ent
 	h.mu.Unlock()
@@ -218,16 +230,17 @@ func (h *prefetchStreamHub) register(key, rule, image, digest string, log *slog.
 // image 为镜像仓库名（日志统一标签，登记时传入，见 log_attrs.go）。
 func (h *prefetchStreamHub) registerResume(key, rule, image, digest string, prefix int64, log *slog.Logger) *prefetchStreamEntry {
 	ent := &prefetchStreamEntry{
-		key:     key,
-		rule:    rule,
-		image:   image,
-		digest:  digest,
-		hub:     h,
-		log:     log,
-		subs:    make(map[*prefetchStreamSub]struct{}),
-		changed: make(chan struct{}),
-		resume:  true,
-		written: prefix,
+		key:        key,
+		rule:       rule,
+		image:      image,
+		digest:     digest,
+		hub:        h,
+		log:        log,
+		subs:       make(map[*prefetchStreamSub]struct{}),
+		changed:    make(chan struct{}),
+		resume:     true,
+		written:    prefix,
+		prefixGate: make(chan struct{}), // 前缀未校验：搭车方必须等闸门放行后才读盘
 	}
 	h.mu.Lock()
 	h.m[key] = ent
@@ -367,6 +380,56 @@ func (e *prefetchStreamEntry) writeBroadcast(p []byte) error {
 	return nil
 }
 
+// markPrefixVerified 续传执行方扫描确认半截前缀通过上游内容级抽样校验后调用：
+// 置 prefixReady=true 并 close prefixGate 放行等待中的搭车订阅者（幂等）。必须在任何
+// 增量广播之前调用；校验失败路径绝不调用（由 finishFailed 关闭闸门唤醒等待方失败）。
+func (e *prefetchStreamEntry) markPrefixVerified() {
+	e.mu.Lock()
+	if e.prefixReady {
+		e.mu.Unlock()
+		return
+	}
+	e.prefixReady = true
+	e.mu.Unlock()
+	e.prefixGateOnce.Do(func() { close(e.prefixGate) })
+}
+
+// closePrefixGate 条目进入终态时关闭前缀闸门（不置 prefixReady）：唤醒等待校验结果的
+// 搭车方，由其读取终态判定失败并终止（不得输出任何前缀字节）。幂等。
+func (e *prefetchStreamEntry) closePrefixGate() {
+	e.prefixGateOnce.Do(func() { close(e.prefixGate) })
+}
+
+// waitPrefixReady 等待前缀闸门：返回 ready=true 表示前缀已可回放（调用方按 subscribe
+// 拿到的 prefixLen 读盘）；返回 ok=false 表示条目已失败或等待超时（调用方必须终止响应、
+// 不输出任何前缀字节）。超时只由调用方传入的 timeout 界定，不创建后台 goroutine。
+func (e *prefetchStreamEntry) waitPrefixReady(timeout time.Duration) (ready, ok bool) {
+	if timeout <= 0 {
+		timeout = prefetchHubIdleTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		e.mu.Lock()
+		if e.prefixReady {
+			e.mu.Unlock()
+			return true, true
+		}
+		if e.state != prefetchStreamRunning {
+			e.mu.Unlock()
+			return false, false
+		}
+		gate := e.prefixGate
+		e.mu.Unlock()
+		select {
+		case <-gate:
+			// 闸门打开：回到循环重查 prefixReady / 终态（失败态 prefixReady 仍为 false）
+		case <-timer.C:
+			return false, false
+		}
+	}
+}
+
 // subscribe 注册搭车订阅：返回订阅者与已落盘前缀长度（0..prefixLen 为磁盘前缀，
 // 之后为增量 channel）。条目已非 running（竞态变终态）时拒绝。
 func (e *prefetchStreamEntry) subscribe() (sub *prefetchStreamSub, prefixLen int64, ok bool) {
@@ -423,6 +486,14 @@ func (e *prefetchStreamEntry) headerReadyOf() bool {
 	return e.ready
 }
 
+// prefixReadyOf 读取前缀是否已通过内容级校验（续传条目未校验前为 false，搭车方必须
+// 等 prefixGate 放行后才读盘回放；预取条目恒 true）。
+func (e *prefetchStreamEntry) prefixReadyOf() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.prefixReady
+}
+
 // finishDone 终态收尾（EOF 缓存已原子落盘后调用）：关闭临时文件写句柄、关闭全部订阅
 // channel（close 前缓冲内的增量仍可被订阅者收完——恰好拼出完整 body）、登记滞留到期
 // 清理。幂等（仅 running 态生效）。
@@ -439,6 +510,7 @@ func (e *prefetchStreamEntry) finishDone() {
 		}
 	}
 	e.mu.Unlock()
+	e.closePrefixGate()
 	e.notifyChanged()
 	e.hub.linger(e.key, e)
 }
@@ -460,6 +532,7 @@ func (e *prefetchStreamEntry) finishFailed(err error) {
 		}
 	}
 	e.mu.Unlock()
+	e.closePrefixGate()
 	e.notifyChanged()
 	e.hub.removeIf(e.key, e)
 	e.cleanupFile()
@@ -543,7 +616,10 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 	//（2026-11 现场「docker pull 一行进度都没有」的直接卡点之一）。合成头与续传执行方
 	// 立即响应同一份构造（resumeEarlyHeader：blob 恒 application/octet-stream +
 	// Docker-Content-Digest，总长取 manifest 索引、未知则 chunked——docker 对 chunked
-	// blob 响应完全兼容）；本地前缀内容永远可信，commit 后立即回放，增量随广播到达。
+	// blob 响应完全兼容）。**commit 后是否立即读盘回放前缀取决于前缀是否已通过校验**：
+	// 预取路径前缀来自当次上游流，可直接回放；续传条目前缀必须等扫描阶段上游抽样校验
+	// 通过（prefixGate）后才回放，校验通过前只发响应头、不写任何前缀字节，校验失败则
+	// 终止且绝不输出前缀字节（见下方 waitPrefixReady 闸门）。
 	// 上游数据仍只由执行方那一路下载，搭车绝不产生第二路回源。
 	var (
 		status int
@@ -568,6 +644,9 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 	// 失败只能终止本次响应（docker 对失败层以 Range 断点续传重试，既有 206 透传不写
 	// 缓存机制兜底「不从 0 重新下载」）。
 	s.commitPrefetchHubHeader(w, status, header, source)
+	// 响应头立即冲刷落网：后续前缀校验闸门可能等待（续传条目前缀校验完成前不写任何
+	// body 字节），必须保证客户端先拿到响应头（保持首字节/响应头超时语义不变）。
+	flushClient(w)
 	if early {
 		s.log.Info("搭车在途流立即响应（执行方响应头快照未就绪，合成头先 commit + 回放本地前缀，不再等扫描/竞速）",
 			labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "key", key,
@@ -587,6 +666,24 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 		prefixLen, progressSummaryTotal(header))
 	defer prog.unregister()
 	prog.setPanelMeta(eff.HTTPProxy, blobTotalSourceUpstream, newRequestID())
+
+	// 前缀校验闸门（I-1）：续传条目的本地半截前缀在上游内容级抽样校验通过前绝不读盘
+	// 回放——响应头已经 commit（保持首字节/响应头时序与超时语义不变），body 在此等待
+	// 校验结果（受扫描预算约束，不引入无限挂起）；校验失败/超时直接终止本次响应，客户端
+	// 读到 0 字节（绝不会先收到毒前缀）。预取条目 prefixReady 恒 true，此处立即通过。
+	if !ent.prefixReadyOf() {
+		waitLimit := resumeScanBudgetFor(len(eff.URLRedirect), eff, true)
+		if waitLimit <= 0 {
+			waitLimit = prefetchHubIdleTimeout
+		}
+		ready, ok := ent.waitPrefixReady(waitLimit)
+		if !ready || !ok {
+			s.log.Warn("搭车等待半截前缀内容校验未通过（校验失败或超时），终止本次响应（未输出任何前缀字节；客户端将以 Range 续传重试）",
+				labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "key", key,
+					"prefix_bytes", prefixLen, "wait", waitLimit.String())...)
+			return true
+		}
+	}
 
 	// 读磁盘前缀（0..prefixLen）：预取写者按「先写文件后推进字节数」推进，读到的字节
 	// 一定是已完整写入的；文件极小竞态窗口（订阅后预取即失败清理）按已 commit 终止处理
@@ -756,6 +853,9 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 	// docker 日志统一标签：blob 目标解析 image/digest（登记 hub 条目与本函数全部日志用）
 	labels := parseDockerLogInfo(target)
 	hub := s.prefetchHubOrInit()
+	// 半截删除身份令牌：在下载开始前抓取当前半截身份，成功后/摘要不符时只清理这份
+	// 半截，绝不误删下载期间其它源并发保存的新半截（见 partDeleteToken / safeRemovePart）。
+	partTok := capturePartDeleteToken(disk, key)
 	ent := hub.register(key, eff.Rule, labels.image, digest, s.log)
 	// panic 防护：flight.DoLimit 对 fn panic 有自身 recover（清理在途记录后 re-panic，
 	// 最终由 prefetchImageLayers 的 goroutine 防护兜住），这里必须先把 hub 条目置
@@ -889,7 +989,7 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		// 预取路径内容 100% 来自单一上游候选（无本地半截/多源合并）
 		SourceExclusive: true,
 	}
-	s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch)
+	s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch, partTok)
 
 	// 缓存已原子落盘：置 done 并关闭订阅（搭车方收完 channel 缓冲内的最后增量即完整）；
 	// 条目滞留 hub 一小段时间供并发 MISS 兜底检出「done → 直接 HIT」，到期自动移除

@@ -139,6 +139,20 @@ type Server struct {
 	// 大 blob 不整份读进内存）——生产恒走默认强校验；仅测试注入 stub（既有夹具的 digest
 	// 常量与内容无关，见各 *_test.go 构造器；防毒缓存回归测试还原 nil 走真校验）。
 	blobDigestVerify func(body []byte, digest string) (string, bool)
+	// partProbeHeaders 半截前缀抽样探测的附加请求头钩子（仅测试注入；生产恒为 nil，
+	// 绝不给真实上游附加任何内部标记头）：由测试夹具调用 SetPartProbeHeadersForTest
+	// 为单个 Server 注入，避免包级可变全局在并行/遗留后台 goroutine 下竞态或污染。
+	partProbeHeaders func() map[string]string
+	// partRename 半截正文文件改名入口（nil = os.Rename；仅测试注入改名失败分支用）：
+	// 同样收敛为 Server 字段而非包级可变全局，避免测试间竞态/污染。
+	partRename func(oldpath, newpath string) error
+}
+
+// SetPartProbeHeadersForTest 仅测试用：为本 Server 注入半截前缀抽样探测的附加请求头
+// 钩子（假上游据此识别探测请求）。生产代码绝不调用；nil（零值）即不附加任何额外头，
+// 不向真实上游暴露内部探测标记。
+func (s *Server) SetPartProbeHeadersForTest(fn func() map[string]string) {
+	s.partProbeHeaders = fn
 }
 
 // New 创建 Server：预编译全局/各域名规则及其 url-redirect 候选对象用到的上游代理客户端
@@ -594,9 +608,11 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// finalizeFetchEntry 回源完成后的缓存写入与留痕（仅 200 且过判据写缓存，
 	// 304 / 未过判据分别留痕说明原因；条件与日志字段与旧版一致）：本闭包只承接客户端
 	// 主路径的回源，写缓存日志统一标注 source=client（续传执行方 / 预取写缓存各自
-	// 直调 finalizeFetchEntry 并标注 resume / prefetch）
+	// 直调 finalizeFetchEntry 并标注 resume / prefetch）。半截删除身份在下载开始前
+	// 抓取：只清理本次开始时已存在且未被并发改写的半截，绝不误删并发新保存的半截。
+	partTok := capturePartDeleteToken(disk, key)
 	finalize := func(ent *cache.Entry) {
-		s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient)
+		s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient, partTok)
 	}
 	// streamingError 流式回源错误的一致出口：commit 前失败 502（候选全败且最后失败为
 	// 上游明确 4xx **且目标是路径目标**时透传上游状态码与响应，见 upstream_status.go）；
@@ -965,13 +981,20 @@ func (s *Server) purgePoisonEntry(disk *cache.Cache, key, target, rule, actual s
 // 错误字节）被拼接固化成正式缓存后，客户端每次 pull 都以「unexpected commit digest」
 // 确定性失败（重试 10 次同一错误哈希）。流式中途不做逐块校验（GB 级成本不可接受，
 // 见 partial_resume.go 边界说明），写缓存是最后的兜底闸口：三条写链路（client /
-// prefetch / resume）全部经过这里。校验失败 = 毒内容：拒绝入库，且续传写入者
-// （logSource=resume）的半截文件正是本次拼接的数据源，必须一并丢弃——否则每次续传
-// 都撞同一毒前缀；client / prefetch 写入者的字节全部来自上游响应本身，与既有半截
-// 无关，不动。
-func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *cache.Entry, eff config.Options, disk *cache.Cache, logSource string) bool {
+// prefetch / resume）全部经过这里。校验失败 = 毒内容：拒绝入库；半截删除统一走
+// 身份令牌核对（partDeleteToken / safeRemovePart）：续传写入者（logSource=resume）
+// 传校验句柄做同 inode 令牌，删除本次拼接数据源毒半截（否则每次续传都撞同一毒前缀）；
+// client / prefetch 写入者传下载开始前的半截身份快照，仅删除开始前已存在且未被并发
+// 替换/改写的同一份半截，绝不误删下载期间其它源并发保存的新半截。
+func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *cache.Entry, eff config.Options, disk *cache.Cache, logSource string, partToken ...partDeleteToken) bool {
 	if ent == nil {
 		return false
+	}
+	// 半截删除身份令牌（可选）：未传（历史定参调用/测试直调）时 safeRemovePart 会
+	// 在删除时现场抓快照（兼容旧语义）；生产三条写链路都传入显式身份令牌。
+	partTok := partDeleteToken{}
+	if len(partToken) > 0 {
+		partTok = partToken[0]
 	}
 	labels := parseDockerLogInfo(target) // 日志统一标签（/v2/ 目标才有 image/digest/ref）
 	if ent.Status == http.StatusOK && checkSuccess(ent, eff.SuccessCheck, http.MethodGet) {
@@ -1020,7 +1043,9 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 			// 立即释放（767MB 级临时文件不滞留到后台清理）。
 			ent.ReleaseBody()
 			if _, isBlob := parseDockerBlobTarget(target); isBlob && disk != nil {
-				disk.RemovePart(key)
+				// 仅删除本次链路开始前已有且未被并发替换/改写的半截（身份令牌核对）；
+				// 毒源全量下载摘要不符绝不连带误删其它源并发保存的好半截。
+				s.safeRemovePart(disk, key, partTok)
 			}
 			if contentMismatch {
 				dgst, _ := parseDockerBlobTarget(target)
@@ -1051,7 +1076,8 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 			// blob 正式缓存条目已落盘：立即删除对应半截文件（其内容已完整入库，
 			// 使命完成；非 blob 目标静默跳过，见 partial_resume.go）
 			if _, isBlob := parseDockerBlobTarget(target); isBlob {
-				disk.RemovePart(key)
+				// 正式缓存已落盘后清理半截：同样按身份令牌核对，避免删掉并发新半截
+				s.safeRemovePart(disk, key, partTok)
 			}
 			// docker 镜像 layer 异步预取：manifest GET 回源成功且已写入缓存时触发
 			//（触发条件在内部逐项判定，不满足静默返回；预取只写缓存，异步执行，

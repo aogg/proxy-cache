@@ -325,7 +325,7 @@ func (s *Server) startUpstream(parent context.Context, r *http.Request, cand can
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	// 可选附加请求头（仅测试通过 PartProbeTestHook 注入识别标记；生产恒无附加头，
+	// 可选附加请求头（仅测试经 Server.SetPartProbeHeadersForTest 注入识别标记；生产恒无附加头，
 	// 绝不把内部探测标记暴露给外部上游——避免 WAF/镜像站按特征拒绝）。
 	for _, hs := range extraHeaders {
 		for k, v := range hs {

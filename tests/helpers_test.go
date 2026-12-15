@@ -169,6 +169,7 @@ func newTestEnv(t *testing.T, mutate func(cfg *config.Config, rule *config.Domai
 	if err != nil {
 		t.Fatalf("proxy.New 失败: %v", err)
 	}
+	srv.SetPartProbeHeadersForTest(testPartProbeHeaders)
 	env := &testEnv{t: t, srv: srv, cfg: cfg, log: logBuf, dir: dir, caches: caches}
 	t.Cleanup(func() { env.dumpLogOnFail() })
 	return env
@@ -303,14 +304,12 @@ func (u *upstreamRecord) lastRangeHeader() string {
 }
 
 // testPartProbeHeader 测试假上游识别半截前缀抽样探测请求的标记头名（仅测试经
-// proxy.PartProbeTestHook 注入；生产探测不附加任何内部标记头，不污染外部上游）。
+// Server.SetPartProbeHeadersForTest 注入；生产探测不附加任何内部标记头，不污染外部上游）。
 const testPartProbeHeader = "X-Proxy-Cache-Part-Probe"
 
-// init 测试二进制注入探测识别头（生产代码中 PartProbeTestHook 恒为 nil）。
-func init() {
-	proxy.PartProbeTestHook = func() map[string]string {
-		return map[string]string{testPartProbeHeader: "1"}
-	}
+// testPartProbeHeaders 返回测试用探测识别头（newTestEnv 注入到对应 Server 实例）。
+func testPartProbeHeaders() map[string]string {
+	return map[string]string{testPartProbeHeader: "1"}
 }
 
 // isTestPartProbeRequest 测试假上游识别半截前缀抽样探测请求（按测试注入头判断）。

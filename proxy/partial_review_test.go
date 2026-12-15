@@ -210,7 +210,9 @@ func TestBlobResumeGoodPartialWithBadCandidate(t *testing.T) {
 		t.Fatalf("cache.New: %v", err)
 	}
 	key := prefetchBlobKey(prefetchName, digest)
-	writePartWithMeta(t, disk, key, digest, content[:4096], 4096, "")
+	// 半截来源主机设为第三方（非两个候选之一）：好候选一致构成「非来源独立确认」，
+	// 才允许惩罚不一致的坏候选（来源主机候选单独一致不能自证，见 I-2）。
+	writePartWithMeta(t, disk, key, digest, content[:4096], 4096, "https://origin-third.example")
 
 	w := httptest.NewRecorder()
 	req := prefetchBlobTestRequest(prefetchName, digest)
@@ -242,6 +244,420 @@ func TestBlobResumeGoodPartialWithBadCandidate(t *testing.T) {
 	if strings.Contains(logs, "内容级校验失败，丢弃半截") {
 		t.Errorf("好半截不得被误丢弃，实际:\n%s", logs)
 	}
+}
+
+// TestBlobResumePoisonPartialSourceSelfProofDoesNotBreakGoodCandidates（I-2 反向回归）：
+// 毒半截来自候选 X（meta.SourceHost=X）；探测好候选 G1/G2 与毒半截不一致；最后来源
+// 主机候选 X 返回与毒半截相同的毒字节（prefixProbeMatch 自证）。必须：判定本地半截
+// 不可信并丢弃、干净全量回源返回正确原文；绝不惩罚/熔断不一致的好候选 G1/G2，也绝不
+// 用 X 续传把毒内容发给客户端。
+func TestBlobResumePoisonPartialSourceSelfProofDoesNotBreakGoodCandidates(t *testing.T) {
+	content := hubBlobContent(0xb1, 8192)
+	poison := hubBlobContent(0xb2, 8192)
+	digest := realDigestOf(content)
+	var good1Calls, good2Calls atomic.Int32
+	var badRangeCalls atomic.Int32
+	good1Srv := serveSliceUpstream(t, content, func() { good1Calls.Add(1) })
+	good2Srv := serveSliceUpstream(t, content, func() { good2Calls.Add(1) })
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		if rng == "" {
+			// 干净全量回源阶段坏源不可用：让干净回源落到好候选，避免把测试变成全量毒源测试
+			http.Error(w, "bad source unavailable for full fetch", http.StatusServiceUnavailable)
+			return
+		}
+		// 闭区间 = 前缀抽样探测（返回与毒半截一致的毒字节自证）；开区间 = 业务续传请求
+		if strings.HasSuffix(strings.TrimSpace(rng), "-") {
+			badRangeCalls.Add(1)
+		}
+		start, end := resumeParseClosedRange(rng, len(poison))
+		if start < 0 {
+			start = resumeParseRangeStart(rng)
+			end = int64(len(poison)) - 1
+		}
+		slice := poison[start : end+1]
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(poison)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(slice)
+	}))
+	t.Cleanup(badSrv.Close)
+
+	cacheDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Cache.Path = cacheDir
+	prefetchOff := false
+	cfg.DockerPrefetchEnabled = &prefetchOff
+	templates := []config.URLRedirectItem{
+		{Template: good1Srv.URL + "/$http.server.header.full_url_no_server"},
+		{Template: good2Srv.URL + "/$http.server.header.full_url_no_server"},
+		{Template: badSrv.URL + "/$http.server.header.full_url_no_server"},
+	}
+	cfg.DomainRules = []config.DomainRule{{
+		Name: "partial-review-poison-source", Type: config.RuleTypeDocker,
+		Match:       `http://registry-proxy-cache\.linkease\.net:5480/`,
+		URLRedirect: &templates,
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var logBuf bytes.Buffer
+	s, err := New(cfg, cache.NewManager(nil), captureLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.blobDigestVerify = nil
+	disk, err := cache.New(cacheDir)
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	key := prefetchBlobKey(prefetchName, digest)
+	writePartWithMeta(t, disk, key, digest, poison[:4096], 4096, partSourceHost(badSrv.URL))
+
+	w := httptest.NewRecorder()
+	req := prefetchBlobTestRequest(prefetchName, digest)
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), content) {
+		t.Fatalf("毒半截应被丢弃并干净回源返回正确原文（code=%d got=%d want=%d）", w.Code, w.Body.Len(), len(content))
+	}
+	if _, err := os.Stat(disk.PartPath(key)); !os.IsNotExist(err) {
+		t.Error("仅来源主机候选自证一致时本地毒半截应被丢弃")
+	}
+	if e, ok := disk.Get(key); !ok || !bytes.Equal(e.Body, content) {
+		t.Error("干净回源后缓存应为完整正确原文")
+	}
+	target := "v2/" + prefetchName + "/blobs/" + digest
+	eff := cfg.ResolveOptions(req.Host, target, false)
+	if s.speed.stateAt(candidateSpeedKey(good1Srv.URL), time.Now(), eff).breaker {
+		t.Error("好候选 G1 绝不能因毒半截自证被误熔断")
+	}
+	if s.speed.stateAt(candidateSpeedKey(good2Srv.URL), time.Now(), eff).breaker {
+		t.Error("好候选 G2 绝不能因毒半截自证被误熔断")
+	}
+	if badRangeCalls.Load() != 0 {
+		t.Errorf("来源主机候选自证一致时不得用它发业务续传 Range（got %d 次）", badRangeCalls.Load())
+	}
+	if good1Calls.Load() < 1 || good2Calls.Load() < 1 {
+		t.Errorf("两个好候选都应参与前缀抽样对账（good1=%d good2=%d）", good1Calls.Load(), good2Calls.Load())
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "内容级校验失败") || !strings.Contains(logs, "仅来源主机候选自证一致") {
+		t.Errorf("应留痕仅来源主机候选自证一致判定本地半截不可信，实际:\n%s", logs)
+	}
+	if strings.Contains(logs, "跳过并惩罚") {
+		t.Errorf("未获独立确认时不得惩罚任何候选，实际:\n%s", logs)
+	}
+}
+
+// TestPrefixProbeNon206StatusClassification（I-3）：前缀抽样探测仅把 200/416 判为
+// rangeRejected（明确拒绝 Range → invalid）；401/403/404/429/5xx 等其余非 206 判
+// prefixProbeFailed（无内容结论，不置 invalid、不删半截）。
+func TestPrefixProbeNon206StatusClassification(t *testing.T) {
+	data := hubBlobContent(0xb3, 2048)
+	cases := []struct {
+		status int
+		want   prefixProbeVerdict
+	}{
+		{http.StatusOK, prefixProbeRangeRejected},
+		{http.StatusRequestedRangeNotSatisfiable, prefixProbeRangeRejected},
+		{http.StatusUnauthorized, prefixProbeFailed},
+		{http.StatusForbidden, prefixProbeFailed},
+		{http.StatusNotFound, prefixProbeFailed},
+		{http.StatusTooManyRequests, prefixProbeFailed},
+		{http.StatusInternalServerError, prefixProbeFailed},
+		{http.StatusServiceUnavailable, prefixProbeFailed},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("status=%d", tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				if tc.status == http.StatusOK {
+					_, _ = w.Write(data)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			s := newPartialTestServer(t)
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/v2/demo/app/blobs/sha256:aa", nil)
+			cand := candidate{url: srv.URL + "/blob"}
+			samples := []prefixSample{{off: 0, data: data}}
+			verdict, requests := s.probePrefixSamplesAgainstCandidate(context.Background(), req, cand, config.Options{}, samples, int64(len(data)))
+			if verdict != tc.want {
+				t.Fatalf("status=%d verdict=%v, want %v", tc.status, verdict, tc.want)
+			}
+			if requests != 1 {
+				t.Errorf("probe requests = %d, want 1", requests)
+			}
+		})
+	}
+}
+
+// TestBlobResumeProbeTransientNon206KeepsPartial（I-3 集成）：多候选中单个镜像临时
+// 503/404 不构成明确拒绝 Range，不置 invalid、不删其它候选可复用的大半截；全部候选探测
+// 失败时半截保留（等下次重试），日志不得出现「上游明确拒绝按断点续传」丢弃结论。
+func TestBlobResumeProbeTransientNon206KeepsPartial(t *testing.T) {
+	content := hubBlobContent(0xb4, 8192)
+	digest := realDigestOf(content)
+	var hits atomic.Int32
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(unavailable.Close)
+	unavailable2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(unavailable2.Close)
+
+	cacheDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Cache.Path = cacheDir
+	prefetchOff := false
+	cfg.DockerPrefetchEnabled = &prefetchOff
+	templates := []config.URLRedirectItem{
+		{Template: unavailable.URL + "/$http.server.header.full_url_no_server"},
+		{Template: unavailable2.URL + "/$http.server.header.full_url_no_server"},
+	}
+	cfg.DomainRules = []config.DomainRule{{
+		Name: "partial-review-i3", Type: config.RuleTypeDocker,
+		Match:       `http://registry-proxy-cache\.linkease\.net:5480/`,
+		URLRedirect: &templates,
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var logBuf bytes.Buffer
+	s, err := New(cfg, cache.NewManager(nil), captureLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.blobDigestVerify = nil
+	disk, err := cache.New(cacheDir)
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	key := prefetchBlobKey(prefetchName, digest)
+	writePartWithMeta(t, disk, key, digest, content[:4096], 4096, "")
+	// 两个候选探测分别遇到临时 503/404：均不构成明确拒绝 Range（非 200/416），不置
+	// invalid；干净全量也失败 → 已 commit 的响应截断，但大半截必须保留供下次重试。
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))
+	if hits.Load() == 0 {
+		t.Fatal("测试自检：503 上游应至少被探测")
+	}
+	if _, err := os.Stat(disk.PartPath(key)); err != nil {
+		t.Errorf("探测遇到临时 503/404 不应置 invalid 删除大半截（stat err=%v）", err)
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, "半截将按不可复用丢弃") {
+		t.Errorf("临时 503/404 不应产生明确拒绝 Range 的丢弃留痕，实际:\n%s", logs)
+	}
+	if !strings.Contains(logs, "半截前缀内容校验探测失败") {
+		t.Errorf("应留痕探测失败，实际:\n%s", logs)
+	}
+}
+
+// TestBlobResumeMatchedProbeClearsInvalid（I-4）：前候选探测明确拒绝 Range（200/416）
+// 置 invalid，后候选前缀样本 match 证实半截一致但续传请求失败——返回 invalid 必须被
+// matchedProbe 清掉，调用方不得删除刚被对账证实的半截。
+func TestBlobResumeMatchedProbeClearsInvalid(t *testing.T) {
+	content := hubBlobContent(0xb5, 8192)
+	digest := realDigestOf(content)
+	half := 4096
+	// 候选 A：对探测 Range 回 200 全量（明确拒绝 → invalid）；对全量 GET 回 503
+	aSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(aSrv.Close)
+	// 候选 B：探测闭区间回正确 206 样本（match 证实半截一致）；业务续传开区间回 503
+	var bCalls atomic.Int32
+	bSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bCalls.Add(1)
+		rng := r.Header.Get("Range")
+		if rng == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if strings.HasSuffix(strings.TrimSpace(rng), "-") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		start, end := resumeParseClosedRange(rng, len(content))
+		if start < 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		slice := content[start : end+1]
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(slice)
+	}))
+	t.Cleanup(bSrv.Close)
+
+	cacheDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Cache.Path = cacheDir
+	prefetchOff := false
+	cfg.DockerPrefetchEnabled = &prefetchOff
+	tpl := []config.URLRedirectItem{
+		{Template: aSrv.URL + "/$http.server.header.full_url_no_server"},
+		{Template: bSrv.URL + "/$http.server.header.full_url_no_server"},
+	}
+	cfg.DomainRules = []config.DomainRule{{
+		Name: "partial-review-i4", Type: config.RuleTypeDocker,
+		Match:       `http://registry-proxy-cache\.linkease\.net:5480/`,
+		URLRedirect: &tpl,
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var logBuf bytes.Buffer
+	s, err := New(cfg, cache.NewManager(nil), captureLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.blobDigestVerify = nil
+	disk, err := cache.New(cacheDir)
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	key := prefetchBlobKey(prefetchName, digest)
+	writePartWithMeta(t, disk, key, digest, content[:half], int64(half), "")
+
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))
+	// 匹配过半截但续传失败 + 干净全量也失败（两候选全量 503）→ 响应截断，但已证实
+	// 一致的半截必须保留（invalid 被 matchedProbe 清掉）
+	if _, err := os.Stat(disk.PartPath(key)); err != nil {
+		t.Errorf("matchedProbe 为真时不得删除已获抽样证实的半截（stat err=%v）", err)
+	}
+	if bCalls.Load() < 2 {
+		t.Errorf("候选 B 应完成探测 match + 业务续传尝试（calls=%d）", bCalls.Load())
+	}
+	if strings.Contains(logBuf.String(), "半截将按不可复用丢弃") {
+		t.Errorf("matchedProbe 为真时不应输出按不可复用丢弃日志，实际:\n%s", logBuf.String())
+	}
+}
+
+// TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial（I-5）：finalizeFetchEntry 删除
+// 半截前按身份令牌核对（PartLock 内）：resume 传校验句柄 inode 令牌；client/prefetch
+// 传下载开始前抓取的 inode+长度+meta 快照。并发保存方替换为新半截时绝不误删；快照
+// 对应的原半截未变时才删除。
+func TestFinalizeDoesNotDeleteConcurrentlyReplacedPartial(t *testing.T) {
+	fx := newResumeFixture(t, nil)
+	fx.s.blobDigestVerify = nil
+	content := hubBlobContent(0xb6, 4096)
+	poison := hubBlobContent(0xb7, 4096)
+	digest := realDigestOf(content)
+	target := "v2/" + prefetchName + "/blobs/" + digest
+	key := prefetchBlobKey(prefetchName, digest)
+	r := prefetchBlobTestRequest(prefetchName, digest)
+	eff := fx.effFor(r, target)
+	mkPoisonEntry := func(tgt string) *cache.Entry {
+		h := http.Header{}
+		h.Set("Content-Type", "application/octet-stream")
+		return &cache.Entry{Status: http.StatusOK, Header: h, Body: poison, StoredAt: time.Now()}
+	}
+	replacePart := func(disk *cache.Cache, k, dgst string, data []byte) {
+		t.Helper()
+		tmp := disk.PartPath(k) + ".replaced"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			t.Fatalf("写替换半截失败: %v", err)
+		}
+		if err := os.Rename(tmp, disk.PartPath(k)); err != nil {
+			t.Fatalf("替换半截 rename 失败: %v", err)
+		}
+		sum := sha256.Sum256(data)
+		if err := disk.WritePartMeta(k, cache.PartMeta{
+			Version: cache.PartMetaVersion, Key: k, Digest: dgst,
+			Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
+		}); err != nil {
+			t.Fatalf("写新 meta 失败: %v", err)
+		}
+	}
+
+	t.Run("resume文件令牌路径已替换不误删", func(t *testing.T) {
+		writePartWithMeta(t, fx.disk, key, digest, content[:1024], 1024, "")
+		oldFH, err := os.Open(fx.disk.PartPath(key))
+		if err != nil {
+			t.Fatalf("打开旧半截失败: %v", err)
+		}
+		defer oldFH.Close()
+		newData := content[:2048]
+		replacePart(fx.disk, key, digest, newData)
+		if fx.s.finalizeFetchEntry(r, key, target, mkPoisonEntry(target), eff, fx.disk, dockerLogSourceResume, partTokenForFile(oldFH)) {
+			t.Fatal("毒内容不应写缓存")
+		}
+		got, err := os.ReadFile(fx.disk.PartPath(key))
+		if err != nil || !bytes.Equal(got, newData) {
+			t.Fatalf("并发替换的新半截不得被 finalize 按路径误删（got=%d want=%d err=%v）", len(got), len(newData), err)
+		}
+	})
+
+	t.Run("clientPrefetch快照为无时不删新半截", func(t *testing.T) {
+		name2 := prefetchName + "2"
+		target2 := "v2/" + name2 + "/blobs/" + digest
+		key2 := prefetchBlobKey(name2, digest)
+		r2 := prefetchBlobTestRequest(name2, digest)
+		eff2 := fx.effFor(r2, target2)
+		ok := capturePartDeleteToken(fx.disk, key2) // 开始时无半截
+		newData := content[:1536]
+		writePartWithMeta(t, fx.disk, key2, digest, newData, int64(len(newData)), "")
+		if fx.s.finalizeFetchEntry(r2, key2, target2, mkPoisonEntry(target2), eff2, fx.disk, dockerLogSourcePrefetch, ok) {
+			t.Fatal("毒内容不应写缓存")
+		}
+		got, err := os.ReadFile(fx.disk.PartPath(key2))
+		if err != nil || !bytes.Equal(got, newData) {
+			t.Fatalf("下载期间并发保存的新半截不得被误删（got=%d want=%d err=%v）", len(got), len(newData), err)
+		}
+	})
+
+	t.Run("快照对应原半截未变才删除", func(t *testing.T) {
+		name3 := prefetchName + "3"
+		target3 := "v2/" + name3 + "/blobs/" + digest
+		key3 := prefetchBlobKey(name3, digest)
+		r3 := prefetchBlobTestRequest(name3, digest)
+		eff3 := fx.effFor(r3, target3)
+		oldData := content[:1024]
+		writePartWithMeta(t, fx.disk, key3, digest, oldData, int64(len(oldData)), "")
+		tok := capturePartDeleteToken(fx.disk, key3)
+		if fx.s.finalizeFetchEntry(r3, key3, target3, mkPoisonEntry(target3), eff3, fx.disk, dockerLogSourceClient, tok) {
+			t.Fatal("毒内容不应写缓存")
+		}
+		if _, err := os.Stat(fx.disk.PartPath(key3)); !os.IsNotExist(err) {
+			t.Error("身份未变的原半截在摘要不符时应被删除")
+		}
+	})
+
+	t.Run("同inode被并发追加改写不误删", func(t *testing.T) {
+		name4 := prefetchName + "4"
+		target4 := "v2/" + name4 + "/blobs/" + digest
+		key4 := prefetchBlobKey(name4, digest)
+		r4 := prefetchBlobTestRequest(name4, digest)
+		eff4 := fx.effFor(r4, target4)
+		oldData := content[:1024]
+		writePartWithMeta(t, fx.disk, key4, digest, oldData, int64(len(oldData)), "")
+		tok := capturePartDeleteToken(fx.disk, key4)
+		f, err := os.OpenFile(fx.disk.PartPath(key4), os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatalf("打开半截追加失败: %v", err)
+		}
+		_, _ = f.Write(content[1024:2048])
+		_ = f.Close()
+		if fx.s.finalizeFetchEntry(r4, key4, target4, mkPoisonEntry(target4), eff4, fx.disk, dockerLogSourceClient, tok) {
+			t.Fatal("毒内容不应写缓存")
+		}
+		got, err := os.ReadFile(fx.disk.PartPath(key4))
+		if err != nil || len(got) != 2048 {
+			t.Errorf("同 inode 被并发追加改写后半截不得被误删（got=%d err=%v）", len(got), err)
+		}
+	})
 }
 
 // TestBlobProbeRequestCountObservable 抽样探测请求真实计数可观测：业务续传 1 次 +
@@ -420,8 +836,8 @@ func TestBlobAllCandidatesRejectProbeRangeDiscardsPartial(t *testing.T) {
 	if !strings.Contains(logs, "上游明确拒绝按断点续传") {
 		t.Errorf("应留痕上游明确拒绝按断点续传，实际:\n%s", logs)
 	}
-	if !strings.Contains(logs, "抽样探测 Range 回非 206") && !strings.Contains(logs, "明确拒绝 Range") {
-		t.Errorf("应留痕探测阶段明确拒绝 Range，实际:\n%s", logs)
+	if !strings.Contains(logs, "200/416") && !strings.Contains(logs, "明确拒绝按断点续传") {
+		t.Errorf("应留痕探测阶段明确拒绝 Range（200/416），实际:\n%s", logs)
 	}
 }
 
@@ -454,9 +870,8 @@ func TestNoteCandidateContentFailureRespectsSpeedAwareOff(t *testing.T) {
 // TestPartRenameFailurePreservesOldPartialAndMeta 正文 rename 失败保留旧 part/meta（不丢
 // 旧好进度）；无旧 part 时按 fail-closed 回收新 meta，不留下失配半截。
 func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
-	origRename := partRenameFile
-	t.Cleanup(func() { partRenameFile = origRename })
 	s := newPartialTestServer(t)
+	origRename := s.partRename
 	digest := "sha256:rename-failure-test"
 
 	t.Run("save旧半截保留", func(t *testing.T) {
@@ -473,7 +888,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读旧 meta 失败: %v", err)
 		}
-		partRenameFile = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
 		newData := hubBlobContent(0xa2, 2048)
 		if s.savePartialPart(disk, key, newData, dockerLogInfo{digest: digest}) {
 			t.Fatal("rename 失败不应算新半截保留成功")
@@ -497,7 +912,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("cache.New: %v", err)
 		}
 		key := "k-save-rename-fail-none"
-		partRenameFile = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
 		if s.savePartialPart(disk, key, hubBlobContent(0xa3, 1024), dockerLogInfo{digest: digest}) {
 			t.Fatal("rename 失败不应算保留成功")
 		}
@@ -510,7 +925,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 	})
 
 	t.Run("prefetch旧半截保留", func(t *testing.T) {
-		partRenameFile = origRename
+		s.partRename = origRename
 		disk, err := cache.New(t.TempDir())
 		if err != nil {
 			t.Fatalf("cache.New: %v", err)
@@ -533,7 +948,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("写临时文件失败: %v", err)
 		}
 		_ = tmp.Close()
-		partRenameFile = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
 		s.keepPrefetchPartial(disk, key, tmp.Name(), int64(len(newData)), dockerLogInfo{digest: digest})
 		got, err := os.ReadFile(disk.PartPath(key))
 		if err != nil || !bytes.Equal(got, old) {
@@ -551,7 +966,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 		}
 	})
 	t.Run("prefetch无旧半截回收meta", func(t *testing.T) {
-		partRenameFile = origRename
+		s.partRename = origRename
 		disk, err := cache.New(t.TempDir())
 		if err != nil {
 			t.Fatalf("cache.New: %v", err)
@@ -566,7 +981,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("写临时文件失败: %v", err)
 		}
 		_ = tmp.Close()
-		partRenameFile = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
 		s.keepPrefetchPartial(disk, key, tmp.Name(), int64(len(data)), dockerLogInfo{digest: digest})
 		if _, err := os.Stat(disk.PartPath(key)); !os.IsNotExist(err) {
 			t.Error("prefetch 无旧半截 rename 失败不得留下新 part")
@@ -577,8 +992,105 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 	})
 }
 
+// TestSourceExclusiveFromStreamAndPrefetchRealEntries（I-8）：SourceExclusive 由
+// stream.go / prefetch 真实入口设置（而非测试手工给 Entry 赋值）——两条链路单一来源
+// 返回摘要不符毒内容时都必须立即熔断该候选。流式入口走完整 ServeHTTP；预取入口走
+// prefetchOneBlob → prefetchBlobStreaming → finalizeFetchEntry。
+func TestSourceExclusiveFromStreamAndPrefetchRealEntries(t *testing.T) {
+	t.Run("stream真实入口", func(t *testing.T) {
+		fx := newResumeFixture(t, nil)
+		fx.s.blobDigestVerify = nil
+		content := hubBlobContent(0xc1, 4096)
+		poison := hubBlobContent(0xc2, 4096)
+		digest := realDigestOf(content)
+		fx.reg.setContent(digest, poison) // 上游对目标 digest 返回毒内容
+		key := prefetchBlobKey(prefetchName, digest)
+		w := httptest.NewRecorder()
+		fx.s.ServeHTTP(w, prefetchBlobTestRequest(prefetchName, digest))
+		target := "v2/" + prefetchName + "/blobs/" + digest
+		eff := fx.effFor(prefetchBlobTestRequest(prefetchName, digest), target)
+		if !fx.s.speed.stateAt(candidateSpeedKey(fx.upstream.URL), time.Now(), eff).breaker {
+			t.Error("stream 真实入口摘要不符应熔断来源候选（SourceExclusive 必须为 true）")
+		}
+		if _, ok := fx.disk.Get(key); ok {
+			t.Error("摘要不符的毒内容不应写入缓存")
+		}
+		if !strings.Contains(fx.logBuf.String(), "候选内容摘要不符，已立即熔断") {
+			t.Errorf("应留痕候选熔断，实际:\n%s", fx.logBuf.String())
+		}
+	})
+
+	t.Run("prefetch真实入口", func(t *testing.T) {
+		fx := newHubFixture(t, nil)
+		fx.s.blobDigestVerify = nil
+		content := hubBlobContent(0xc3, 4096)
+		poison := hubBlobContent(0xc4, 4096)
+		digest := realDigestOf(content)
+		fx.reg.setContent(digest, poison)
+		fx.reg.setChunkConfig(4096, 0)
+		target := "v2/" + prefetchName + "/blobs/" + digest
+		key := prefetchBlobKey(prefetchName, digest)
+		r := prefetchBlobTestRequest(prefetchName, digest)
+		eff := fx.effFor(r, target)
+		fx.s.prefetchOneBlob(context.Background(), r, prefetchName, digest, eff, fx.disk)
+		if !fx.s.speed.stateAt(candidateSpeedKey(fx.upstream.URL), time.Now(), eff).breaker {
+			t.Error("prefetch 真实入口摘要不符应熔断来源候选（SourceExclusive 必须为 true）")
+		}
+		if _, ok := fx.disk.Get(key); ok {
+			t.Error("摘要不符的毒内容不应写入缓存")
+		}
+	})
+}
+
+// TestProbePhaseTimeoutSlowUpstream（I-8）：探测阶段慢上游超时——候选级 probeTimeout
+// 更小时按候选级收场；未配置候选级时受 partProbePhaseTimeout（5s）约束，到期返回
+// prefixProbeFailed（无内容结论），不长期挂起。
+func TestProbePhaseTimeoutSlowUpstream(t *testing.T) {
+	data := hubBlobContent(0xc5, 2048)
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	t.Cleanup(func() {
+		close(unblock)
+		srv.Close()
+	})
+	s := newPartialTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/v2/demo/app/blobs/sha256:aa", nil)
+	samples := []prefixSample{{off: 0, data: data}}
+
+	t.Run("候选级probeTimeout", func(t *testing.T) {
+		cand := candidate{url: srv.URL + "/blob", probeTimeout: 120 * time.Millisecond}
+		start := time.Now()
+		verdict, _ := s.probePrefixSamplesAgainstCandidate(context.Background(), req, cand, config.Options{}, samples, int64(len(data)))
+		elapsed := time.Since(start)
+		if verdict != prefixProbeFailed {
+			t.Errorf("verdict=%v, want prefixProbeFailed", verdict)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("候选级 probeTimeout=120ms 应快速收场，实际 %s", elapsed)
+		}
+	})
+
+	t.Run("阶段5s超时", func(t *testing.T) {
+		cand := candidate{url: srv.URL + "/blob"}
+		start := time.Now()
+		verdict, _ := s.probePrefixSamplesAgainstCandidate(context.Background(), req, cand, config.Options{}, samples, int64(len(data)))
+		elapsed := time.Since(start)
+		if verdict != prefixProbeFailed {
+			t.Errorf("verdict=%v, want prefixProbeFailed", verdict)
+		}
+		if elapsed < 4*time.Second || elapsed > 8*time.Second {
+			t.Errorf("阶段超时应接近 5s（实际 %s）", elapsed)
+		}
+	})
+}
+
 // TestProbeRequestDoesNotSendInternalMarkerInProduction 生产探测请求不发送任何内部标记头
-// （仅测试通过 PartProbeTestHook 注入识别头；默认 nil 时上行请求头无探测标记）。
+// （仅测试经 Server 注入的 partProbeHeaders 提供识别头；默认 nil 时上行请求头无探测标记）。
 func TestProbeRequestDoesNotSendInternalMarkerInProduction(t *testing.T) {
 	data := hubBlobContent(0xa8, 2048)
 	var sawMarker atomic.Bool
@@ -597,11 +1109,8 @@ func TestProbeRequestDoesNotSendInternalMarkerInProduction(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	orig := PartProbeTestHook
-	PartProbeTestHook = nil
-	t.Cleanup(func() { PartProbeTestHook = orig })
-
 	s := newPartialTestServer(t)
+	s.partProbeHeaders = nil // 生产路径：零值 nil 不附加任何探测标记头
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/v2/demo/app/blobs/sha256:aa", nil)
 	cand := candidate{url: srv.URL + "/blob"}
 	samples := []prefixSample{{off: 0, data: append([]byte(nil), data...)}}

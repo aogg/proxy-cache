@@ -26,7 +26,9 @@
 //     前缀并拼接上游剩余区间；检测失败/不可复用时绝不回放任何未验证前缀，丢弃半截
 //     并在本次请求内降级干净回源
 //     （完整 GET 同一已提交 200 继续写正确原文；区间请求改走同起点 206 透传）。搭车
-//     订阅者同样立即响应（快照未就绪即合成头 commit，见 prefetch_hub.go）；
+//     订阅者同样立即响应响应头（快照未就绪即合成头 commit，见 prefetch_hub.go），但
+//     续传条目的半截前缀同样受内容校验闸门约束：校验通过前只 commit 响应头、不输出
+//     任何前缀字节，失败终止且不写毒前缀（预取条目前缀来自当次上游流，不受此闸门约束）；
 //   - 并发合并：续传执行方登记与预取同一套在途流共享注册表（prefetchStreamHub 的
 //     resume 条目），其余客户端请求/等待超限的重试请求经既有搭车机制（tryServeFromPrefetchHub）
 //     订阅「半截前缀 + 实时增量」，X-Cache: PREFETCH；同 blob 的预取任务经既有
@@ -86,8 +88,9 @@
 //     终止」出口，后者由断开即停语义取代旧版「继续读完填缓存」——上游读取立即终止、
 //     半截保留，进度不回退）/ 预取读上游失败（prefetch.go，临时文件改名零拷贝保留）；
 //   - 消费：无 Range 完整 GET 的续传执行方（本文件）回放前缀并续传拼接；
-//   - 删除：对应 blob 正式缓存条目落盘后立即删除（finalizeFetchEntry 钩子）；续传扫描
-//     判定上游明确不支持按断点续传（非 206）时丢弃；cache.Clean 扩展清理空半截与超过
+//   - 删除：对应 blob 正式缓存条目落盘后立即删除（finalizeFetchEntry 钩子，按 inode/
+//     快照身份令牌安全删除，绝不误删并发新半截）；续传扫描判定上游明确不支持按断点
+//     续传（200/416 等）时丢弃；cache.Clean 扩展清理空半截与超过
 //     partMaxAge（24h，量级同缓存条目过期 TTL）的孤儿残留（崩溃残留兜底）。
 //
 // 日志规范：续传执行方（scanResumeCandidate / resumeBlobStreaming / serveResumeComplete）
@@ -146,10 +149,10 @@ var errResumeGraceAborted = errors.New("blob 半截续传宽限终止（客户�
 // 续传扫描还会在每候选发最多 partProbeMaxSamples 个前缀抽样探测请求（总时长受
 // partProbePhaseTimeout 与候选 probeTimeout 约束），预算按每候选一份探测额度叠加，
 // 避免探测请求把扫描预算耗完后误判为全量回源。
-func resumeScanBudgetFor(n int, eff config.Options) time.Duration {
+func resumeScanBudgetFor(n int, eff config.Options, withProbe bool) time.Duration {
 	base := blobCandidateScanBudget(n, eff)
-	if n <= 0 {
-		return base
+	if !withProbe || n <= 0 {
+		return base // 不探测（如区间降级 clean 回源 / 无采样样本）不白加探测额度
 	}
 	probePerCandidate := maxCandidateProbeTimeout(eff)
 	if probePerCandidate <= 0 || probePerCandidate > partProbePhaseTimeout {
@@ -211,8 +214,14 @@ func partialSinkOf(all []partialSink) *partialSink {
 	return &all[0]
 }
 
-// partRenameFile 半截正文文件改名入口（默认 os.Rename；仅测试注入改名失败分支用）。
-var partRenameFile = os.Rename
+// renamePartFile 半截正文文件改名入口（默认 os.Rename；仅测试经 Server.partRename
+// 注入改名失败分支用，避免包级可变全局）。
+func (s *Server) renamePartFile(oldpath, newpath string) error {
+	if s != nil && s.partRename != nil {
+		return s.partRename(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
+}
 
 // partWriter 返回 key 对应的半截文件写锁（无则创建）：串行化同一 blob 半截文件的全部
 // 写侧操作（续传执行方逐块追加 / 失败前缀整体保存 / 预取半截改名），杜绝并发写交错
@@ -235,6 +244,108 @@ func (s *Server) partWriter(disk *cache.Cache, key string) *sync.Mutex {
 		s.partialWriters[key] = m
 	}
 	return m
+}
+
+// partDeleteToken finalizeFetchEntry 的可选「半截删除身份令牌」：finalize 写缓存成功
+// 或摘要不符时只删除「本次链路有资格清理」的那份半截文件，避免按路径误删并发保存方
+// 已替换的新半截（例如另一源刚保存的好半截被当前坏源全量下载摘要不符连带删除）。
+//   - file 非 nil：续传执行方校验时打开的稳定句柄（同 inode 才删，RemovePartIfSameFile 语义）；
+//   - snapshot 非 nil：下载开始前抓取的半截身份快照（inode + 长度 + meta 全一致才删）；
+//   - captured=false：历史定参调用/测试直接调 finalize，在 finalize 时现场抓快照（兼容旧语义）。
+type partDeleteToken struct {
+	// file 续传校验句柄（同 inode 令牌）；与 snapshot 二选一。
+	file *os.File
+	// snapshot 下载开始前的半截身份快照（nil = 开始时不存在半截 → 不删后来新出现的半截）。
+	snapshot *partSnapshot
+	// captured 是否已捕获身份（false 时在 finalize 内现场捕获）。
+	captured bool
+}
+
+// partSnapshot 某时点半截文件身份：inode FileInfo + 长度 + 校验元数据（若存在）。
+type partSnapshot struct {
+	// info os.Stat 得到的文件信息（os.SameFile 比较 inode）。
+	info os.FileInfo
+	// size 抓取时文件长度。
+	size int64
+	// meta 抓取时的校验元数据（hasMeta=true 时有效）。
+	meta cache.PartMeta
+	// hasMeta 抓取时是否存在可读校验元数据。
+	hasMeta bool
+}
+
+// partTokenForFile 构造以校验句柄同 inode 为令牌的删除身份（续传路径用）。
+func partTokenForFile(f *os.File) partDeleteToken {
+	return partDeleteToken{file: f, captured: true}
+}
+
+// capturePartDeleteToken 在下载开始前抓取半截身份快照（client/prefetch 路径用）：
+// 开始时无半截 → snapshot=nil（之后并发新保存的半截一律不删）。
+func capturePartDeleteToken(disk *cache.Cache, key string) partDeleteToken {
+	if disk == nil {
+		return partDeleteToken{captured: true}
+	}
+	mu := disk.PartLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+	return partDeleteToken{snapshot: snapshotPartLocked(disk, key), captured: true}
+}
+
+// snapshotPartLocked 抓取半截身份（调用方须已持有 PartLock(key)）。
+func snapshotPartLocked(disk *cache.Cache, key string) *partSnapshot {
+	st, err := os.Stat(disk.PartPath(key))
+	if err != nil {
+		return nil
+	}
+	snap := &partSnapshot{info: st, size: st.Size()}
+	if m, merr := disk.ReadPartMeta(key); merr == nil {
+		snap.meta = m
+		snap.hasMeta = true
+	}
+	return snap
+}
+
+// safeRemovePart 按身份令牌安全删除半截（PartLock 内核对，杜绝按路径误删并发新半截）：
+//   - file 令牌：仅当前路径仍指向同一 inode 才删除（RemovePartIfSameFile 同款）；
+//   - snapshot 令牌：仅当前路径仍是快照那一份（同 inode + 长度一致 + meta 未变）才删；
+//     快照为 nil（开始时无半截）一律不删；未捕获令牌（历史定参调用）现场抓快照后删。
+func (s *Server) safeRemovePart(disk *cache.Cache, key string, tok partDeleteToken) bool {
+	if disk == nil {
+		return false
+	}
+	mu := disk.PartLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+	if tok.file != nil {
+		pst, perr := os.Stat(disk.PartPath(key))
+		fst, ferr := tok.file.Stat()
+		if perr != nil || ferr != nil || !os.SameFile(pst, fst) {
+			return false
+		}
+		disk.RemovePartLocked(key)
+		return true
+	}
+	snap := tok.snapshot
+	if !tok.captured {
+		snap = snapshotPartLocked(disk, key)
+	}
+	if snap == nil {
+		return false
+	}
+	path := disk.PartPath(key)
+	st, err := os.Stat(path)
+	if err != nil || !os.SameFile(st, snap.info) || st.Size() != snap.size {
+		return false
+	}
+	if snap.hasMeta {
+		m, merr := disk.ReadPartMeta(key)
+		if merr != nil || m != snap.meta {
+			return false
+		}
+	} else if _, merr := disk.ReadPartMeta(key); merr == nil {
+		return false // 开始时无 meta、现已出现：半截被并发流程替换/发布，不删
+	}
+	disk.RemovePartLocked(key)
+	return true
 }
 
 // partialPrefixSource 是「已下载前缀」的只读来源（内存字节或落盘累积缓冲 bodyBucket）：
@@ -364,7 +475,7 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 			lab.attrs(dockerLogSourceClient, "key", key, "bytes", total, "file", path, "err", merr)...)
 		return false
 	}
-	if rnerr := partRenameFile(tmpName, path); rnerr != nil {
+	if rnerr := s.renamePartFile(tmpName, path); rnerr != nil {
 		_ = os.Remove(tmpName)
 		if oldPartExists {
 			if oldMetaValid {
@@ -442,7 +553,7 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 			lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "err", merr)...)
 		return
 	}
-	if err := partRenameFile(tmpPath, partPath); err != nil {
+	if err := s.renamePartFile(tmpPath, partPath); err != nil {
 		if oldPartExists {
 			if oldMetaValid {
 				if wErr := disk.WritePartMeta(key, oldMeta); wErr != nil {
@@ -587,8 +698,9 @@ func parseContentRangeStarTotal(v string) (int64, bool) {
 //   - complete：上游回「合规 416」证实半截已完整——416 必须携带可解析的
 //     `Content-Range: bytes */<total>` 且 total == 半截长度（RFC 7233 语义；不符即
 //     毒缓存风险，按 invalid 处理轮询下一候选，绝不把半截当完整 blob 写缓存）
-//   - invalid：是否存在「上游明确拒绝按断点续传」的失败（非 206 / Content-Range 起点不匹配）——
-//     供调用方按安全降级规则丢弃半截；纯网络/超时失败（含扫描预算耗尽）不算
+//   - invalid：是否存在「上游明确拒绝按断点续传」的失败（探测 200/416 / 续传响应非 206
+//     或 Content-Range 起点不匹配）；但任一候选样本匹配（matchedProbe）时清掉 invalid，
+//     不得删除已被抽样对账证实的半截；纯网络/超时/401/403/404/429/5xx 探测失败不算
 //   - err：全部候选失败时的最后一个错误（complete 时为 nil）
 //
 // 校验复用 validateResumeResponse（206 且 Content-Range 起点必须等于请求偏移）：上游
@@ -632,7 +744,7 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 	// 的 onClose(cancelBase) 同款）：命中 206 的出口把 cancel 挂 upRes.onClose，
 	// 随调用方流结束/放弃的 Close 统一释放；416 / 扫描全败 / 预算耗尽等不返回
 	// 活体 body 的出口显式 Stop + cancel()，绝不泄漏。
-	scanBudget := resumeScanBudgetFor(n, eff)
+	scanBudget := resumeScanBudgetFor(n, eff, len(samples) > 0)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	cause := &scanCancelCause{}                      // 面板「已取消/未放行」原因的数据源
 	scanTimer := time.AfterFunc(scanBudget, func() { // 预算到期：未命中才生效（命中出口已 Stop）
@@ -655,17 +767,33 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 	var lastErr error
 	attempted := 0 // 已真正发起过上游尝试的候选数（「未放行」补记起点）
 	probeRequestsTotal := 0
-	matchedProbe := false
+	matchedProbe := false   // 任一候选样本与本地半截一致（I-4：有匹配时 invalid 清零、保留半截）
+	confirmedProbe := false // 本地半截获独立/多源证实（非来源候选一致，或多候选一致 >=2）
+	matchCount := 0
 	mismatchCount := 0
-	// mismatchList 记录尚未被任何匹配候选证实的样本不一致候选：只有出现匹配候选后才
-	// 能确定它们内容有误（本地半截与其它候选一致 → 不一致候选是坏源），才跳过并惩罚。
+	// 来源主机判定：半截元数据记录的原来源主机候选（sourceHost）是「自证来源」，其 match
+	// 不能单独证明本地半截正确或惩罚其它候选。sourceHost 未知时候选一概不视为独立确认。
+	isSourceCand := func(c candidate) bool {
+		return sourceHost != "" && partSourceHost(c.url) == sourceHost
+	}
+	nonSourceTotal := 0
+	for _, c := range candidates {
+		if !isSourceCand(c) {
+			nonSourceTotal++
+		}
+	}
+	nonSourceMismatch := 0
+	// mismatchList 记录尚未被独立/多源一致证实的样本不一致候选：只有确认本地半截正确后
+	// 才能确定它们内容有误（坏源），才跳过并惩罚；确认前绝不惩罚（防毒半截原来源自证
+	// 误熔断好源）。
 	type mismatchProbe struct {
 		idx  int
 		cand candidate
 	}
 	var mismatchList []mismatchProbe
-	// rejectMismatch 高风险毒前缀抽样检测失败的统一收场（全部候选样本都不一致）：停止
-	// 预算、回收 ctx、返回 prefixMismatch 供调用方安全丢弃半截并干净回源。
+	// rejectMismatch 高风险毒前缀抽样检测失败的统一收场（本地半截判定不可信）：停止
+	// 预算、回收 ctx、返回 prefixMismatch 供调用方安全丢弃半截并干净回源；不惩罚任何
+	// 不一致候选（它们可能是好源，绝不以未获独立证实的内容结论熔断候选）。
 	rejectMismatch := func(idx int, cand candidate, i int, reason string) (*probeResult, int64, bool, bool, bool, error) {
 		scanTimer.Stop()
 		skipped(i + 1)
@@ -674,6 +802,13 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 			labels.attrs(dockerLogSourceResume, "index", idx, "candidate", truncate(cand.url, 300),
 				"part_bytes", partSize, "probe_requests", probeRequestsTotal, "reason", reason)...)
 		return nil, -1, false, false, true, fmt.Errorf("半截前缀内容级校验失败（%s）: %s", truncate(cand.url, 300), reason)
+	}
+	// punishMismatch 仅在本地半截已获独立/多源证实后，惩罚样本不一致的坏候选。
+	punishMismatch := func(mm mismatchProbe) {
+		s.noteCandidateContentFailure(mm.cand.url, eff, "probe-mismatch")
+		s.log.Warn("blob 半截前缀抽样检测：本地半截已获独立/多源证实一致，跳过并惩罚样本不一致的坏候选",
+			labels.attrs(dockerLogSourceResume, "index", mm.idx, "candidate", truncate(mm.cand.url, 300),
+				"part_bytes", partSize)...)
 	}
 	for i := 0; i < n; i++ {
 		if ctx.Err() != nil {
@@ -684,24 +819,25 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 		attempted = i + 1
 		// 高风险毒前缀抽样检测：复用前必须与上游样本对账本地前缀（绝不相信自哈希元数据）。
 		// 必须在发续传 Range 之前做：候选对账一致才继续拿它的剩余区间；样本不一致不再
-		// 立刻丢弃本地半截，而是继续探测其余候选区分「本地毒」与「候选毒」——只要任一
-		// 候选一致即保留半截并跳过/惩罚不一致候选；全部候选都不一致才判定本地半截不可信。
+		// 立刻丢弃本地半截，而是继续探测其余候选区分「本地毒」与「候选毒」——但只有
+		// 「非来源候选一致」或「>=2 候选一致」才确认本地半截正确；来源主机候选的
+		// match 不能单独自证，也不能据此惩罚其它候选。
 		if len(samples) > 0 {
 			verdict, probes := s.probePrefixSamplesAgainstCandidate(ctx, r, cand, eff, samples, partSize)
 			probeRequestsTotal += probes
 			switch verdict {
 			case prefixProbeMismatch:
 				mismatchCount++
+				if !isSourceCand(cand) {
+					nonSourceMismatch++
+				}
 				lastErr = fmt.Errorf("候选 %s 半截前缀内容级校验失败：候选返回的前缀样本字节与本地半截不一致", truncate(cand.url, 300))
 				recordPanelPoll(ctx, logging.PollEntry{Host: hostOf(cand.url),
 					Cost: "0s", Result: logging.PollResultFailed,
 					Reason: "前缀样本与本地半截不一致（继续探测其余候选区分本地半截/候选内容问题）"})
-				if matchedProbe {
-					// 本地半截已由另一候选证实一致：该候选内容与目标不一致，跳过并惩罚熔断。
-					s.noteCandidateContentFailure(cand.url, eff, "probe-mismatch")
-					s.log.Warn("blob 半截前缀抽样检测：候选样本与已证实的本地半截不一致，跳过并惩罚该候选",
-						labels.attrs(dockerLogSourceResume, "index", idx, "candidate", truncate(cand.url, 300),
-							"part_bytes", partSize, "probe_requests", probes)...)
+				if confirmedProbe {
+					// 本地半截已获独立/多源证实：该候选内容与目标不一致，跳过并惩罚熔断。
+					punishMismatch(mismatchProbe{idx: idx, cand: cand})
 				} else {
 					mismatchList = append(mismatchList, mismatchProbe{idx: idx, cand: cand})
 					s.log.Debug("blob 半截续传候选前缀样本不一致，继续探测其余候选以区分本地半截与候选内容",
@@ -711,19 +847,21 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 				}
 				continue
 			case prefixProbeRangeRejected:
-				// 候选对探测 Range 明确回非 206（200/416 等）：明确拒绝按断点续传，按 invalid
-				// 语义处理（全部如此/无其它可用候选时半截会被丢弃，不再反复探测保留）。
+				// 候选对探测 Range 明确回 200/416（明确拒绝按断点续传）：按 invalid 语义处理
+				// （全部如此/无其它可用候选时半截会被丢弃，不再反复探测保留）。
 				invalid = true
-				lastErr = fmt.Errorf("候选 %s 对前缀抽样探测 Range 回非 206（明确拒绝按断点续传）", truncate(cand.url, 300))
+				lastErr = fmt.Errorf("候选 %s 对前缀抽样探测 Range 回 200/416（明确拒绝按断点续传）", truncate(cand.url, 300))
 				recordPanelPoll(ctx, logging.PollEntry{Host: hostOf(cand.url),
 					Cost: "0s", Result: logging.PollResultFailed,
-					Reason: "半截前缀抽样探测 Range 回非 206（该候选明确拒绝按断点续传）"})
-				s.log.Debug("blob 半截续传候选探测明确拒绝 Range（非 206），轮询下一候选",
+					Reason: "半截前缀抽样探测 Range 回 200/416（该候选明确拒绝按断点续传）"})
+				s.log.Debug("blob 半截续传候选探测明确拒绝 Range（200/416），轮询下一候选",
 					labels.attrs(dockerLogSourceResume, "index", idx, "candidate", truncate(cand.url, 300),
 						"part_bytes", partSize, "probe_requests", probes, "err", lastErr)...)
 				continue
 			case prefixProbeFailed:
-				lastErr = fmt.Errorf("候选 %s 半截前缀内容校验探测失败（网络失败/206 响应头不合规）", truncate(cand.url, 300))
+				// 网络失败 / 206 头不合规 / 401/403/404/429/5xx 等非明确拒绝：无内容结论，
+				// 不置 invalid、不删半截（避免单个镜像临时错误删掉其它候选可续的大半截）。
+				lastErr = fmt.Errorf("候选 %s 半截前缀内容校验探测失败（网络失败/非明确拒绝状态/206 响应头不合规）", truncate(cand.url, 300))
 				recordPanelPoll(ctx, logging.PollEntry{Host: hostOf(cand.url),
 					Cost: "0s", Result: logging.PollResultFailed,
 					Reason: "半截前缀内容校验探测失败（跳过该候选，绝不复用未经内容校验的前缀）"})
@@ -732,15 +870,35 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 						"part_bytes", partSize, "probe_requests", probes, "err", lastErr)...)
 				continue
 			case prefixProbeMatch:
-				// 抽样检测通过：本地半截与该候选一致（保留半截），此前不一致候选可确定为坏源。
+				// 抽样检测通过：本地半截与该候选一致（保留半截）。确认规则：
+				//   - 非来源主机候选（sourceHost 已知且与候选主机不同）一致 = 独立确认；
+				//   - 多候选一致（matchCount >= 2）= 多源一致确认；
+				//   - 来源主机候选单独一致（或不带来源主机信息的单一候选）不单独确认，
+				//     绝不据此惩罚其它不一致候选。
 				matchedProbe = true
-				for _, mm := range mismatchList {
-					s.noteCandidateContentFailure(mm.cand.url, eff, "probe-mismatch")
-					s.log.Warn("blob 半截前缀抽样检测：本地半截与该候选一致，跳过并惩罚样本不一致的坏候选",
-						labels.attrs(dockerLogSourceResume, "index", mm.idx, "candidate", truncate(mm.cand.url, 300),
-							"part_bytes", partSize)...)
+				matchCount++
+				isSource := isSourceCand(cand)
+				if !confirmedProbe {
+					newlyConfirmed := false
+					if !isSource && sourceHost != "" {
+						newlyConfirmed = true // 明确非来源的独立候选一致
+					} else if matchCount >= 2 {
+						newlyConfirmed = true // 多候选一致
+					}
+					if newlyConfirmed {
+						confirmedProbe = true
+						for _, mm := range mismatchList {
+							punishMismatch(mm)
+						}
+						mismatchList = nil
+					}
 				}
-				mismatchList = nil
+				// 全部非来源候选均不一致且仅来源主机候选自证一致：无法区分「毒半截来自
+				// 坏源 X + 好候选」与「好半截来自 X + 坏候选」，按安全优先判定本地半截
+				// 不可信（丢弃并干净回源），绝不熔断那些不一致候选。
+				if !confirmedProbe && isSource && n > 1 && nonSourceTotal > 0 && nonSourceMismatch == nonSourceTotal {
+					return rejectMismatch(idx, cand, i, "全部非来源候选样本与本地半截不一致、仅来源主机候选自证一致：判定本地半截不可信")
+				}
 			}
 		}
 		candStart := time.Now()
@@ -837,13 +995,26 @@ func (s *Server) scanResumeCandidate(r *http.Request, candidates []candidate, ef
 	if lastErr == nil {
 		lastErr = errors.New("全部续传候选均未产生结果")
 	}
-	// 只有「没有任何候选样本一致」且「全部候选样本都不一致」时，才判定本地半截不可信；
-	// 若存在网络探测失败/探测拒绝等未定结果（且无任何候选一致），保留半截等待下次重试。
-	if !matchedProbe && len(samples) > 0 && mismatchCount == n && len(mismatchList) > 0 {
-		mm := mismatchList[len(mismatchList)-1]
-		return rejectMismatch(mm.idx, mm.cand, attempted-1, "全部候选：前缀样本字节与本地半截不一致")
+	// 本地半截不可信的收场判定（未获独立/多源确认且无可用命中时）：
+	//   - 全部候选样本都不一致（单候选不一致也在此列）→ 丢弃半截；
+	//   - 仅一个未获独立证实的候选匹配（如来源未知的单匹配）而其余候选全部不一致 →
+	//     无法确认本地半截正确，按安全优先丢弃半截；
+	//   - 存在网络探测失败/明确拒绝等未定结果且无匹配 → 保留半截等待下次重试。
+	if !confirmedProbe && len(samples) > 0 && len(mismatchList) > 0 && mismatchCount > 0 {
+		if (matchCount == 0 && mismatchCount == n) || (matchCount == 1 && mismatchCount == n-1) {
+			reason := "全部候选：前缀样本字节与本地半截不一致"
+			if matchCount == 1 {
+				reason = "仅单一未获独立证实的候选匹配且其余候选全部不一致：判定本地半截不可信"
+			}
+			mm := mismatchList[len(mismatchList)-1]
+			return rejectMismatch(mm.idx, mm.cand, attempted-1, reason)
+		}
 	}
-	if invalid && !matchedProbe {
+	// I-4：任一候选样本已与本地半截一致（matchedProbe）时清掉 invalid——此前候选的
+	// 不合规响应（如探测 200/416 或续传响应非 206）不得删除刚被抽样对账证实的半截。
+	if matchedProbe {
+		invalid = false
+	} else if invalid {
 		s.log.Warn("blob 半截续传扫描：上游明确拒绝按断点续传（非 206 等不合规响应），半截将按不可复用丢弃",
 			labels.attrs(dockerLogSourceResume, "part_bytes", partSize,
 				"probe_requests", probeRequestsTotal)...)
@@ -1154,8 +1325,10 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// 而 docker 客户端等响应头约 30s 就超时断开，于是「反复重试 → 每次都等扫描 → 永远
 	// 见不到进度」。现在登记条目后立即合成响应头并 commit（早于上游确认）：总长已知
 	//（manifest 索引，blob_size_index.go）时设 Content-Length=总长（cr 非空为 206 +
-	// 区间头），未知则不设（chunked）；commit 后立即回放本地半截前缀——本地前缀内容永远
-	// 可信，先发给客户端是安全的，docker 毫秒级看到响应头与字节进度。上游增量仍必须等
+	// 区间头），未知则不设（chunked）；**commit 只先落响应头，本地半截前缀绝不在校验
+	// 通过前回放**（提交后仅冲刷响应头，docker 立即拿到响应头；前缀须等扫描阶段本地完整性
+	// 校验 + 上游高风险毒前缀抽样检测通过后才回放；搭车搭上该条目同样受前缀校验闸门
+	// 约束，校验通过前客户端读到 0 字节、失败终止且绝不输出毒前缀）。上游增量仍必须等
 	// 既有安全校验（206 且 Content-Range 起点匹配）通过后才拼接，该语义绝不放宽。
 	// cr 非空（客户端区间请求）必须有总长才能给出合法的 206 头：总长未知时维持旧时序
 	//（先扫描后 commit，扫描后仍无总长按 errBlobRangeUnavailable 走旧版 206 透传）。
@@ -1299,6 +1472,9 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		vp.close()
 		return fallbackClean(errors.New("半截文件路径在内容级校验后被并发替换"))
 	}
+	// 前缀内容级校验已通过（且路径仍指向同一已校验 inode）：放行搭车条目的前缀闸门，
+	// 此后搭车订阅者才能读盘回放半截前缀（此前只 commit 响应头、绝不输出任何前缀字节）。
+	ent.markPrefixVerified()
 	// 立即响应路径：扫描已通过（含前缀内容级校验），此时才回放本地半截前缀；先冲刷
 	// 让客户端尽快看到字节进度。回放失败/客户端断开收场与旧语义一致（不再拼接上游）。
 	if earlyCommit {
@@ -1357,7 +1533,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 			entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: n}
 			// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 			// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方）
-			if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume); !cached {
+			if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file)); !cached {
 				// 半截整体回放被拒入库（防毒缓存守卫 / 写盘失败）：前缀字节已发给客户端
 				//（docker 将因摘要不符重试；守卫拒绝时毒半截已随 finalize 丢弃，重试走
 				// 干净全量回源自愈），hub 条目按 failed 收场——绝不广播 done
@@ -1392,7 +1568,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		}
 		// 旧时序路径（区间请求且总长未知，未 commit）：读回半截写缓存并回放
 		//（区间请求按区间切片回 206）
-		return s.serveResumeComplete(w, r, key, target, digest, ent, eff, disk, start, finalize, cr...)
+		return s.serveResumeComplete(w, r, key, target, digest, ent, eff, disk, vp.file, start, finalize, cr...)
 	}
 
 	if !earlyCommit && hasRange && total <= 0 {
@@ -1809,7 +1985,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// 半截文件（前缀 + 逐块追加的剩余区间）就是完整 blob：作为流式 body 来源（不读进
 	// 内存），写缓存时按区间流式复制，摘要复核同样流式（滚动摘要由 finalize 现读现算）
 	entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: written}
-	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume); !cached {
+	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file)); !cached {
 		// 拼接完成但拒绝入库（防毒缓存守卫 / 写盘失败）：本路响应已 commit（客户端将因
 		// 摘要不符自行重试；守卫拒绝时毒半截已随 finalize 丢弃，下次全量回源从干净状态
 		// 开始），hub 条目按 failed 收场——绝不广播 done（搭车订阅者的增量拼不出可入库
@@ -1865,7 +2041,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 // 不再全量下载。读回失败降级既有全量回源兜底（半截保留）。
 // 可选 cr（客户端区间请求，起点 >0）：写缓存后按区间切片回 206（serveEntryBlobRange），
 // 而不是回完整 200——语义与兼容两条路径一致（内容都是完整 blob 原文）。
-func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key, target, digest string, ent *prefetchStreamEntry, eff config.Options, disk *cache.Cache, start time.Time, finalize func(*cache.Entry), cr ...blobRangeSpec) (*cache.Entry, bool, error) {
+func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key, target, digest string, ent *prefetchStreamEntry, eff config.Options, disk *cache.Cache, partFile *os.File, start time.Time, finalize func(*cache.Entry), cr ...blobRangeSpec) (*cache.Entry, bool, error) {
 	labels := parseDockerLogInfo(target) // 日志统一标签（执行方日志统一 source=resume）
 	// 半截文件大小即完整 blob 长度：不把文件读进内存（旧版 os.ReadFile 会把整个 blob
 	// 物化一遍），以流式 body 来源交给 finalize 写缓存与随后的回放
@@ -1889,7 +2065,7 @@ func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key
 	// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 	// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方；
 	// blob 落盘成功即删半截见 finalizeFetchEntry 钩子）
-	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume); !cached {
+	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(partFile)); !cached {
 		// 半截整体回放被拒入库（防毒缓存守卫 / 写盘失败）：客户端尚未收到任何字节
 		//（commit 在写缓存之后），此刻降级既有全量回源仍能给出正确内容；守卫拒绝时
 		// 毒半截已随 finalize 丢弃（logSource=resume），降级路径失败时其 partial sink
@@ -1968,8 +2144,8 @@ func (c committedOnlyWriter) Flush() {
 	}
 }
 
-// resumeEarlyHeader 续传/搭车「立即响应」的合成响应头（commit 先于上游确认，本地半截
-// 前缀回放先行）：blob 按 digest 寻址、内容不可变，Content-Type 恒 application/octet-stream、
+// resumeEarlyHeader 续传/搭车「立即响应」的合成响应头（commit 先于上游确认，只先落
+// 响应头；本地前缀须校验通过后才回放）：blob 按 digest 寻址、Content-Type 恒 application/octet-stream、
 // Docker-Content-Digest 即目标 digest；total>0（manifest 索引，见 blob_size_index.go）时设
 // Content-Length=total，否则不设（Go 按 chunked 编码流式传输——docker 对 chunked blob
 // 响应完全兼容，客户端至少立即看到字节进度而不是长时间零反馈）。构建后只读，直接共享
