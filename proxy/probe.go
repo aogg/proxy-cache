@@ -165,9 +165,12 @@ func newProbeResultFromResponse(resp *http.Response, wd *progressWatchdog, urlSt
 // readProbeFirst 读取探测首块（有限缓冲 probeFirstChunkLimit）：
 // 循环读至拿到非空数据、EOF 或错误（0,nil 的空读继续等）；返回 (首块, 是否EOF, 错误)。
 // 每次读到数据都经 progressReader 记入看门狗（read-timeout 进度）。
-func readProbeFirst(body io.Reader, wd *progressWatchdog) ([]byte, bool, error) {
+func readProbeFirst(ctx context.Context, body io.Reader, wd *progressWatchdog) ([]byte, bool, error) {
 	if body == nil {
 		return nil, true, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	pr := &progressReader{r: body, wd: wd}
 	buf := make([]byte, probeFirstChunkLimit)
@@ -175,8 +178,11 @@ func readProbeFirst(body io.Reader, wd *progressWatchdog) ([]byte, bool, error) 
 	for {
 		n, err := pr.Read(buf[total:])
 		if n > 0 {
-			// 候选探测首块同样是上游 socket 真实读入：计入 netRecv 并受限速器约束
-			_ = chunkNetRecvThrottle(context.Background(), int64(n))
+			// 唯一计量+限速点：候选探测首块是上游 socket 真实读入，这里计一次 netRecv 并
+			// 消费全局限速令牌；调用方消费 res.first 时绝不再重复计 netRecv/消费限速。
+			if terr := chunkNetRecvThrottle(ctx, int64(n)); terr != nil {
+				return buf[:total], false, terr
+			}
 		}
 		total += n
 		if err != nil {
@@ -362,7 +368,7 @@ func (s *Server) startUpstream(parent context.Context, r *http.Request, cand can
 		onHeaders()
 	}
 	if res.body != nil {
-		first, eof, ferr := readProbeFirst(res.body, wd)
+		first, eof, ferr := readProbeFirst(attemptParent, res.body, wd)
 		if ferr != nil {
 			res.Close()
 			res = nil // 已放弃该结果：置 nil 让出口的释放链立即回收看门狗/超时预算
@@ -391,7 +397,7 @@ func (s *Server) startUpstream(parent context.Context, r *http.Request, cand can
 				onHeaders()
 			}
 			if res.body != nil {
-				first, eof, ferr := readProbeFirst(res.body, wd)
+				first, eof, ferr := readProbeFirst(attemptParent, res.body, wd)
 				if ferr != nil {
 					res.Close()
 					res = nil // 已放弃该结果：置 nil 让出口的释放链立即回收看门狗/超时预算
@@ -530,7 +536,14 @@ func (s *Server) drainProbe(res *probeResult, spoolDir string) (*cache.Entry, er
 		}
 	}
 	if res.body != nil {
-		if _, err := io.CopyBuffer(bucket, &progressReader{r: res.body, wd: res.wd}, make([]byte, streamChunkSize)); err != nil {
+		// 唯一上游读点：body 读取经统一 throttle（计 netRecv + 消费限速）；res.first 已由
+		// readProbeFirst 计过，这里不重复计首块。
+		ctx := context.Background()
+		if res.wd != nil && res.wd.ctx != nil {
+			ctx = res.wd.ctx
+		}
+		tr := &throttleUpstreamReader{r: res.body, wd: res.wd, ctx: ctx}
+		if _, err := io.CopyBuffer(bucket, tr, make([]byte, streamChunkSize)); err != nil {
 			bucket.Close()
 			err = fmt.Errorf("读取上游响应失败（%s）: %w", res.url, res.wd.wrapErr(err))
 			s.log.Warn("选定候选后读取响应体失败", "candidate", truncate(res.url, 300),

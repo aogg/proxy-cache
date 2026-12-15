@@ -346,6 +346,13 @@ var logKeyZh = map[string]string{
 	"state":             "任务状态",
 	"first_ban":         "是否首次封禁",
 	"expected":          "期望值",
+	"a_run_id":          "A级运行ID",
+	"guard_anchor":      "对账锚点摘要",
+	"rp_offset":         "暂停位点偏移",
+	"rp_source":         "暂停位点来源",
+	"rp_total":          "暂停位点总长",
+	"verified_blocks":   "已校验块数",
+	"was_paused":        "此前是否暂停",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

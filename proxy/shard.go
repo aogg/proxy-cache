@@ -60,6 +60,14 @@ type plannedBlock struct {
 //   - blockSize <=0 用默认 512KB；结果钳到 [64KB, 100MB]；
 //   - 分片总长小于 blockSize 时整片 1 块（不跨片）。
 func planShardBlocks(shards []chunkRange, blockSize int64) []plannedBlock {
+	return planShardBlocksWithRace(shards, blockSize, false, 0)
+}
+
+// planShardBlocksWithRace 与 planShardBlocks 相同，但 raceEnabled 时把每个分片的**首块**
+// 放大到 max(blockSize, shardRaceThreshold(片长, ratio))：让一次策略A竞速完整覆盖
+// 分片内 5%（最多 4MB）前缀，而不会被 512KB 常规块截断（34MB 片真的竞速约 1.7MB）。
+// 其余块仍按 blockSize 切分，所有块仍完全落在所属分片内并铺满分片。
+func planShardBlocksWithRace(shards []chunkRange, blockSize int64, raceEnabled bool, raceRatio float64) []plannedBlock {
 	if len(shards) == 0 {
 		return nil
 	}
@@ -78,8 +86,16 @@ func planShardBlocks(shards []chunkRange, blockSize int64) []plannedBlock {
 			continue
 		}
 		cur := sh.start
+		first := true
 		for cur <= sh.end {
-			end := cur + blockSize - 1
+			bs := blockSize
+			if first && raceEnabled {
+				if thr := shardRaceThreshold(sh.end-sh.start+1, raceRatio); thr > bs {
+					bs = thr
+				}
+			}
+			first = false
+			end := cur + bs - 1
 			if end > sh.end {
 				end = sh.end
 			}
@@ -188,14 +204,18 @@ func computeResliceDecision(c, planStart, planEnd, shardStart, shardEnd, blockSi
 	if planEnd < planStart || shardEnd < shardStart || c < shardStart || c > shardEnd {
 		return resliceDecision{}, false
 	}
-	if vk <= 0 || vAvg <= 0 || forecast <= 0 || shardSize <= 0 {
+	if vk < 0 || vAvg <= 0 || forecast <= 0 || shardSize <= 0 {
 		return resliceDecision{}, false
 	}
+	// vk==0（分片完全停滞但客户端仍有进度）允许触发：v_pred=0 → c5=c，R0 对齐到块边界，
+	// 仍按原片止于第二新片起点重排；不再以 vk<=0 拒绝。
+
 	if lanesEff < 1 {
 		lanesEff = 1
 	}
+	// vk==0（完全停滞）允许 vPred=0：c5=c，仍按 R0 对齐/原片止于第二新片起点重排。
 	vPred := math.Min(vk, vAvg/float64(lanesEff))
-	if vPred <= 0 {
+	if vPred < 0 {
 		return resliceDecision{}, false
 	}
 	c5 := c + int64(math.Ceil(forecast.Seconds()*vPred))
@@ -213,6 +233,10 @@ func computeResliceDecision(c, planStart, planEnd, shardStart, shardEnd, blockSi
 		r0 = planStart
 	}
 	if r0 > planEnd {
+		return resliceDecision{C: c, ShardIndex: shardIndex, C5: c5}, false
+	}
+	// 新网格剩余区间不足 3MB 时无法产生合法分片（不得生成 <3MB 的新网格分片）：放弃本次再分片。
+	if planEnd-r0+1 < 3<<20 {
 		return resliceDecision{C: c, ShardIndex: shardIndex, C5: c5}, false
 	}
 	r1 := r0 + shardSize
@@ -247,8 +271,22 @@ type abEngine struct {
 	key string
 	// level 当前等级（A/B）。
 	level chunkLevel
-	// runID 分层管理器登记的 run id（A 为 activeA 表项；B 为 0）。
+	// runID 历史字段（A 为 activeA 表项；B 为 owner run id 兼容测试）。
 	runID int64
+	// ownerRunID 归属表里的 run id（B 预取先 claim 后交接给引擎；A 与 aRunID 相同）。
+	ownerRunID int64
+	// aRunID activeA 表项 id（B 搭车提升为 A 后单独登记；清理时据此 removeARun）。
+	aRunID int64
+	// bActive 本 run 是否已计入 activeB（避免提升/清理重复扣减）。
+	bActive bool
+	// bOwner 预取路径在发包前已完成门禁/归属预占的凭据（nil = 未预占，由 merge 内自行 claim）。
+	bOwner *prefetchBOwner
+	// preemptUnregister B run 注册到账本的让路回调注销函数（提升为 A 时立即注销）。
+	preemptUnregister func()
+	// stoppedForA A 接管时停止旧 B（不 finalize/不写缓存，按正常让路跳过处理）。
+	stoppedForA bool
+	// firstGateSeen 首片竞速前缀已读到的最大字节数（未 append 前用于 256KB 闸门推进）。
+	firstGateSeen int64
 	// shards 当前分片计划（按序号/绝对偏移排序；reslice 时追加新网格）。
 	shards []*chunkShard
 	// shardByStart 按起点找分片（reslice 新网格存活）。
@@ -317,10 +355,14 @@ func (run *chunkDownloadRun) firstGateBlocksLocked(now time.Time) bool {
 		run.openFirstGateLocked(now, "threshold")
 		return false
 	}
-	// 首片累计接收达到阈值
+	// 首片累计接收达到阈值（含竞速前缀尚未 append 的已读字节，避免等竞速读满 5% 才放行）
 	if len(ab.shards) > 0 {
 		sh := ab.shards[0]
-		if sh.received >= ab.firstGateBytes {
+		seen := sh.received
+		if ab.firstGateSeen > seen {
+			seen = ab.firstGateSeen
+		}
+		if seen >= ab.firstGateBytes {
 			run.openFirstGateLocked(now, "threshold")
 			return false
 		}
@@ -340,6 +382,35 @@ func (run *chunkDownloadRun) firstGateBlocksLocked(now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// abNoteRacePrefixProgress 竞速读取前缀时按已读字节推进首片 256KB 闸门（不等待竞速
+// 达到 5% 门槛/把整段 appendBlock 后才放行）。n 为该路已读完的绝对前缀字节数。
+func (run *chunkDownloadRun) abNoteRacePrefixProgress(task *chunkTask, n int64) {
+	if run == nil || run.ab == nil || task == nil || task.shardIndex != 0 || n <= 0 {
+		return
+	}
+	run.mu.Lock()
+	ab := run.ab
+	opened := false
+	if ab.firstGateActive && !ab.firstGateOpen {
+		if len(ab.shards) > 0 && task.start <= ab.shards[0].start && n > ab.firstGateSeen {
+			ab.firstGateSeen = n
+		}
+		seen := ab.firstGateSeen
+		if len(ab.shards) > 0 && ab.shards[0].received > seen {
+			seen = ab.shards[0].received
+		}
+		if ab.firstGateBytes <= 0 || seen >= ab.firstGateBytes {
+			run.openFirstGateLocked(time.Now(), "threshold")
+			opened = true
+		}
+	}
+	run.cond.Broadcast()
+	run.mu.Unlock()
+	if opened {
+		go run.ensureLanes()
+	}
 }
 
 // openFirstGateLocked 放行首片闸门（幂等；记录原因与等待毫秒）。

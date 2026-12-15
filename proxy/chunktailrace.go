@@ -368,6 +368,9 @@ func (run *chunkDownloadRun) tailRaceTask(task *chunkTask, mainSrc *chunkSource)
 	}
 	sources := run.collectTailRaceSourcesLocked(task)
 	// 额外票：主源沿用 lane 已持有的票，其余备源各占一张并 src.active++.
+	// 票种读取本 run 当前等级：B 用 B 票（受 bMax/aFloor 约束，不占 A 保底），A 用 A 票；
+	// acquire/release 必须使用同一 kind。
+	quotaKind := run.abQuotaKindLocked()
 	usable := make([]*chunkSource, 0, len(sources))
 	extraPerm := make([]bool, 0, len(sources))
 	for i, s := range sources {
@@ -376,7 +379,7 @@ func (run *chunkDownloadRun) tailRaceTask(task *chunkTask, mainSrc *chunkSource)
 			extraPerm = append(extraPerm, false)
 			continue
 		}
-		if !chunkQuota.acquireQuota(quotaKindA) {
+		if !chunkQuota.acquireQuota(quotaKind) {
 			continue
 		}
 		s.active++
@@ -391,7 +394,7 @@ func (run *chunkDownloadRun) tailRaceTask(task *chunkTask, mainSrc *chunkSource)
 			if s := usable[i]; s != nil && s.active > 0 {
 				s.active--
 			}
-			chunkQuota.releaseQuota(quotaKindA)
+			chunkQuota.releaseQuota(quotaKind)
 		}
 		task.tailRacing = false
 		run.mu.Unlock()
@@ -421,7 +424,7 @@ func (run *chunkDownloadRun) tailRaceTask(task *chunkTask, mainSrc *chunkSource)
 				// 先归还 quota 并回收备源 active，再发送结果/结束 WG：merge 等 WG 返回时
 				// 账本与单源 active 必然已经归还。
 				if perm {
-					chunkQuota.releaseQuota(quotaKindA)
+					chunkQuota.releaseQuota(quotaKind)
 					if src != nil {
 						run.mu.Lock()
 						if src.active > 0 {
@@ -731,7 +734,8 @@ func (run *chunkDownloadRun) fetchTailRaceCopy(ctx context.Context, src *chunkSo
 			take = int(length)
 		}
 		data = append(data, res.first[:take]...)
-		run.noteRecv(int64(take))
+		// 首块已在 readProbeFirst 计 netRecv+限速，这里只更新本层/窗口统计
+		run.noteRunRecvPrecounted(int64(take))
 	}
 	if int64(len(data)) < length && res.body != nil {
 		pr := &progressReader{r: res.body, wd: res.wd}
@@ -747,7 +751,9 @@ func (run *chunkDownloadRun) fetchTailRaceCopy(ctx context.Context, src *chunkSo
 			n, rerr := pr.Read(buf[:want])
 			if n > 0 {
 				data = append(data, buf[:n]...)
-				run.noteRecv(int64(n))
+				if terr := run.noteRecv(int64(n)); terr != nil {
+					return nil, BlockDigest{}, run.mapRunRecvErr(terr)
+				}
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) && int64(len(data)) >= length {

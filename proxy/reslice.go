@@ -191,10 +191,11 @@ func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
 	vAvg := ab.sampler.avgBps
 	vk := shardBps
 	thr := aSlowThreshold(vAvg, lanesEff, run.abSlowRatioVal(), run.abSlowNormalizeVal())
-	if vk <= 0 || vk >= thr {
+	if vk < 0 || vk >= thr {
 		run.mu.Unlock()
 		return false
 	}
+	// vk==0：分片完全停滞但客户端有进度（stalledWindows<2 且 avgAvailable）时应可触发。
 	severe := vk < run.abSevereRatioVal()*vAvg/float64(lanesEff)
 	if severe {
 		run.s.log.Info("A级卡顿判定：严重慢速",
@@ -253,35 +254,33 @@ func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx in
 	sh.resliced = true
 	sh.originalEnd = oldEndBefore
 	sh.end = oldEndAfter
-	// 作废原分片终点之后的旧任务 + 所有被新网格覆盖的原后续分片任务
+	// 作废所有 start >= R0 的旧网格任务（被新网格完整覆盖、不再需要：含已校验/校验中
+	// 任务），同时释放 WS 缓冲槽、清空缓冲并关闭连接；跨 R0 边界的旧任务保留（其
+	// [start, R0) 前缀仍由游标按序交付，重叠尾部由 trimDuplicateTasksLocked 丢弃计冗余）。
 	var closes []*probeResult
 	for _, t := range run.tasks {
-		if t == nil || t.abandoned {
+		if t == nil || t.abandoned || t.resliceGen >= newGen {
 			continue
 		}
-		if t.start > oldEndAfter && t.start >= dec.R0 {
-			if t.res != nil {
-				closes = append(closes, t.res)
-				t.res = nil
-			}
-			t.abandoned = true
-			run.releaseWSBufferSlotLocked(t)
-		} else if t.start > oldEndAfter && t.shardIndex == sh.index {
-			if t.res != nil {
-				closes = append(closes, t.res)
-				t.res = nil
-			}
-			t.abandoned = true
-			run.releaseWSBufferSlotLocked(t)
-		} else if t.shardIndex > sh.index && t.start >= dec.R0 {
-			// 后续原分片被新网格覆盖：作废
-			if t.res != nil {
-				closes = append(closes, t.res)
-				t.res = nil
-			}
-			t.abandoned = true
-			run.releaseWSBufferSlotLocked(t)
+		fullyCovered := t.start >= dec.R0
+		shrunkPast := t.start > oldEndAfter && t.start >= dec.R0
+		laterShard := t.shardIndex > sh.index && t.start >= dec.R0
+		if !(fullyCovered || shrunkPast || laterShard) {
+			continue
 		}
+		if t.res != nil {
+			closes = append(closes, t.res)
+			t.res = nil
+		}
+		ab.droppedBytes += int64(t.bufBytes)
+		t.buf = nil
+		t.bufBytes = 0
+		t.received = 0
+		t.abandoned = true
+		t.state = chunkTaskDone
+		t.verified = false
+		t.verifying = false
+		run.releaseWSBufferSlotLocked(t)
 	}
 	// 追加新网格分片与块
 	blockSize := run.wsBlockSize
@@ -289,7 +288,8 @@ func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx in
 		blockSize = defaultChunkedDownloadBlockSizeVal()
 	}
 	for _, rg := range dec.NewShards {
-		blocks := planShardBlocks([]chunkRange{rg}, blockSize)
+		blocks := planShardBlocksWithRace([]chunkRange{rg}, blockSize,
+			ab.raceEnabled, ab.raceRatio)
 		if len(blocks) == 0 {
 			continue
 		}
@@ -339,99 +339,117 @@ func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx in
 	return true
 }
 
-// trimDuplicateTasksLocked 按当前游标丢弃重叠/重复任务中已交付的前缀字节（run.mu 下调用）：
-//   - 同一绝对偏移可能被原分片（reslice 保留的重叠路径）与新网格双方接收；
-//   - 游标已交付的字节从非驱动路径丢弃并计入 droppedBytes（冗余），绝不再写客户端/缓存；
-//   - 运行中任务的 start/received 同增同减，保证其上游流读取偏移（start+received）不变；
-//   - 校验中/已校验任务不在此处裁剪（等待校验结果/交付后再由合并游标自然跳过）。
+// trimDuplicateTasksLocked 按当前游标丢弃重叠/重复任务中“仍留在缓冲里且已早于游标”的
+// 字节（run.mu 下调用）：
+//   - 块缓冲实际开始绝对偏移 = t.start + t.received - t.bufBytes（不是 t.start）；
+//   - 只裁剪绝对偏移 < run.next 的缓冲前缀，绝不裁已按序消费的驱动任务（takeBlock 刚
+//     弹出块后其缓冲起点恰好等于新游标，drop=0，避免把后续未交付字节错位裁掉）；
+//   - 丢弃字节计入 droppedBytes（冗余），不改变 start/received（上游续拉偏移保持
+//     start+received），也不会让缓冲与 received 失配；
+//   - 被新网格完全取代（start >= 新网格起点且 resliceGen 更低）的旧任务作废并释放 WS
+//     缓冲槽/关闭连接，避免已校验旧任务长期占槽导致并发塌缩。
 func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
 	ab := run.ab
 	if ab == nil {
 		return
 	}
 	next := run.next
+	driver := run.taskAtLocked(next)
+	maxGen := abMaxResliceGenLocked(run)
+	newGridStart := run.newGridStartLocked()
 	for _, t := range run.tasks {
-		if t == nil || t.abandoned || t.verifying || t.verified {
+		if t == nil || t.abandoned || t.state == chunkTaskFailed {
 			continue
 		}
-		if t.start >= next {
-			continue
-		}
-		if t.state == chunkTaskDone || t.state == chunkTaskFailed {
-			continue
-		}
-		delivered := next - t.start
-		if delivered <= 0 {
-			continue
-		}
-		adv := delivered
-		if adv > t.received {
-			adv = t.received
-		}
-		if adv <= 0 {
-			continue
-		}
-		remaining := t.length() - adv
-		if remaining <= 0 {
-			// 整个任务已被其它路径交付：作废并释放缓冲槽/连接
-			t.buf = nil
-			t.bufBytes = 0
-			t.abandoned = true
-			t.state = chunkTaskDone
-			t.received = 0
-			run.releaseWSBufferSlotLocked(t)
+		// 被更高代数新网格覆盖且不再需要的旧任务（含跨 R0 边界、游标已到 R0 后不再是驱动的
+		// 旧任务，以及已校验/校验中任务）：作废并释放 WS 缓冲槽，避免占槽塌缩。
+		if t != driver && t.resliceGen < maxGen && t.end >= newGridStart {
 			if t.res != nil {
 				res := t.res
 				t.res = nil
 				go res.Close()
 			}
-			ab.droppedBytes += adv
+			ab.droppedBytes += int64(t.bufBytes)
+			t.buf = nil
+			t.bufBytes = 0
+			t.received = 0
+			t.abandoned = true
+			t.state = chunkTaskDone
+			t.verified = false
+			t.verifying = false
+			run.releaseWSBufferSlotLocked(t)
 			continue
 		}
-		// 从缓冲头部裁掉 adv 字节（与 start 同步推进，保持上游流偏移不变）
-		drop := adv
+		if t.verified || t.verifying {
+			// 已校验/校验中任务：其缓冲受校验线程持有，不在此裁剪；若需要丢弃由合并
+			// 游标自然跳过或上面的取代分支作废。
+			continue
+		}
+		if t.state == chunkTaskDone || t.state == chunkTaskFailed {
+			continue
+		}
+		if t.bufBytes <= 0 {
+			continue
+		}
+		actualStart := t.start + t.received - int64(t.bufBytes)
+		if actualStart >= next {
+			continue
+		}
+		drop := next - actualStart
+		if drop > int64(t.bufBytes) {
+			drop = int64(t.bufBytes)
+		}
+		removed := 0
 		for drop > 0 && len(t.buf) > 0 {
 			head := t.buf[0]
 			if int64(len(head)) <= drop {
 				drop -= int64(len(head))
-				t.bufBytes -= len(head)
+				removed += len(head)
 				t.buf = t.buf[1:]
 				continue
 			}
-			head = head[drop:]
-			t.buf[0] = head
-			t.bufBytes -= int(drop)
+			t.buf[0] = head[drop:]
+			removed += int(drop)
 			drop = 0
 		}
-		t.start += adv
-		if t.received >= adv {
-			t.received -= adv
-		} else {
-			t.received = 0
-		}
-		ab.droppedBytes += adv
-		// 缓冲长度必须与 received 对齐：若已收的全部被裁掉（received=0）则清空缓冲；
-		// 残余缓冲只保留未交付部分（由 appendBlock 维护 bufBytes）。
-		if t.received == 0 {
-			t.buf = nil
+		t.bufBytes -= removed
+		if t.bufBytes < 0 {
 			t.bufBytes = 0
-		} else if t.bufBytes > int(t.received) {
-			cut := int64(t.bufBytes) - t.received
-			// 从头部再裁 cut 字节（不应发生，防御性收敛）
-			for cut > 0 && len(t.buf) > 0 {
-				head := t.buf[0]
-				if int64(len(head)) <= cut {
-					cut -= int64(len(head))
-					t.bufBytes -= len(head)
-					t.buf = t.buf[1:]
-					continue
-				}
-				t.buf[0] = head[cut:]
-				t.bufBytes -= int(cut)
-				cut = 0
-			}
+		}
+		ab.droppedBytes += int64(removed)
+	}
+}
+
+// abMaxResliceGenLocked 当前网格最高代数（run.mu 下）。
+func abMaxResliceGenLocked(run *chunkDownloadRun) int {
+	gen := 0
+	if run == nil || run.ab == nil {
+		return gen
+	}
+	for _, sh := range run.ab.shards {
+		if sh != nil && sh.gen > gen {
+			gen = sh.gen
 		}
 	}
+	return gen
+}
+
+// run.newGridStartLocked 最新代数新网格的起点（无新网格返回 planEnd+1，避免误作废）。
+func (run *chunkDownloadRun) newGridStartLocked() int64 {
+	if run == nil || run.ab == nil {
+		return 1<<62 - 1
+	}
+	best := int64(1<<62 - 1)
+	gen := abMaxResliceGenLocked(run)
+	if gen == 0 {
+		return best
+	}
+	for _, sh := range run.ab.shards {
+		if sh != nil && sh.gen == gen && sh.start < best {
+			best = sh.start
+		}
+	}
+	return best
 }
 
 // resliceForecastBytes 返回 5 秒预估增量（测试/日志用纯函数）：ceil(forecast×min(vk,vavg/lanes))。

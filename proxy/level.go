@@ -101,6 +101,8 @@ type resumePoint struct {
 	BlockIndex int
 	// Offset 已接收到的绝对偏移（下一次续拉起点）。
 	Offset int64
+	// Total 保存位点时对象总长（跨 run 校验总长是否变化）。
+	Total int64
 	// VerifiedBitmap 已校验块位图（运行内稀疏状态快照，仅内存）。
 	VerifiedBitmap []uint64
 	// SourceURL 上次使用的源地址（来源校验）。
@@ -111,6 +113,20 @@ type resumePoint struct {
 	UpdatedAt time.Time
 	// ExpiresAt 过期时间（TTL）。
 	ExpiresAt time.Time
+}
+
+// bIntent B 级预取意图（门禁关闭时仅保留意图；门禁打开后由消费者真正启动预取）。
+type bIntent struct {
+	// key blob 缓存键。
+	key string
+	// enqueuedAt 入队时间。
+	enqueuedAt time.Time
+	// expiresAt 意图过期时间（默认 5 分钟；到期清理）。
+	expiresAt time.Time
+	// start 门禁打开后启动预取的闭包（由提交意图的调用方提供）。
+	start func()
+	// timer 过期清理定时器。
+	timer *time.Timer
 }
 
 // bGateSnapshot B 门禁快照（日志/测试可观测）。
@@ -149,8 +165,10 @@ type levelManager struct {
 	firstAFast bool
 	// firstAFastClaimed 本轮活跃 A 集合是否已消费过首片特殊路径。
 	firstAFastClaimed bool
-	// bQueue B 意图队列（门禁关闭时仅保留意图，不发请求/不占票）。
+	// bQueue B 意图队列（保持入队顺序；门禁关闭时仅保留意图，不发请求/不占票）。
 	bQueue []string
+	// bIntents key -> B 意图（含启动闭包与过期时间）。
+	bIntents map[string]*bIntent
 	// activeB 当前在飞 B 级 run 数。
 	activeB int
 	// gate B 门禁状态。
@@ -163,12 +181,15 @@ type levelManager struct {
 	pendingSince time.Time
 	// resumes B 暂停位点（key -> 位点）。
 	resumes map[string]*resumePoint
-	// promoted 已被客户端搭车提升为 A 的 blob 键集合（由 hub 通知）。
-	promoted map[string]int64
 	// notifyCh 状态变化通知（关闭并替换；waitBGate 无忙轮询等待）。
 	notifyCh chan struct{}
 	// preemptHooks B run 注册的让路回调（phase 1 回收冗余竞速 / phase 2 暂停可选块）。
 	preemptHooks map[string]func(phase int) int
+	// promoteHooks / stopHooks 按 runID 登记的 B→A 提升/停止回调（A claim 时用于停止旧 B）。
+	promoteHooks map[int64]func() bool
+	stopHooks    map[int64]func()
+	// doneHooks run 结束信号（A claim B 属主时等待旧 B 停止完成，避免双写）。
+	doneHooks map[int64]chan struct{}
 }
 
 // chunkLevelMgr 进程级 A/B 分层单例。
@@ -181,8 +202,11 @@ func newLevelManager() *levelManager {
 		owners:         make(map[string]*levelOwner),
 		activeA:        make(map[int64]*aRunStat),
 		resumes:        make(map[string]*resumePoint),
-		promoted:       make(map[string]int64),
+		bIntents:       make(map[string]*bIntent),
 		preemptHooks:   make(map[string]func(phase int) int),
+		promoteHooks:   make(map[int64]func() bool),
+		stopHooks:      make(map[int64]func()),
+		doneHooks:      make(map[int64]chan struct{}),
 		notifyCh:       make(chan struct{}),
 		gate:           bGateSnapshot{ratio: 0.5, reason: "no_active_a"},
 		gateHysteresis: 2 * time.Second,
@@ -228,14 +252,16 @@ func (m *levelManager) broadcastLocked() {
 //   - 无属主：登记并成功；
 //   - 同 run 重入：成功；
 //   - 属主为 A、新请求为 B：拒绝（B 不得双写/挤占 A）；
-//   - 属主为 B、新请求为 A：提升为 A 并转移给新 run（promoted=true，调用方接管数据面）；
+//   - 属主为 B、新请求为 A：把归属提升/转移给新 A，并真实停止旧 B run（调用其 stop
+//     回调并等待其结束信号，超时兜底；旧 B 绝不 finalize/写缓存），promoted=true；
 //   - 其他（同级别不同 run / A→B）：拒绝。
 func (m *levelManager) claimOwner(key string, level chunkLevel, runID int64) (ok bool, promoted bool) {
 	if key == "" || level == levelNone {
 		return true, false
 	}
+	var stop func()
+	var done chan struct{}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := m.now()
 	if cur := m.owners[key]; cur != nil {
 		if cur.runID == runID {
@@ -243,34 +269,61 @@ func (m *levelManager) claimOwner(key string, level chunkLevel, runID int64) (ok
 				cur.level = levelA
 				cur.gen++
 				cur.updatedAt = now
+				m.mu.Unlock()
 				return true, true
 			}
+			m.mu.Unlock()
 			return true, false
 		}
 		if cur.level == levelA && level == levelB {
+			m.mu.Unlock()
 			return false, false
 		}
 		if cur.level == levelB && level == levelA {
+			oldRunID := cur.runID
+			stop = m.stopHooks[oldRunID]
+			done = m.doneHooks[oldRunID]
 			cur.level = levelA
 			cur.runID = runID
 			cur.gen++
 			cur.updatedAt = now
+			m.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			if done != nil {
+				// 等待旧 B run 退出（最多 2s，绝不无限阻塞 A）；旧 B 的清理不得动新属主。
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-done:
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
 			return true, true
 		}
+		m.mu.Unlock()
 		return false, false
 	}
 	m.owners[key] = &levelOwner{key: key, level: level, runID: runID, gen: 1, updatedAt: now}
+	m.mu.Unlock()
 	return true, false
 }
 
-// releaseOwner 释放归属（仅属主本人释放有效）。
+// releaseOwner 释放归属（仅属主本人释放有效）；同时清理该 run 的 hook/结束信号。
 func (m *levelManager) releaseOwner(key string, runID int64) {
-	if key == "" {
+	if key == "" && runID == 0 {
 		return
 	}
 	m.mu.Lock()
 	if cur := m.owners[key]; cur != nil && cur.runID == runID {
 		delete(m.owners, key)
+	}
+	delete(m.promoteHooks, runID)
+	delete(m.stopHooks, runID)
+	if ch, ok := m.doneHooks[runID]; ok {
+		close(ch)
+		delete(m.doneHooks, runID)
 	}
 	m.mu.Unlock()
 }
@@ -299,39 +352,79 @@ func (m *levelManager) ownerOf(key string) *levelOwner {
 	return nil
 }
 
-// promoteToA 客户端搭车预取流时把该 blob 提升为 A（单一归属；幂等）。
+// registerOwnerHooks 按 runID 登记 B/A 运行的提升与停止回调（幂等；结束用 releaseOwner
+// 或 unregisterOwnerHooks 清理，绝不泄漏）。
+func (m *levelManager) registerOwnerHooks(runID int64, key string, promote func() bool, stop func()) {
+	if runID == 0 {
+		return
+	}
+	m.mu.Lock()
+	if promote != nil {
+		m.promoteHooks[runID] = promote
+	}
+	if stop != nil {
+		m.stopHooks[runID] = stop
+		if _, ok := m.doneHooks[runID]; !ok {
+			m.doneHooks[runID] = make(chan struct{})
+		}
+	}
+	m.mu.Unlock()
+}
+
+// unregisterOwnerHooks 注销 run 的回调并关闭其结束信号（幂等）。
+func (m *levelManager) unregisterOwnerHooks(runID int64) {
+	if runID == 0 {
+		return
+	}
+	m.mu.Lock()
+	delete(m.promoteHooks, runID)
+	delete(m.stopHooks, runID)
+	if ch, ok := m.doneHooks[runID]; ok {
+		close(ch)
+		delete(m.doneHooks, runID)
+	}
+	m.mu.Unlock()
+}
+
+// promoteToA 客户端搭车预取流时把该 blob 提升为 A（单一归属；幂等）：更新 owner 等级并
+// 调用该 B run 登记的真实数据面提升回调（改 A 票/注销抢占回调/登记 activeA 等）。
 func (m *levelManager) promoteToA(key string) bool {
 	if key == "" {
 		return false
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	cur := m.owners[key]
+	if cur == nil {
+		m.mu.Unlock()
+		return false
+	}
 	changed := false
-	if cur := m.owners[key]; cur != nil && cur.level != levelA {
+	if cur.level != levelA {
 		cur.level = levelA
 		cur.gen++
 		cur.updatedAt = m.now()
 		changed = true
 	}
-	if _, ok := m.promoted[key]; !ok {
-		m.promoted[key] = m.now().UnixNano()
-		changed = true
-	}
+	hook := m.promoteHooks[cur.runID]
 	if changed {
 		m.broadcastLocked()
+	}
+	m.mu.Unlock()
+	if hook != nil {
+		if ok := hook(); ok {
+			changed = true
+		}
+	}
+	if changed {
+		m.dispatchBIntents()
 	}
 	return changed
 }
 
-// isPromotedA 该 blob 是否被客户端搭车提升为 A。
+// isPromotedA 该 blob 是否被客户端搭车提升为 A（由 owner 状态推导，不再维护独立 map，
+// 避免归属释放/结束后残留过期条目）。
 func (m *levelManager) isPromotedA(key string) bool {
-	if key == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.promoted[key]
-	return ok
+	return m.ownerLevel(key) == levelA
 }
 
 // registerARun 登记一个活跃 A run（返回 runID 与是否首个 A 目标——首片快速路径只适用
@@ -398,18 +491,17 @@ func (m *levelManager) removeARun(runID int64) {
 func (m *levelManager) recomputeAndNotify() {
 	m.mu.Lock()
 	m.recomputeGateLocked(m.now(), m.gate.ratio, m.hysteresisLocked())
-	open := m.gate.open
 	m.broadcastLocked()
-	_ = open
 	m.mu.Unlock()
+	m.dispatchBIntents()
 }
 
-// hysteresisLocked 当前迟滞时长（未显式设置时 2s）。
+// hysteresisLocked 当前迟滞时长（显式 0 必须保持 0s；默认 2s 在 newLevelManager 初始化）。
 func (m *levelManager) hysteresisLocked() time.Duration {
-	if m.gateHysteresis > 0 {
-		return m.gateHysteresis
+	if m.gateHysteresis < 0 {
+		return 0
 	}
-	return 2 * time.Second
+	return m.gateHysteresis
 }
 
 // setGateConfig 配置 B 门禁比例与迟滞（run 启动时调用；幂等）。
@@ -506,11 +598,13 @@ func (m *levelManager) recomputeGateLocked(now time.Time, ratio float64, hystere
 // evalBGate 按指定比例/迟滞/时间重算门禁并返回快照（测试可直接驱动时间）。
 func (m *levelManager) evalBGate(now time.Time, ratio float64, hysteresis time.Duration) bGateSnapshot {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.setGateConfigLocked(ratio, hysteresis)
 	m.recomputeGateLocked(now, ratio, hysteresis)
 	m.broadcastLocked()
-	return m.gateCopyLocked()
+	snap := m.gateCopyLocked()
+	m.mu.Unlock()
+	m.dispatchBIntents()
+	return snap
 }
 
 // setGateConfigLocked 无锁配置门禁比例/迟滞。
@@ -550,19 +644,170 @@ func (m *levelManager) bGateOpen() bool {
 	return m.gate.open
 }
 
-// recordBIntent 记录一个 B 级预取意图（门禁关闭时只保留意图，不发请求/不探测/不占票）。
+// refreshBGateNow 按当前时钟重算门禁并返回是否打开（B 恢复续拉前必须调用，避免用过期
+// 门禁状态判断；门禁因此打开时同时消费意图队列）。
+func (m *levelManager) refreshBGateNow() bool {
+	m.mu.Lock()
+	m.recomputeGateLocked(m.now(), m.gate.ratio, m.hysteresisLocked())
+	open := m.gate.open
+	m.broadcastLocked()
+	m.mu.Unlock()
+	m.dispatchBIntents()
+	return open
+}
+
+// recordBIntent 记录一个 B 级预取意图（无启动闭包；兼容旧调用，真实启动由
+// recordBIntentStart 提供）。门禁关闭时仅保留意图，不发请求/不探测/不占票。
 func (m *levelManager) recordBIntent(key string) {
+	m.recordBIntentStart(key, prefetchTaskTimeout, nil)
+}
+
+// recordBIntentStart 记录一个带启动闭包的 B 意图（含 5 分钟过期清理）：
+//   - 门禁已打开：立即移出队列并异步执行 start（消费者）；
+//   - 门禁关闭：保留在 bQueue/bIntents，门禁打开时自动 dispatch 启动；
+//   - 过期/取消/完成：clearBIntent 或定时器清理，绝不残留死意图。
+func (m *levelManager) recordBIntentStart(key string, ttl time.Duration, start func()) {
+	if key == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = prefetchTaskTimeout
+	}
+	now := m.now()
+	m.mu.Lock()
+	if existing := m.bIntents[key]; existing != nil {
+		// 同 key 意图去重：保留已注册的新启动闭包（若有），刷新过期时间。
+		if start != nil {
+			existing.start = start
+		}
+		existing.expiresAt = now.Add(ttl)
+		if existing.timer != nil {
+			existing.timer.Stop()
+		}
+		existing.timer = time.AfterFunc(ttl, func() { m.expireBIntent(key) })
+		open := m.gate.open
+		m.mu.Unlock()
+		if open {
+			m.dispatchBIntents()
+		}
+		return
+	}
+	it := &bIntent{key: key, enqueuedAt: now, expiresAt: now.Add(ttl), start: start}
+	it.timer = time.AfterFunc(ttl, func() { m.expireBIntent(key) })
+	m.bIntents[key] = it
+	m.bQueue = append(m.bQueue, key)
+	open := m.gate.open
+	m.mu.Unlock()
+	if open {
+		m.dispatchBIntents()
+	}
+}
+
+// expireBIntent 意图过期清理（定时器/测试推进时钟用）。
+func (m *levelManager) expireBIntent(key string) {
+	m.mu.Lock()
+	if it := m.bIntents[key]; it != nil {
+		if it.timer != nil {
+			it.timer.Stop()
+		}
+		delete(m.bIntents, key)
+		for i, k := range m.bQueue {
+			if k == key {
+				m.bQueue = append(m.bQueue[:i], m.bQueue[i+1:]...)
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+}
+
+// purgeExpiredBIntents 清理已过期意图（按 m.now 判定；测试可用注入时钟驱动）。
+func (m *levelManager) purgeExpiredBIntents() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	now := m.now()
+	removed := 0
+	kept := m.bQueue[:0]
+	for _, key := range m.bQueue {
+		it := m.bIntents[key]
+		if it == nil {
+			continue
+		}
+		if !it.expiresAt.IsZero() && !now.Before(it.expiresAt) {
+			if it.timer != nil {
+				it.timer.Stop()
+			}
+			delete(m.bIntents, key)
+			removed++
+			continue
+		}
+		kept = append(kept, key)
+	}
+	m.bQueue = kept
+	m.mu.Unlock()
+	return removed
+}
+
+// dispatchBIntents 消费 B 意图队列：门禁打开时取出全部意图并在锁外异步启动预取。
+func (m *levelManager) dispatchBIntents() {
+	if m == nil {
+		return
+	}
+	m.purgeExpiredBIntents()
+	m.mu.Lock()
+	if !m.gate.open {
+		m.mu.Unlock()
+		return
+	}
+	now := m.now()
+	var starts []func()
+	for _, key := range m.bQueue {
+		it := m.bIntents[key]
+		if it == nil {
+			continue
+		}
+		if !it.expiresAt.IsZero() && !now.Before(it.expiresAt) {
+			if it.timer != nil {
+				it.timer.Stop()
+			}
+			delete(m.bIntents, key)
+			continue
+		}
+		if it.start != nil {
+			starts = append(starts, it.start)
+		}
+		if it.timer != nil {
+			it.timer.Stop()
+		}
+		delete(m.bIntents, key)
+	}
+	m.bQueue = m.bQueue[:0]
+	m.mu.Unlock()
+	for _, fn := range starts {
+		go fn()
+	}
+}
+
+// clearBIntent 清理一个 B 意图（启动/取消/完成/超时都调用；幂等）。
+func (m *levelManager) clearBIntent(key string) {
 	if key == "" {
 		return
 	}
 	m.mu.Lock()
-	for _, k := range m.bQueue {
-		if k == key {
-			m.mu.Unlock()
-			return
+	if it := m.bIntents[key]; it != nil {
+		if it.timer != nil {
+			it.timer.Stop()
+		}
+		delete(m.bIntents, key)
+		for i, k := range m.bQueue {
+			if k == key {
+				m.bQueue = append(m.bQueue[:i], m.bQueue[i+1:]...)
+				break
+			}
 		}
 	}
-	m.bQueue = append(m.bQueue, key)
 	m.mu.Unlock()
 }
 
@@ -577,12 +822,8 @@ func (m *levelManager) bQueueLen() int {
 func (m *levelManager) bIntentPending(key string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, k := range m.bQueue {
-		if k == key {
-			return true
-		}
-	}
-	return false
+	_, ok := m.bIntents[key]
+	return ok
 }
 
 // startBRun 登记一个在飞 B run（启动前由调用方确认门禁已开）。
@@ -617,11 +858,13 @@ func (m *levelManager) waitBGate(ctx context.Context) bool {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		m.purgeExpiredBIntents()
 		m.mu.Lock()
 		// 周期按当前时间重算（迟滞翻转需要时间推进；事件驱动时立即重算）。
 		m.recomputeGateLocked(m.now(), m.gate.ratio, m.hysteresisLocked())
 		if m.gate.open {
 			m.mu.Unlock()
+			m.dispatchBIntents()
 			return true
 		}
 		ch := m.notifyCh

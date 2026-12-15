@@ -492,6 +492,15 @@ func (s *Server) winnerCandidate(candidates []candidate, winnerURL string) candi
 // 返回的 chunkStream 已把 body/wd/first 快照好：登记连接之后 probeResult.Close 可能并发
 // 发生，快照之后本流程绝不再读 res.body（防数据竞争，与 slowdownload.go 同一做法）。
 func (run *chunkDownloadRun) openTaskStream(task *chunkTask, offset int64, src *chunkSource, allowWinner bool) (*chunkStream, bool, error) {
+	return run.openTaskStreamContext(run.runContext(), task, offset, src, allowWinner)
+}
+
+// openTaskStreamContext 同 openTaskStream，但 Range 请求使用调用方 ctx（竞速主路传 raceCtx，
+// 取消时能立即中断阻塞在响应头/首块读取的请求，并让上游连接随之关闭）。
+func (run *chunkDownloadRun) openTaskStreamContext(ctx context.Context, task *chunkTask, offset int64, src *chunkSource, allowWinner bool) (*chunkStream, bool, error) {
+	if ctx == nil {
+		ctx = run.runContext()
+	}
 	if allowWinner {
 		if st := run.takeWinnerStream(task); st != nil {
 			return st, true, nil
@@ -502,10 +511,19 @@ func (run *chunkDownloadRun) openTaskStream(task *chunkTask, offset int64, src *
 		cand = src.cand
 	}
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, task.end)
-	// 与客户端断开解耦（WithoutCancel）：客户端断开由合并循环的 abortAll 统一终止上游，
-	// 与多源续传同一语义（绝不在断开后继续读上游填缓存）
-	res, err := run.s.startUpstream(context.WithoutCancel(run.r.Context()), run.r, cand, run.eff, rangeHeader, nil, nil)
+	// run.runContext 从 WithoutCancel 派生但可被 abort/pause/preempt 取消：客户端断开由
+	// merge 的 abortAll 统一终止上游，绝不在断开后继续读上游填缓存。
+	res, err := run.s.startUpstream(ctx, run.r, cand, run.eff, rangeHeader, nil, nil)
 	if err != nil {
+		if run.isPausedB() {
+			return nil, false, errChunkPaused
+		}
+		if run.isAborted() {
+			return nil, false, errChunkAborted
+		}
+		if ctx.Err() != nil && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return nil, false, fmt.Errorf("%w: %w", errChunkAborted, err)
+		}
 		return nil, false, err
 	}
 	run.mu.Lock()
@@ -748,13 +766,38 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			//     按这个偏移取——绝不能拿片起点 guard 去比片中部字节（错位 1 字节就误判）。
 			if !src.isWinner {
 				guard, guardOK := run.taskGuardAt(task, offset)
-				if guardOK && len(guard) > 0 {
+				if !guardOK || len(guard) == 0 {
+					if run.ab != nil {
+						// 总开关开启（严格红线）：非胜者源拿不到跨源 guard 时绝不默认信任其
+						// 字节；关闭连接按换源失败处理（可用胜者流兜底），不把未对账内容拼进流。
+						run.detachTaskRes(task, stream.res)
+						stream.res.Close()
+						if run.isPausedB() || run.isAborted() {
+							run.requeueTask(task)
+							return
+						}
+						if run.runContext().Err() != nil {
+							run.requeueTask(task)
+							return
+						}
+						run.s.log.Warn("跨源 guard 不可用，拒绝未对账的非胜者源分片（换源/失败，可用胜者流兜底）",
+							run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+								"candidate", truncate(src.cand.url, 300),
+								"shard", task.index, "range_start", offset,
+								"reason", chunkSourceReasonGuardMismatch)...)
+						run.handleSourceTaskFailure(task, src,
+							fmt.Errorf("偏移 %d 跨源 guard 不可用，拒绝未对账的非胜者源", offset),
+							chunkFailureContent)
+						return
+					}
+					// 旧路径（总开关关闭）保持既有降级语义：Warn 一次后跳过对账
+				} else {
 					if gerr := run.feedGuardPrefix(task, stream, offset, guard); gerr != nil {
 						run.detachTaskRes(task, stream.res)
 						stream.res.Close()
 						kind, sourceFault := guardErrorVerdict(gerr)
 						if !sourceFault {
-							// 任务被并发作废 / 本流已终止：与源无关，只能换源重拉或退出，
+							// 任务被并发作废 / 本流已终止 / 限速取消：与源无关，只能换源重拉或退出，
 							// **绝不能**判源坏（实测误判：err=分片已作废 却按 guard_mismatch
 							// 剔除 kspeeder，而它与胜者同偏移 64KB 的 sha256 完全一致）
 							run.requeueTask(task)
@@ -948,7 +991,9 @@ func guardErrorVerdict(err error) (kind chunkSourceFailure, sourceFault bool) {
 		return chunkSourceFailure{}, false
 	case errors.Is(err, errChunkGuardMismatch):
 		return chunkFailureContent, true
-	case errors.Is(err, errChunkAbandoned), errors.Is(err, errChunkAborted):
+	case errors.Is(err, errChunkAbandoned), errors.Is(err, errChunkAborted),
+		errors.Is(err, errChunkPaused), errors.Is(err, errRateLimitCanceled),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return chunkSourceFailure{}, false
 	default:
 		return chunkFailureRead, true
@@ -998,9 +1043,9 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 		}
 		prefix = append(prefix, stream.first[:take]...)
 		stream.first = stream.first[take:]
-		// P0-1：探测阶段随响应头一起读到的首块同样是上游 socket 真实字节。它被 guard
-		// 消费掉后不会再经过 readTask，不在这里计入就会漏掉每条新 Range 流的首段（≤64KB）。
-		run.noteRecv(int64(take))
+		// 首块已在 readProbeFirst 计 netRecv+限速（唯一 socket 读点），这里只更新本层/
+		// 窗口统计，绝不重复计进程 netRecv 或重复限速。
+		run.noteRunRecvPrecounted(int64(take))
 	}
 	if len(prefix) < need && stream.body != nil {
 		pr := &progressReader{r: stream.body, wd: stream.wd}
@@ -1013,8 +1058,13 @@ func (run *chunkDownloadRun) feedGuardPrefix(task *chunkTask, stream *chunkStrea
 			n, rerr := pr.Read(tmp)
 			if n > 0 {
 				prefix = append(prefix, tmp[:n]...)
-				// P0-1：guard 前缀也是从上游 socket 真实读入的字节，必须计入速率口径
-				run.noteRecv(int64(n))
+				// guard 前缀 body 读取统一计量+限速；取消错误必须中止（不能继续读上游）
+				if terr := run.noteRecv(int64(n)); terr != nil {
+					if err := run.guardScopeError(task); err != nil {
+						return err
+					}
+					return run.mapRunRecvErr(terr)
+				}
 			}
 			if rerr != nil {
 				if len(prefix) >= need {
@@ -1063,10 +1113,9 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 	// 探测阶段已读到的首块：先入缓冲（新发起的 Range 请求才有；胜者连接无）
 	probeBytes := int64(len(stream.first))
 	if len(stream.first) > 0 {
-		// P0-1：首块是探测阶段从上游 socket 真实读入的字节（最多 64KB），必须计入接收
-		// 口径——旧实现只 appendBlock 不计数，导致每条新 Range 流漏计首块、窗口速率系统性
-		// 偏低，尾片可能被误触发降速（与竞速路径 readRacePrefix 对齐）。
-		run.noteRecv(probeBytes)
+		// 首块已在 readProbeFirst 完成 netRecv 计量+限速（唯一 socket 读点），这里只更新
+		// 本 run 层/窗口统计，绝不重复计进程 netRecv 或重复消费限速令牌。
+		run.noteRunRecvPrecounted(probeBytes)
 		if err := run.appendBlock(task, stream.first); err != nil {
 			return err
 		}
@@ -1130,8 +1179,11 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 			if err := run.appendBlock(task, buf[:n]); err != nil {
 				return err
 			}
-			// P0-1：自适应速率口径 = 从上游真正读到的字节（不是写给客户端的字节）
-			run.noteRecv(int64(n))
+			// 唯一读点计量+限速：从上游 socket 实际读到的字节计 netRecv 并消费限速；
+			// 取消（断开/暂停/限速等待取消）必须中止读循环并映射为对应语义。
+			if terr := run.noteRecv(int64(n)); terr != nil {
+				return run.mapRunRecvErr(terr)
+			}
 			watch.note(int64(n))
 		}
 		if rerr != nil {

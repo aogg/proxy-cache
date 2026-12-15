@@ -113,9 +113,13 @@ func TestReadTaskCountsProbeFirstBlock(t *testing.T) {
 	windowRecv, layerRecv := run.windowRecv, run.netRecvTotal
 	run.mu.Unlock()
 	procRecv, _ := ChunkNetStats()
-	if windowRecv != want || layerRecv != want || procRecv != want {
-		t.Fatalf("首块必须计入接收口径：windowRecv=%d layerRecv=%d procRecv=%d, want %d",
-			windowRecv, layerRecv, procRecv, want)
+	if windowRecv != want || layerRecv != want {
+		t.Fatalf("首块必须计入本层/窗口接收口径：windowRecv=%d layerRecv=%d, want %d",
+			windowRecv, layerRecv, want)
+	}
+	// stream.first 来自 readProbeFirst（已在唯一 socket 读点计进程 netRecv），readTask 不得重复计。
+	if procRecv != 0 {
+		t.Fatalf("stream.first 不得在 readTask 重复计进程 netRecv，procRecv=%d", procRecv)
 	}
 	if got := run.taskReceived(task); got != want {
 		t.Fatalf("首块仍必须写入分片缓冲，received=%d, want %d", got, want)

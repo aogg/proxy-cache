@@ -327,18 +327,24 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 				want = int64(len(buf))
 			}
 			n, rerr := pr.Read(buf[:want])
-			got += int64(n)
+			if n > 0 {
+				// res.first 已在 readProbeFirst 计 netRecv+限速；这里只对后续 body 读取
+				// 逐次计量+限速，绝不把首块重复计入。
+				if terr := chunkNetRecvThrottle(ctx, int64(n)); terr != nil {
+					return sourceProbeOutcome{
+						reason:  chunkSourceReasonConnectFailure,
+						elapsed: time.Since(begin),
+						err:     fmt.Errorf("预探测限速等待取消: %w", terr),
+					}
+				}
+				got += int64(n)
+			}
 			if rerr != nil {
 				break
 			}
 		}
 	}
 	elapsed := time.Since(begin)
-	// 进程级 netRecv 计量（方案 2.4：含源池预探测的 64KB）；窗口口径不含探测（那是固定开销）。
-	chunkNetRecvAdd(got)
-	if got > 0 {
-		_ = chunkRateLimit.consume(ctx, got)
-	}
 	if got < need {
 		if ctx.Err() != nil {
 			return sourceProbeOutcome{

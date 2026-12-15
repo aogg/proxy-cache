@@ -331,7 +331,13 @@ func (s *Server) selectCandidate(r *http.Request, candidates []candidate, eff co
 	// 胜出即停表，并把 cancelBase 挂到胜出结果的资源链上（流结束后统一释放）。
 	// 总预算按目标类型取：非 blob 20s（旧版一致）、docker blob 放大（见 candidateScanBudgetFor）
 	scanBudget := candidateScanBudgetFor(target, n, eff)
-	base, cancelBase := context.WithCancel(context.WithoutCancel(r.Context()))
+	// 预取链路的 detached 请求保持与 manifest 请求断开解耦；客户端请求则尊重客户端 ctx
+	// 取消（限速等待/上游读取在客户端断开后必须立即停止，不得悬挂）。
+	scanParent := r.Context()
+	if isPrefetchDetachedRequest(r) {
+		scanParent = context.WithoutCancel(r.Context())
+	}
+	base, cancelBase := context.WithCancel(scanParent)
 	// cause 记录「谁取消了这次扫描」：面板上每个「已取消」候选都要写明是「其他候选胜出
 	//（#N host）」还是「扫描总预算 Ns 到期」，不再合并成一句无法分辨的 Debug
 	cause := &scanCancelCause{}

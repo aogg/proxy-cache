@@ -1610,7 +1610,8 @@ func (s *Server) doRequest(r *http.Request, method, urlStr string, body io.Reade
 		bucket = newBodyBucket(eff.CachePath)
 		// 经 progressReader 读取：每收到 n>0 字节都算进度并重置看门狗，
 		// 慢速但持续传输的大 blob 不会被 read-timeout 误砍
-		if _, cerr := io.CopyBuffer(bucket, &progressReader{r: resp.Body, wd: wd}, make([]byte, streamChunkSize)); cerr != nil {
+		tr := &throttleUpstreamReader{r: resp.Body, wd: wd, ctx: wd.ctx}
+		if _, cerr := io.CopyBuffer(bucket, tr, make([]byte, streamChunkSize)); cerr != nil {
 			bucket.Close()
 			return nil, fmt.Errorf("读取上游响应失败（%s）: %w", urlStr, wd.wrapErr(cerr))
 		}
@@ -1709,7 +1710,8 @@ func (s *Server) dockerAuthDance(wd *progressWatchdog, cl *http.Client, orig *ht
 	var bucket *bodyBucket
 	if orig.Method != http.MethodHead {
 		bucket = newBodyBucket("")
-		if _, cerr := io.CopyBuffer(bucket, &progressReader{r: resp2.Body, wd: wd}, make([]byte, streamChunkSize)); cerr != nil {
+		tr := &throttleUpstreamReader{r: resp2.Body, wd: wd, ctx: wd.ctx}
+		if _, cerr := io.CopyBuffer(bucket, tr, make([]byte, streamChunkSize)); cerr != nil {
 			bucket.Close()
 			s.log.Warn("读取匿名 token 重试响应失败，按原始 401 响应返回",
 				"url", truncate(urlStr, 300), "err", wd.wrapErr(cerr))
@@ -1763,7 +1765,7 @@ func (s *Server) dockerAuthDanceRetry(wd *progressWatchdog, cl *http.Client, ori
 
 	// 排干首个 401 响应 body 并关闭：dance 触发后原响应不再复用，不排干会占住连接造成泄漏
 	//（排干同样经 progressReader：读到数据即向看门狗报告进度）
-	_, _ = io.Copy(io.Discard, &progressReader{r: resp.Body, wd: wd}) // body 已废弃，排干错误无补救动作
+	_, _ = io.Copy(io.Discard, &throttleUpstreamReader{r: resp.Body, wd: wd, ctx: wd.ctx}) // body 已废弃，排干错误无补救动作
 	_ = resp.Body.Close()
 
 	// dance 触发留痕：带凭据时输出账号（密码绝不进日志），匿名时 account 留空

@@ -924,7 +924,32 @@ func (s *Server) commitPrefetchHubHeader(w http.ResponseWriter, status int, head
 // EOF 时一次性读回，内存峰值 = 单个 blob 全量（与既有缓冲回源路径一致量级）。
 // 不叠加 slowdownload 慢速升级多源并发续传：上游速率由预取那一路决定，过慢时靠搭车
 // 订阅超时降级 + 客户端 Range 重试兜底（取舍见文件头注释）。
-func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest string, eff config.Options, disk *cache.Cache) (*cache.Entry, error) {
+func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, key, target, digest string, eff config.Options, disk *cache.Cache, bOwner *prefetchBOwner) (*cache.Entry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	abBShard := eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling && eff.ChunkedDownloadBShardEnabled
+	if abBShard && bOwner == nil {
+		// 防御：直接调用 streaming（未经过 prefetchOneBlob 预检）时仍需在任何网络请求前
+		// 完成门禁+归属确认。
+		chunkLevelMgr.setGateConfig(eff.ChunkedDownloadBGateRatio, eff.ChunkedDownloadBGateHysteresis)
+		if !chunkLevelMgr.waitBGate(ctx) {
+			return nil, fmt.Errorf("%w: 等待门禁被取消", errABGateClosed)
+		}
+		if chunkLevelMgr.ownerLevel(key) == levelA {
+			return nil, errABOwnerConflict
+		}
+		o, oerr := claimBOwner(key)
+		if oerr != nil {
+			return nil, oerr
+		}
+		bOwner = o
+		defer func() {
+			if bOwner != nil {
+				bOwner.release()
+			}
+		}()
+	}
 	// docker 日志统一标签：blob 目标解析 image/digest（登记 hub 条目与本函数全部日志用）；
 	// 同时记录目标归属字段与写令牌（半截保存与删除代际检查用）
 	labels := parseDockerLogInfo(target)
@@ -973,6 +998,41 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		ent.finishFailed(werr)
 		return nil, werr
 	}
+	if abBShard {
+		// 扫描候选期间若 owner 被 A 抢走、门禁关闭或 ctx 取消：已打开的 res.body 立刻关闭，
+		// 按正常让路跳过处理（不计候选失败/settleFailed/半截）。
+		skipErr := error(nil)
+		if ctx.Err() != nil {
+			skipErr = ctx.Err()
+		} else if o := chunkLevelMgr.ownerOf(key); o == nil || bOwner == nil ||
+			o.runID != bOwner.runID {
+			skipErr = errABOwnerConflict
+		} else if o := chunkLevelMgr.ownerOf(key); o.level == levelB && !chunkLevelMgr.bGateOpen() {
+			skipErr = errABGateClosed
+		}
+		if skipErr != nil {
+			res.Close()
+			res.settleAbandoned()
+			ent.finishFailed(skipErr)
+			return nil, skipErr
+		}
+	} else if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling {
+		// 旧单流路径同样在候选扫描后复核归属/门禁，被隔离时立刻关闭已打开的 res.body。
+		skipErr := error(nil)
+		if ctx.Err() != nil {
+			skipErr = ctx.Err()
+		} else if chunkLevelMgr.ownerLevel(key) == levelA {
+			skipErr = errABOwnerConflict
+		} else if !chunkLevelMgr.bGateOpen() {
+			skipErr = errABGateClosed
+		}
+		if skipErr != nil {
+			res.Close()
+			res.settleAbandoned()
+			ent.finishFailed(skipErr)
+			return nil, skipErr
+		}
+	}
 
 	// 响应头快照 = 预取侧 commit 点：搭车方由此拿到 Content-Length / Content-Type /
 	// Docker-Content-Digest 等响应头（res.header 构建后只读，直接共享引用）
@@ -1016,10 +1076,21 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 				}
 				prog.addBytes(len(p))
 				return nil
-			})
+			}, bOwner)
 		if handled {
 			chunkHandled = true
 			if cerr != nil {
+				if errors.Is(cerr, errABOwnerConflict) || errors.Is(cerr, errABGateClosed) ||
+					errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) {
+					// 正常让路/取消：不 keepPrefetchPartial、不 settleFailed、不按预取失败统计。
+					res.Close()
+					res.settleAbandoned()
+					ent.finishFailed(cerr)
+					s.log.Debug("预取 B 级引擎阶段正常让路跳过（owner 被 A 接管/门禁关闭/取消）",
+						dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "digest", digest,
+							"key", key, "candidate", truncate(res.url, 300), "err", cerr)...)
+					return nil, cerr
+				}
 				if s.cfg != nil && s.cfg.GlobalDockerPartialResumeEnabled() {
 					labels.sourceHost = partSourceHost(res.url)
 					s.keepPrefetchPartial(disk, key, tmp.Name(), ent.writtenOf(), labels)
@@ -1040,11 +1111,16 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 	if !chunkHandled && res.body != nil {
 		pr := &progressReader{r: res.body, wd: res.wd}
 		buf := make([]byte, streamChunkSize)
+		// 预取单流与 manifest 请求断开解耦（req.Context 在 manifest 响应返回后已取消），
+		// 使用 run 级/WithoutCancel 派生上下文；取消错误必须中止读循环。
+		streamCtx, cancelStream := context.WithCancel(context.WithoutCancel(req.Context()))
+		defer cancelStream()
 		for {
 			n, rerr := pr.Read(buf)
 			if n > 0 {
-				// P0-1 / 全局限速：预取单流读点同样计入 netRecv 并受限速器约束
-				_ = chunkNetRecvThrottle(req.Context(), int64(n))
+				if terr := chunkNetRecvThrottle(streamCtx, int64(n)); terr != nil {
+					return fail(fmt.Errorf("预取流式回源限速等待取消（%s）: %w", res.url, terr))
+				}
 				if err := ent.writeBroadcast(buf[:n]); err != nil {
 					return fail(fmt.Errorf("预取流式回源写临时文件失败（%s）: %w", res.url, err))
 				}
@@ -1093,8 +1169,9 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		BodyStream: &cache.BodyStream{Path: tmp.Name(), Offset: 0, Size: written},
 		StoredAt:   time.Now(),
 		Source:     res.url,
-		// 预取路径内容 100% 来自单一上游候选（无本地半截/多源合并）
-		SourceExclusive: true,
+		// 预取分片引擎可能由多源分片拼接内容；不标单一来源独占，避免多源摘要不符时
+		// 误熔断单一健康候选（整文件 sha256/长度强校验仍兜底）。
+		SourceExclusive: !chunkHandled,
 	}
 	finRes := s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch, partTok)
 	if !finRes.Cached() {

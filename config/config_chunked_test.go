@@ -82,10 +82,11 @@ func TestChunkedDownloadDefaults(t *testing.T) {
 	}
 }
 
-// TestAutoChunkShardSize 验证自动分片大小的档位（<1GB 4MB / <4GB 8MB / <16GB 16MB /
-// <64GB 32MB / <256GB 64MB / ≥256GB 100MB，按包大小可加大到 100MB）与 [3MB,100MB] 钳制。
+// TestAutoChunkShardSize 验证旧路径自动分片大小的档位（总开关关闭时必须完全保持旧行为：
+// <1GB 4MB / <4GB 8MB / <16GB 16MB / ≥16GB 32MB，不自动放大到 64/100MB）；
+// 新引擎 AB 专用档位（≥64GB 64MB / ≥256GB 100MB）只在 AutoChunkShardSizeAB 提供。
 func TestAutoChunkShardSize(t *testing.T) {
-	cases := []struct {
+	oldCases := []struct {
 		total int64
 		want  int64
 	}{
@@ -98,14 +99,32 @@ func TestAutoChunkShardSize(t *testing.T) {
 		{16<<30 - 1, 16 << 20},
 		{16 << 30, 32 << 20},
 		{64<<30 - 1, 32 << 20},
+		{64 << 30, 32 << 20},
+		{200 << 30, 32 << 20},
+		{256 << 30, 32 << 20},
+	}
+	for _, tt := range oldCases {
+		if got := AutoChunkShardSize(tt.total); got != tt.want {
+			t.Errorf("AutoChunkShardSize(%d) = %d, want %d", tt.total, got, tt.want)
+		}
+	}
+	abCases := []struct {
+		total int64
+		want  int64
+	}{
+		{10 << 20, 4 << 20},
+		{1 << 30, 8 << 20},
+		{4 << 30, 16 << 20},
+		{16 << 30, 32 << 20},
+		{64<<30 - 1, 32 << 20},
 		{64 << 30, 64 << 20},
 		{256<<30 - 1, 64 << 20},
 		{256 << 30, 100 << 20},
 		{200 << 30, 64 << 20},
 	}
-	for _, tt := range cases {
-		if got := AutoChunkShardSize(tt.total); got != tt.want {
-			t.Errorf("AutoChunkShardSize(%d) = %d, want %d", tt.total, got, tt.want)
+	for _, tt := range abCases {
+		if got := AutoChunkShardSizeAB(tt.total); got != tt.want {
+			t.Errorf("AutoChunkShardSizeAB(%d) = %d, want %d", tt.total, got, tt.want)
 		}
 	}
 	if got := ClampChunkShardSize(1 << 20); got != ChunkedShardMinSize {

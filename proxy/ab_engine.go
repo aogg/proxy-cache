@@ -1,31 +1,101 @@
 // ab_engine.go —— 多源分片 + A/B 分层新引擎与既有分片运行态的胶水（总开关开启时）：
 //   - 归属/等级登记与释放；
 //   - B 门禁等待（关闭时不发请求/不探测/不占票）；
-//   - A 级抢占 B：先回收 B 冗余竞速请求，再暂停 B 可选块并保存可续拉位点；
+//   - A 级抢占 B：先回收 B 冗余竞速请求，短暂等待票归还，再暂停 B 可选块并保存可续拉位点；
 //   - B 暂停/恢复（暂停不算失败、不误伤源）；
+//   - B 搭车提升为 A 的真实数据面升级与 A 接管旧 B 的停止协调；
 //   - 账本票申请（A 走抢占等待，B 只用剩余额度）。
 
 package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"proxy-cache/cache"
-	"proxy-cache/config"
 )
 
 // errABOwnerConflict 单一归属冲突（同 blob 已有其它写者；B 应跳过，A 由上层处理）。
 var errABOwnerConflict = errors.New("A/B 单一归属冲突：同 blob 已有其它写者")
 
+// errABGateClosed B 门禁在预检后关闭（正常让路跳过，不按预取失败统计）。
+var errABGateClosed = errors.New("B级门禁已关闭（正常让路跳过）")
+
 // errChunkPaused B 级被 A 抢占暂停（不是源失败：不标坏源、不扣除失败计数）。
 var errChunkPaused = errors.New("B级已暂停（A级抢占让路，可续拉）")
 
-// abKeyOrDefault 返回当前 run 的 blob 缓存键：优先显式设置（prefetch 传入），否则按
-// 请求 Host + 目标推导（与缓存/flight 同构）。
+// prefetchBOwner 预取路径在发任何网络请求前预占的 B 归属凭据：
+// claim 时已 claim owner + activeB 计数；交给引擎后由 abBeginMerge 复用，绝不再等第二次
+// 门禁/重复 claim；提升为 A 时只停止 activeB 计数但保留归属；结束时幂等释放。
+type prefetchBOwner struct {
+	mu       sync.Mutex
+	key      string
+	runID    int64
+	bActive  bool
+	released bool
+}
+
+// claimBOwner 在发起任何上游请求前 claim B 归属（失败返回 errABOwnerConflict）。
+func claimBOwner(key string) (*prefetchBOwner, error) {
+	if key == "" {
+		return nil, nil
+	}
+	runID := chunkLevelMgr.allocRunID()
+	ok, _ := chunkLevelMgr.claimOwner(key, levelB, runID)
+	if !ok {
+		return nil, errABOwnerConflict
+	}
+	chunkLevelMgr.startBRun(key)
+	return &prefetchBOwner{key: key, runID: runID, bActive: true}, nil
+}
+
+// stopB 停止 activeB 统计（搭车提升为 A 时调用；owner 保留给同一 run 继续持有）。
+func (c *prefetchBOwner) stopB() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.bActive {
+		c.mu.Unlock()
+		return
+	}
+	c.bActive = false
+	key := c.key
+	c.mu.Unlock()
+	chunkLevelMgr.finishBRun(key)
+}
+
+// release 幂等释放归属与 activeB 统计（旧 B 被 A 接管/引擎退出/预检失败均走这里）。
+func (c *prefetchBOwner) release() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.released {
+		c.mu.Unlock()
+		return
+	}
+	c.released = true
+	wasActive := c.bActive
+	c.bActive = false
+	key, runID := c.key, c.runID
+	c.mu.Unlock()
+	if wasActive {
+		chunkLevelMgr.finishBRun(key)
+	}
+	chunkLevelMgr.releaseOwner(key, runID)
+	chunkLevelMgr.unregisterOwnerHooks(runID)
+}
+
+// abKeyOrDefault 返回当前 run 的 blob 缓存键：优先显式设置（prefetch 传入），否则复用
+// cacheKeyInput 的缓存键口径（完整 URL 目标 = target 原文；路径目标 = Host+目标），
+// 绝不手写 BuildMatchStr 导致归属键与缓存键不一致。
 func (run *chunkDownloadRun) abKeyOrDefault() string {
 	if run == nil {
 		return ""
@@ -36,7 +106,15 @@ func (run *chunkDownloadRun) abKeyOrDefault() string {
 	if run.r == nil || run.target == "" {
 		return ""
 	}
-	return cache.Key(config.BuildMatchStr(run.r.Host, run.target))
+	return cacheKeyOf(run.r, run.target)
+}
+
+// cacheKeyOf 走与 handleGet/HEAD 完全一致的缓存键推导（见 cacheKeyInput）。
+func cacheKeyOf(r *http.Request, target string) string {
+	if r == nil {
+		return ""
+	}
+	return cache.Key(cacheKeyInput(r, target, isFullURLTarget(target)))
 }
 
 // setABLevel 设置新引擎等级与缓存键（prefetch B 路径 / 测试用；必须在 merge 前调用）。
@@ -57,23 +135,55 @@ func (run *chunkDownloadRun) setABLevel(level chunkLevel, key string) {
 	run.mu.Unlock()
 }
 
+// setBPreclaim 把预取预占凭据交给引擎（必须 merge 前调用；abBeginMerge 复用不再等门禁）。
+func (run *chunkDownloadRun) setBPreclaim(owner *prefetchBOwner) {
+	if run == nil || run.ab == nil || owner == nil {
+		return
+	}
+	run.mu.Lock()
+	run.ab.bOwner = owner
+	run.ab.ownerRunID = owner.runID
+	run.ab.key = owner.key
+	run.ab.bActive = true
+	run.quotaKind = quotaKindB
+	run.mu.Unlock()
+}
+
+// setAPreclaim 预取预占的 B 归属已被客户端搭车提升为 A：引擎直接以 A 身份启动并复用
+// 同一归属（不再自己 claim/等门禁；activeB 在 abBeginMerge 中停止并登记 activeA）。
+func (run *chunkDownloadRun) setAPreclaim(owner *prefetchBOwner) {
+	if run == nil || run.ab == nil || owner == nil {
+		return
+	}
+	run.mu.Lock()
+	run.ab.bOwner = owner
+	run.ab.ownerRunID = owner.runID
+	run.ab.key = owner.key
+	run.ab.level = levelA
+	run.ab.bActive = true
+	run.ab.firstGateActive = false
+	run.ab.firstGateOpen = true
+	run.quotaKind = quotaKindA
+	run.mu.Unlock()
+}
+
 // notifyALevelStats 把当前 A 分片进度统计更新到 levelManager（锁外调用；不持 run.mu）。
 func (run *chunkDownloadRun) notifyALevelStats() {
 	if run == nil || run.ab == nil {
 		return
 	}
 	run.mu.Lock()
-	if run.ab.level != levelA || run.ab.runID == 0 {
+	if run.ab.level != levelA || run.ab.aRunID == 0 {
 		run.mu.Unlock()
 		return
 	}
-	id := run.ab.runID
+	id := run.ab.aRunID
 	total, prog, dl := run.aShardStatsLocked()
 	run.mu.Unlock()
 	chunkLevelMgr.updateARun(id, total, prog, dl)
 }
 
-// abQuotaKind 返回本 run 当前账本票类型（调用方持 run.mu 或只读）。
+// abQuotaKindLocked 返回本 run 当前账本票类型（调用方持 run.mu 或只读）。
 func (run *chunkDownloadRun) abQuotaKindLocked() quotaKind {
 	if run.ab != nil && run.ab.level == levelB {
 		return quotaKindB
@@ -119,11 +229,10 @@ func (run *chunkDownloadRun) releaseRunQuota(kind quotaKind) {
 }
 
 // abBeginMerge 在 merge 开始时登记分层/归属/门禁/抢占回调，返回清理函数：
-//   - A：登记活跃 A（判断是否首个 A → 决定是否启用首片快速路径+256KB 闸门）、claim 归属；
-//   - B：等待门禁打开（关闭期间不发起任何网络请求/探测/占票）、claim 归属（A 已拥有则
-//     放弃）、登记抢占让路回调与在飞计数。
-//
-// 锁顺序：先更新 levelManager（内部锁）→ 再更新 run.mu，避免 run.mu→levelManager.mu 反向。
+//   - A：登记活跃 A、claim 归属（若旧属主是 B，会真实停止旧 B 并等待其退出，绝不双写）、
+//     启用首个 A 首片快速路径+256KB 闸门、到达即回收 B 冗余竞速；
+//   - B：门禁打开 + claim 归属后才发网络请求；预取路径已在发包前预占时直接复用已确认
+//     状态（不再等第二次门禁），否则在此等待门禁并 claim；登记提升/停止回调与账本抢占回调。
 func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 	ab := run.ab
 	if ab == nil {
@@ -137,22 +246,47 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 	level := ab.level
 	run.mu.Unlock()
 
-	if level == levelB && run.eff.ChunkedDownloadABScheduling {
-		// B 门禁：未打开前等待（不发起任何上游请求、不预探测、不占票）。
-		if !chunkLevelMgr.waitBGate(ctx) {
-			return func() {}, fmt.Errorf("B级预取等待门禁被取消: %w", ctx.Err())
+	run.mu.Lock()
+	preOwner := ab.bOwner
+	run.mu.Unlock()
+	if level == levelB && preOwner != nil {
+		o := chunkLevelMgr.ownerOf(key)
+		if o == nil || o.runID != preOwner.runID {
+			return func() {}, errABOwnerConflict
+		}
+		if o.level == levelA {
+			// 预取预占后、引擎启动前被客户端搭车提升为 A：直接按已提升 A 处理。
+			level = levelA
+			run.mu.Lock()
+			ab.level = levelA
+			run.quotaKind = quotaKindA
+			run.mu.Unlock()
 		}
 	}
 	if level == levelA && run.eff.ChunkedDownloadABScheduling {
-		// 先 claim 归属再登记 activeA？若同 key 已有 A 写者则不应再登记；先 claim。
 		run.mu.Lock()
 		shardCount := len(ab.shards)
 		run.mu.Unlock()
-		runID, isFirst := chunkLevelMgr.registerARun(key, shardCount)
-		ok, promoted := chunkLevelMgr.claimOwner(key, levelA, runID)
+		var runID int64
+		var isFirst, ok bool
+		if preOwner != nil {
+			// 已由搭车提升：owner.runID 保留为当前 run；只登记 activeA 并停止 activeB 计数。
+			runID, isFirst = chunkLevelMgr.registerARun(key, shardCount)
+			ok = true
+			preOwner.stopB()
+		} else {
+			runID, isFirst = chunkLevelMgr.registerARun(key, shardCount)
+			ok, _ = chunkLevelMgr.claimOwner(key, levelA, runID)
+		}
 		run.mu.Lock()
 		ab.runID = runID
-		ab.firstShardFast = isFirst && run.eff.ChunkedDownloadFirstShardFastpath
+		if preOwner != nil {
+			ab.ownerRunID = preOwner.runID
+		} else {
+			ab.ownerRunID = runID
+		}
+		ab.aRunID = runID
+		ab.firstShardFast = isFirst && run.eff.ChunkedDownloadFirstShardFastpath && preOwner == nil
 		ab.firstGateActive = ab.firstShardFast
 		if ab.firstGateActive {
 			ab.firstGateBytes = run.eff.ChunkedDownloadFirstRaceGateBytes
@@ -185,23 +319,37 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 		chunkLevelMgr.updateARun(runID, total, prog, dl)
 		run.notifyALevelStats()
 		if ab.firstGateActive && !ab.firstGateOpen {
-			// 阈值 0：立即放行；否则由首片接收/完成/超时放行
+			// 阈值 0：立即放行；否则由首片接收/竞速前缀进度/完成/超时放行
 			if ab.firstGateBytes <= 0 {
 				run.mu.Lock()
 				run.openFirstGateLocked(time.Now(), "threshold")
 				run.mu.Unlock()
 			}
 		}
+		// A 新任务到达即触发回收 B 冗余竞速请求（不必等到 A 配额耗尽）；抢占回调内部
+		// 阶段 1 只取消冗余竞速，若 A 仍有额度则不暂停 B；缺票才继续等待/暂停。
+		chunkQuota.requestPreemptForA()
 		if run.s != nil && run.s.log != nil {
 			run.s.log.Info("A级目标已登记（多源分片 + 策略A）",
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 					"key", key, "level", levelA.String(), "first_a", isFirst,
 					"first_shard_fast", ab.firstShardFast, "gate_bytes", ab.firstGateBytes,
-					"promoted_from_b", promoted, "shards", total)...)
+					"promoted_from_b", false, "shards", total)...)
 		}
 		return func() {
-			chunkLevelMgr.releaseOwner(key, runID)
-			chunkLevelMgr.removeARun(runID)
+			run.mu.Lock()
+			ownerRunID := ab.ownerRunID
+			aRunID := ab.aRunID
+			run.mu.Unlock()
+			if preOwner != nil {
+				preOwner.release()
+			} else {
+				chunkLevelMgr.releaseOwner(key, ownerRunID)
+				chunkLevelMgr.unregisterOwnerHooks(ownerRunID)
+			}
+			if aRunID != 0 {
+				chunkLevelMgr.removeARun(aRunID)
+			}
 		}, nil
 	}
 
@@ -209,16 +357,49 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 		if !run.eff.ChunkedDownloadABScheduling {
 			return func() {}, nil
 		}
-		runID := chunkLevelMgr.allocRunID()
-		ok, _ := chunkLevelMgr.claimOwner(key, levelB, runID)
-		if !ok {
-			return func() {}, errABOwnerConflict
-		}
-		chunkLevelMgr.startBRun(key)
+		var owner *prefetchBOwner
 		run.mu.Lock()
-		ab.runID = runID
+		preclaimed := ab.bOwner
 		run.mu.Unlock()
-		// 抢占让路回调注册到进程账本（A 缺票时先回收 B 冗余竞速、再暂停 B 可选块）。
+		if preclaimed != nil {
+			// 预取发包前已完成门禁+归属预占：只复核状态，绝不再等第二次门禁/重复 claim。
+			owner = preclaimed
+			o := chunkLevelMgr.ownerOf(key)
+			if o == nil || o.runID != owner.runID || o.level != levelB {
+				return func() {}, errABOwnerConflict
+			}
+			if !chunkLevelMgr.bGateOpen() {
+				return func() {}, errABGateClosed
+			}
+		} else {
+			if !chunkLevelMgr.waitBGate(ctx) {
+				return func() {}, fmt.Errorf("B级预取等待门禁被取消: %w", ctx.Err())
+			}
+			if chunkLevelMgr.ownerLevel(key) == levelA {
+				return func() {}, errABOwnerConflict
+			}
+			var err error
+			owner, err = claimBOwner(key)
+			if err != nil {
+				return func() {}, err
+			}
+			run.mu.Lock()
+			ab.bOwner = owner
+			ab.ownerRunID = owner.runID
+			ab.bActive = true
+			ab.key = key
+			run.mu.Unlock()
+		}
+		run.mu.Lock()
+		ab.runID = owner.runID
+		ab.ownerRunID = owner.runID
+		ab.bActive = true
+		run.mu.Unlock()
+		// 登记 B→A 提升/停止回调：搭车提升时真实改 A 等级/票种/activeA；A 接管时停止旧 B。
+		chunkLevelMgr.registerOwnerHooks(owner.runID, key,
+			func() bool { return run.promoteBToA() },
+			func() { run.stopBForA() })
+		// 抢占让路回调注册到进程账本（A 缺票/到达时先回收 B 冗余竞速、再暂停 B 可选块）。
 		var cleaned atomic.Bool
 		unregister := chunkQuota.registerPreemptor(func() int {
 			if cleaned.Load() {
@@ -226,6 +407,9 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 			}
 			return run.preemptForA()
 		})
+		run.mu.Lock()
+		ab.preemptUnregister = unregister
+		run.mu.Unlock()
 		if run.s != nil && run.s.log != nil {
 			run.s.log.Info("B级目标已登记（后台预取，遵守门禁/抢占让路）",
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
@@ -233,28 +417,145 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 		}
 		return func() {
 			cleaned.Store(true)
-			unregister()
-			chunkLevelMgr.finishBRun(key)
-			chunkLevelMgr.releaseOwner(key, runID)
+			run.mu.Lock()
+			unreg := ab.preemptUnregister
+			ab.preemptUnregister = nil
+			aID := ab.aRunID
+			run.mu.Unlock()
+			if unreg != nil {
+				unreg()
+			}
+			if aID != 0 {
+				chunkLevelMgr.removeARun(aID)
+			}
+			owner.release()
 		}, nil
 	}
 	return func() {}, nil
 }
 
-// preemptForA A 级缺票时对 B 级让路：
+// stopBForA A 接管旧 B 属主时由 levelManager 调用：停止本 B run 的全部上游/竞速/限速等待，
+// 绝不继续 finalize 写缓存；预取侧看到 stoppedForA 按正常让路跳过处理。
+func (run *chunkDownloadRun) stopBForA() {
+	if run == nil || run.ab == nil {
+		return
+	}
+	run.mu.Lock()
+	if run.ab.level != levelB {
+		run.mu.Unlock()
+		return
+	}
+	run.ab.stoppedForA = true
+	run.mu.Unlock()
+	run.abortAll("A级目标接管同 blob，停止旧 B 预取（不写缓存）")
+}
+
+// isStoppedForA 本 B run 是否因 A 接管被停止（用于预取侧正常跳过判定）。
+func (run *chunkDownloadRun) isStoppedForA() bool {
+	if run == nil || run.ab == nil {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.ab.stoppedForA
+}
+
+// promoteBToA 把正在运行的 B 预取 run 真实升级为 A（客户端搭车）：
+//   - run.ab.level 改 A、新票走 quotaKindA；
+//   - 注销账本抢占回调（A 预取不再被 A 抢占暂停）；
+//   - 停止 activeB 计数并登记 activeA、更新门禁统计；
+//   - 若处于暂停态则恢复读取并重建限速取消上下文。
+func (run *chunkDownloadRun) promoteBToA() bool {
+	if run == nil || run.ab == nil {
+		return false
+	}
+	ab := run.ab
+	run.mu.Lock()
+	if ab.level == levelA {
+		run.mu.Unlock()
+		return false
+	}
+	if ab.stoppedForA || run.aborted {
+		run.mu.Unlock()
+		return false
+	}
+	ab.level = levelA
+	run.quotaKind = quotaKindA
+	owner := ab.bOwner
+	ownerRunID := ab.ownerRunID
+	if ownerRunID == 0 && owner != nil {
+		ownerRunID = owner.runID
+	}
+	if ownerRunID == 0 {
+		ownerRunID = ab.runID
+	}
+	ab.ownerRunID = ownerRunID
+	preemptUnreg := ab.preemptUnregister
+	ab.preemptUnregister = nil
+	shardCount := len(ab.shards)
+	wasPaused := ab.paused || run.limitCtxVal.Load() == nil
+	ab.paused = false
+	ab.pauseReason = ""
+	ab.firstGateActive = false
+	ab.firstGateOpen = true
+	var oldCancel context.CancelFunc
+	if wasPaused {
+		oldCancel = run.resetRunContextLocked()
+	}
+	run.mu.Unlock()
+	if preemptUnreg != nil {
+		preemptUnreg()
+	}
+	if owner != nil {
+		owner.stopB()
+	}
+	aID, _ := chunkLevelMgr.registerARun(ab.key, shardCount)
+	run.mu.Lock()
+	ab.aRunID = aID
+	total, prog, dl := run.aShardStatsLocked()
+	run.mu.Unlock()
+	chunkLevelMgr.updateARun(aID, total, prog, dl)
+	if oldCancel != nil {
+		oldCancel()
+	}
+	run.notifyALevelStats()
+	if run.s != nil && run.s.log != nil {
+		run.s.log.Info("B级预取被客户端搭车提升为 A 级（真实数据面升级：A 票/activeA/注销抢占）",
+			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+				"key", ab.key, "a_run_id", aID, "shards", shardCount, "was_paused", wasPaused)...)
+	}
+	if wasPaused {
+		run.broadcast()
+		run.ensureLanes()
+	}
+	return true
+}
+
+// preemptForA A 级到达/缺票时对 B 级让路：
 //   - 第一优先：回收 B 的冗余竞速请求（分片策略A备源 / 尾部竞速额外副本）：立即 cancel
-//     并关闭底层连接，票随协程退出归还；
+//     并关闭底层连接；阶段 1 后有 A 额度需求且无票时，在不持锁的情况下最多等待
+//     defaultAPreemptWait（约 200ms）让票随竞速协程退出归还；
 //   - 第二优先：若 A 仍无票，暂停 B 可选块/分片（在块边界停止，保留已收前缀与 resumePoint，
-//     暂停不算失败、不标坏源）；后续门禁/额度恢复后自动续拉。
+//     暂停不算失败、不标坏源）；暂停时取消限速等待上下文使卡在限速的 lane 立即退出归票。
 //
 // 返回本次回收/暂停的路径数（观测）。
 func (run *chunkDownloadRun) preemptForA() int {
-	if run == nil || run.ab == nil || run.ab.level != levelB {
+	if run == nil || run.ab == nil {
 		return 0
 	}
+	run.mu.Lock()
+	if run.ab.level != levelB || run.ab.paused || run.ab.stoppedForA || run.aborted {
+		run.mu.Unlock()
+		return 0
+	}
+	run.mu.Unlock()
 	reclaimed := 0
 	// 阶段 1：取消全部冗余竞速（分片策略A备源 + 尾部竞速额外副本）
 	run.mu.Lock()
+	if run.ab.level != levelB {
+		run.mu.Unlock()
+		return 0
+	}
 	cancels := make([]context.CancelFunc, 0, len(run.abRaceCancels)+len(run.tailRaceCancels))
 	for k, c := range run.abRaceCancels {
 		if c != nil {
@@ -285,10 +586,22 @@ func (run *chunkDownloadRun) preemptForA() int {
 					"key", run.ab.key, "reclaimed_racy", reclaimed, "tokens", reclaimed)...)
 		}
 	}
-	// 阶段 2：若 A 仍缺票（B 仍在占票且账本无 A 可用票），暂停 B 可选块。
+	// 阶段 2：若 A 仍缺票，先不持锁等待阶段 1 的票归还（最多 ~200ms）；仍无票才暂停 B。
 	if chunkQuota.hasRoomFor(quotaKindA) {
 		return reclaimed
 	}
+	if reclaimed > 0 && chunkQuota.waitRoomForA(defaultAPreemptWait) {
+		return reclaimed
+	}
+	if chunkQuota.hasRoomFor(quotaKindA) {
+		return reclaimed
+	}
+	run.mu.Lock()
+	if run.ab.level != levelB || run.ab.paused || run.ab.stoppedForA || run.aborted {
+		run.mu.Unlock()
+		return reclaimed
+	}
+	run.mu.Unlock()
 	paused := run.pauseB()
 	if paused > 0 {
 		chunkQuota.notePausedB(int64(paused))
@@ -303,13 +616,14 @@ func (run *chunkDownloadRun) preemptForA() int {
 }
 
 // pauseB 暂停 B 级运行：置暂停标记、保存 resumePoint（游标/首个未完成块偏移）、关闭
-// 在途连接让读循环尽快在块边界收手（不标坏源、不计失败）；返回暂停时活跃 lane 数。
+// 在途连接并取消限速等待上下文让卡在限速的 lane 立刻退出归票（不标坏源、不计失败）；
+// 返回暂停时活跃 lane 数。
 func (run *chunkDownloadRun) pauseB() int {
 	if run == nil || run.ab == nil {
 		return 0
 	}
 	run.mu.Lock()
-	if run.ab.paused {
+	if run.ab.paused || run.ab.stoppedForA {
 		run.mu.Unlock()
 		return 0
 	}
@@ -345,18 +659,29 @@ func (run *chunkDownloadRun) pauseB() int {
 		srcURL = t.source.cand.url
 	}
 	key := run.ab.key
+	total := run.total
+	guardHash := run.guardAnchorHashLocked(offset)
+	bitmap := run.verifiedBitmapSnapshotLocked()
 	ttl := run.eff.ChunkedDownloadBResumeTTL
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
+	cancelLimit := run.cancelLimit
 	run.mu.Unlock()
+	// 取消限速等待上下文（不持锁）：卡在全局限速等待的 lane 立刻返回、释放上游票。
+	if cancelLimit != nil {
+		cancelLimit()
+	}
 	// 保存位点（不持 run.mu 调 levelManager，避免锁序反转）
 	chunkLevelMgr.saveResumePoint(resumePoint{
-		Key:        key,
-		ShardIndex: shardIdx,
-		BlockIndex: blockIdx,
-		Offset:     offset,
-		SourceURL:  srcURL,
+		Key:             key,
+		ShardIndex:      shardIdx,
+		BlockIndex:      blockIdx,
+		Offset:          offset,
+		Total:           total,
+		VerifiedBitmap:  bitmap,
+		SourceURL:       srcURL,
+		GuardAnchorHash: guardHash,
 	}, ttl)
 	for _, res := range closes {
 		res.Close()
@@ -366,6 +691,44 @@ func (run *chunkDownloadRun) pauseB() int {
 		pausedActive = 1 // 即使当前无活跃 lane，B run 已进入暂停态，也计入 paused 观测
 	}
 	return pausedActive
+}
+
+// guardAnchorHashLocked 计算暂停位点处 64KB guard 锚点摘要（来自任务的 guardCache，
+// 没有缓存时返回零值；用于跨 run 位点来源/内容锚点校验）。
+func (run *chunkDownloadRun) guardAnchorHashLocked(offset int64) [32]byte {
+	var zero [32]byte
+	if run == nil {
+		return zero
+	}
+	for _, t := range run.tasks {
+		if t == nil || t.abandoned || offset < t.start || offset > t.end {
+			continue
+		}
+		t.guardMu.Lock()
+		for _, e := range t.guardCache {
+			if e.offset == offset && !e.unavailable && len(e.data) > 0 {
+				sum := sha256.Sum256(e.data)
+				t.guardMu.Unlock()
+				return sum
+			}
+		}
+		t.guardMu.Unlock()
+	}
+	return zero
+}
+
+// verifiedBitmapSnapshotLocked 运行内稀疏已校验块位图快照（wsSparse 存在时）。
+func (run *chunkDownloadRun) verifiedBitmapSnapshotLocked() []uint64 {
+	if run == nil || run.wsSparse == nil || run.wsSparse.done == nil {
+		return nil
+	}
+	words := run.wsSparse.done.words
+	if len(words) == 0 {
+		return nil
+	}
+	out := make([]uint64, len(words))
+	copy(out, words)
+	return out
 }
 
 // resumeOffsetLocked 计算 B 暂停时的可续拉位点（合并游标；run.mu 下调用）。
@@ -380,8 +743,8 @@ func (run *chunkDownloadRun) resumeOffsetLocked() int64 {
 }
 
 // maybeResumeB 在 B 暂停后按门禁/额度条件恢复续拉（merge 周期调用）：
-//   - 门禁重新打开且 B 账本有剩余额度才恢复；恢复时保留各块已收前缀（received）从
-//     当前偏移继续，resumePoint 仍保留供跨 run 续拉兜底；
+//   - 恢复前先按当前时间重算门禁；门禁打开且 B 账本有剩余额度才恢复；
+//   - 恢复时保留各块已收前缀（received）从当前偏移继续，重建限速等待上下文；
 //   - 恢复不算新任务、不重复写已收字节。
 func (run *chunkDownloadRun) maybeResumeB() bool {
 	if run == nil || run.ab == nil || run.ab.level != levelB {
@@ -393,18 +756,22 @@ func (run *chunkDownloadRun) maybeResumeB() bool {
 	if !paused {
 		return false
 	}
-	if !chunkLevelMgr.bGateOpen() || !chunkQuota.hasRoomFor(quotaKindB) {
+	if !chunkLevelMgr.refreshBGateNow() || !chunkQuota.hasRoomFor(quotaKindB) {
 		return false
 	}
 	run.mu.Lock()
-	if !run.ab.paused || run.aborted {
+	if !run.ab.paused || run.aborted || run.ab.stoppedForA {
 		run.mu.Unlock()
 		return false
 	}
 	run.ab.paused = false
 	run.ab.pauseReason = ""
+	oldCancel := run.resetRunContextLocked()
 	run.cond.Broadcast()
 	run.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if run.s != nil && run.s.log != nil {
 		run.s.log.Info("B级暂停后恢复续拉",
 			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
@@ -455,8 +822,38 @@ func (run *chunkDownloadRun) unregisterABRaceCancel(id uint64) {
 	run.mu.Unlock()
 }
 
-// markServedFromPrefetchHub 客户端搭车在途预取流：把该 blob 提升为 A（单一归属）。
-// 由 prefetch_hub.tryServeFromPrefetchHub 在客户端订阅时调用；返回是否发生提升。
+// markServedFromPrefetchHub 客户端搭车在途预取流：把该 blob 提升为 A（单一归属 +
+// 真实数据面升级：修改对应 B run 的等级/票种/activeA/抢占回调）。
 func markServedFromPrefetchHub(key string) bool {
 	return chunkLevelMgr.promoteToA(key)
+}
+
+// runContext 返回本 run 当前活跃的可取消上下文（限速等待/guard/上游首块探测统一使用）：
+// B 预取与其 manifest 请求断开解耦（merge 启动时由 WithoutCancel 派生），但仍受
+// abort/pause/preempt 取消；尚未启动 merge 时退回 WithoutCancel(r.Context())。
+func (run *chunkDownloadRun) runContext() context.Context {
+	if run != nil {
+		if p := run.limitCtxVal.Load(); p != nil && *p != nil {
+			return *p
+		}
+		if run.r != nil {
+			return context.WithoutCancel(run.r.Context())
+		}
+	}
+	return context.Background()
+}
+
+// resetRunContextLocked 停止旧限速上下文并创建一个新的可取消上下文（run.mu 下调用；
+// 返回旧 cancel 供调用方锁外调用）。用于 B 暂停取消等待后的恢复续拉。
+func (run *chunkDownloadRun) resetRunContextLocked() context.CancelFunc {
+	base := context.Background()
+	if run.r != nil {
+		base = context.WithoutCancel(run.r.Context())
+	}
+	ctx, cancel := context.WithCancel(base)
+	cp := ctx
+	old := run.cancelLimit
+	run.limitCtxVal.Store(&cp)
+	run.cancelLimit = cancel
+	return old
 }

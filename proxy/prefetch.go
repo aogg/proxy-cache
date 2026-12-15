@@ -202,6 +202,33 @@ func (s *Server) prefetchImageLayers(r *http.Request, name, ref string, digests 
 	// 新引擎（B 级走多源分片）：多层镜像各 blob 各自独立超时、同时并发启动（不再串行
 	// for 循环，也不再共享整任务 5 分钟预算导致尾层饿死）；总并发仍受全局账本 B 额度约束。
 	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling && eff.ChunkedDownloadBShardEnabled {
+		chunkLevelMgr.setGateConfig(eff.ChunkedDownloadBGateRatio, eff.ChunkedDownloadBGateHysteresis)
+		// 门禁关闭：不在本调用里阻塞占着 goroutine（最多 5 分钟），而是把每个 blob 记为
+		// 带启动闭包的 B 意图；门禁打开后由 levelManager 消费者自动重新启动预取，意图在
+		// 5 分钟超时/取消/完成后清理。
+		if !chunkLevelMgr.refreshBGateNow() {
+			for _, digest := range digests {
+				d := digest
+				key := cacheKeyForPrefetchBlob(r, name, d)
+				chunkLevelMgr.recordBIntentStart(key, prefetchTaskTimeout, func() {
+					go func() {
+						defer func() {
+							if rec := recover(); rec != nil {
+								s.log.Error("docker layer 预取意图启动后 panic，已按任务失败处理（不影响客户端请求）",
+									dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128), "panic", rec)...)
+							}
+						}()
+						blobCtx, cancel := context.WithTimeout(context.Background(), prefetchTaskTimeout)
+						defer cancel()
+						s.prefetchOneBlob(blobCtx, r, name, d, eff, disk)
+					}()
+				})
+			}
+			s.log.Debug("docker layer 预取门禁关闭，保留 B 意图待门禁打开后自动启动",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128),
+					"blobs", len(digests), "gate_reason", chunkLevelMgr.bGateSnapshot().reason)...)
+			return
+		}
 		var wg sync.WaitGroup
 		for _, digest := range digests {
 			d := digest
@@ -215,11 +242,6 @@ func (s *Server) prefetchImageLayers(r *http.Request, name, ref string, digests 
 							dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128), "panic", rec)...)
 					}
 				}()
-				// 记录 B 意图（门禁关闭时仅保留意图，不发请求/不探测/不占票；等待在
-				// prefetchOneBlob/prefetchBlobStreaming 内按门禁进行）。
-				if key := cacheKeyForPrefetchBlob(r, name, d); key != "" {
-					chunkLevelMgr.recordBIntent(key)
-				}
 				blobCtx, cancel := context.WithTimeout(context.Background(), prefetchTaskTimeout)
 				defer cancel()
 				s.prefetchOneBlob(blobCtx, r, name, d, eff, disk)
@@ -290,20 +312,52 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 	}
 	defer s.prefetchInflightRemove(blobKey)
 
-	// B 级门禁：新引擎开启时，门禁关闭期间只保留意图、不发任何网络请求/不预探测/不占票；
-	// 等待门禁可被 ctx（独立超时/取消）中断。
-	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling {
-		// 单一归属：该 blob 已由 A 级写者服务时，B 不得启动（不发起网络请求）。
+	// B 级预检（任何网络请求/占票之前）：登记意图（5min 超时/取消/完成清理）→ 等待门禁
+	// （关闭期间绝不发请求/探测/占票）→ 确认单一归属并 claim B 归属；引擎随后复用该已确认
+	// 状态，绝不再等第二次门禁/重复 claim。
+	abSched := eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling
+	var bOwner *prefetchBOwner
+	if abSched {
 		if chunkLevelMgr.ownerLevel(blobKey) == levelA {
 			s.log.Debug("预取跳过：blob 已由 A 级目标拥有（单一归属，B 不启动）",
 				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest)...)
 			return
 		}
 		chunkLevelMgr.setGateConfig(eff.ChunkedDownloadBGateRatio, eff.ChunkedDownloadBGateHysteresis)
+		chunkLevelMgr.recordBIntent(blobKey)
+		defer chunkLevelMgr.clearBIntent(blobKey)
 		if !chunkLevelMgr.waitBGate(ctx) {
 			s.log.Debug("预取放弃：等待 B 级门禁被取消",
 				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", ctx.Err())...)
 			return
+		}
+		// 门禁唤醒后重新校验：门禁可能瞬时又关闭、缓存可能被 A 写命中、owner 可能已被 A 抢走。
+		if !chunkLevelMgr.bGateOpen() {
+			s.log.Debug("预取跳过：门禁唤醒后已重新关闭",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest)...)
+			return
+		}
+		if e, oerr := disk.Open(blobKey); oerr == nil {
+			bytes := e.BodySize()
+			_ = e.Close()
+			s.log.Debug("预取跳过：门禁等待期间 blob 已被写入缓存",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "bytes", bytes)...)
+			return
+		}
+		if chunkLevelMgr.ownerLevel(blobKey) == levelA {
+			s.log.Debug("预取跳过：门禁唤醒后 blob 已由 A 级目标拥有",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest)...)
+			return
+		}
+		if eff.ChunkedDownloadBShardEnabled {
+			o, oerr := claimBOwner(blobKey)
+			if oerr != nil {
+				s.log.Debug("预取 B 级正常让路跳过（同 blob 已有其它写者）",
+					dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", oerr)...)
+				return
+			}
+			bOwner = o
+			defer bOwner.release()
 		}
 	}
 
@@ -349,9 +403,16 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 	defer writeTicket.End()
 	blobReq := withWriteTicket(prefetchBlobRequest(r, blobTarget), writeTicket)
 	e, executed, err := s.flight.DoLimit(blobKey, waitLimit, func() (*cache.Entry, error) {
-		return s.prefetchBlobStreaming(blobReq, blobKey, blobTarget, digest, effTry, disk)
+		return s.prefetchBlobStreaming(ctx, blobReq, blobKey, blobTarget, digest, effTry, disk, bOwner)
 	})
 	switch {
+	case errors.Is(err, errABOwnerConflict), errors.Is(err, errABGateClosed),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// 正常让路/取消跳过：同 blob 已由 A 接管、门禁关闭或任务取消（ctx 超时），
+		// 绝不当预取失败/候选失败统计，也不保留半截污染缓存。
+		s.log.Debug("预取 B 级正常让路跳过（A 接管/门禁关闭/取消，不计失败）",
+			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest,
+				"key", blobKey, "err", err)...)
 	case errors.Is(err, errFlightWaitTimeout):
 		// 等待客户端在途回源超限：客户端执行方会自行写缓存，预取让路即可
 		s.log.Debug("预取等待同 blob 单飞回源超限，交由客户端既有回源填缓存",
@@ -393,8 +454,21 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 // manifest 路径上。Accept 等请求头沿用 manifest 请求（registry 对 blob 无内容协商语义）。
 // 克隆自带请求 context 仅作值传递底版，回源链路全部经 WithoutCancel 与请求断开解耦，
 // 请求结束后预取不受影响。
+type prefetchDetachKey struct{}
+
+// isPrefetchDetachedRequest 该请求是否为预取链路克隆出的 detached 请求（候选扫描与 manifest
+// 请求断开解耦，但客户端请求仍须尊重客户端 ctx 取消）。
+func isPrefetchDetachedRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	v, _ := r.Context().Value(prefetchDetachKey{}).(bool)
+	return v
+}
+
 func prefetchBlobRequest(r *http.Request, blobTarget string) *http.Request {
-	br := r.Clone(r.Context()) // Clone 深拷贝 Header/URL/TLS 等，互不共享底层数据
+	ctx := context.WithValue(r.Context(), prefetchDetachKey{}, true)
+	br := r.Clone(ctx) // Clone 深拷贝 Header/URL/TLS 等，互不共享底层数据
 	u := *r.URL
 	u.Path = "/" + blobTarget
 	u.RawPath = ""

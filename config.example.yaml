@@ -360,8 +360,9 @@ fallback-direct: true
 #
 # 分片计划（区间完整性红线：首尾相接、无空洞、无重复、覆盖 [起点, 总长-1]）：
 #   - 首片 chunked-download-first-shard-size（默认 3MB；默认仍优先接管胜者既有连接以最快
-#     出首字节），其余按 chunked-download-shard-size（0=自动：<1GB 用 4MB、<4GB 用 8MB、
-#     更大用 16MB）；实际每片保证 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）；
+#     出首字节），其余按 chunked-download-shard-size（0=自动：总开关关闭时保持旧档 <1GB 4MB、
+#     <4GB 8MB、<16GB 16MB、≥16GB 32MB；总开关开启时新引擎为 <64GB 32MB、<256GB 64MB、
+#     ≥256GB 100MB）；实际每片保证 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）；
 #   - 任务数可能上百，但**未领取的任务不分配缓冲**：内存上界 = 实际在飞 lane 数 × 1MB。
 #
 # 多源内容一致性（红线）：非胜者源拉某片时，该片**接下来这段 64KB**（不足取整片）先与
@@ -592,7 +593,7 @@ fallback-direct: true
 #chunked-download-race-sources: 2
 #chunked-download-a-slow-ratio: 0.60
 #chunked-download-a-severe-ratio: 0.30
-#chunked-download-a-slow-share-normalize: true
+#chunked-download-a-slow-share-normalize: false
 #chunked-download-avg-samples: 3
 #chunked-download-avg-window: 1s
 #chunked-download-slow-forecast: 5s

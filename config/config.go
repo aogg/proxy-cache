@@ -301,9 +301,11 @@ const (
 	ChunkedDownloadTailRaceBlocksMax = 8
 )
 
-// AutoChunkShardSize 返回自动档的常规分片大小（显式配置 0 时使用）：
+// AutoChunkShardSize 返回旧路径自动档的常规分片大小（显式配置 0 且总开关关闭时使用）：
 // 对象 <1GB 用 4MB，<4GB 用 8MB，<16GB 用 16MB，≥16GB 用 32MB；结果始终钳制在
 // [ChunkedShardMinSize, ChunkedShardMaxSize] 内（手工记录：最少 3MB、最大 100MB）。
+// 总开关 chunked-download-multi-source-ab 关闭时必须保持旧档位（最高 32MB），绝不自动
+// 放大到 64/100MB；新档位只在 AutoChunkShardSizeAB 中提供。
 //
 // 档位下调的依据（2026-12-11 实测，11 个候选源）：4MB 分片 + 3 个可用源的聚合吞吐
 // 439~449KB/s 且两次几乎一致；3MB 分片反而更差（379KB/s、207KB/s）——分片太多，预探测 /
@@ -311,7 +313,25 @@ const (
 // ≥16GB 取 32MB（P0-7，推算）：32MB 在 15MB/s 上约 2.1s，仍在「卡顿 5 秒预估」窗口内；
 // 100MB 只允许显式配置（100MB 片在 15MB/s 上要 6.7s 才拉完，晚于卡顿判定窗口）。
 func AutoChunkShardSize(total int64) int64 {
-	size := int64(16 << 20)
+	size := int64(32 << 20)
+	switch {
+	case total < 1<<30:
+		size = 4 << 20
+	case total < 4<<30:
+		size = 8 << 20
+	case total < 16<<30:
+		size = 16 << 20
+	default:
+		size = 32 << 20
+	}
+	return ClampChunkShardSize(size)
+}
+
+// AutoChunkShardSizeAB 返回总开关开启时的新引擎自动档常规分片大小：
+// 在旧档位基础上，≥64GB 用 64MB、≥256GB 用 100MB（手工记录「按包大小可加大到 100m」）；
+// 结果始终钳制在 [ChunkedShardMinSize, ChunkedShardMaxSize]。
+func AutoChunkShardSizeAB(total int64) int64 {
+	size := int64(32 << 20)
 	switch {
 	case total < 1<<30:
 		size = 4 << 20
@@ -1545,7 +1565,7 @@ type Options struct {
 	ChunkedDownloadASlowRatio float64
 	// ChunkedDownloadASevereRatio 严重慢速阈值（默认 0.30）。
 	ChunkedDownloadASevereRatio float64
-	// ChunkedDownloadASlowShareNormalize A 卡顿是否按公平份额归一化（默认 true）。
+	// ChunkedDownloadASlowShareNormalize A 卡顿是否按公平份额归一化（默认 false=字面 0.60×v_avg）。
 	ChunkedDownloadASlowShareNormalize bool
 	// ChunkedDownloadAvgSamples 平均速度最少样本数（默认 3）。
 	ChunkedDownloadAvgSamples int

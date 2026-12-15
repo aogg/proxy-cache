@@ -375,7 +375,7 @@ type chunkDownloadRun struct {
 	// ---- 多源分片 + A/B 分层 + 竞速策略A（总开关 chunked-download-multi-source-ab） ----
 	// ab 新引擎状态；nil = 总开关关闭（旧路径逐字节不变）。
 	ab *abEngine
-	// abSlowNormalize A 卡顿 60% 是否按公平份额归一化（默认 true；配置可切回字面）。
+	// abSlowNormalize A 卡顿 60% 是否按公平份额归一化（默认 false=字面 0.60×v_avg）。
 	abSlowNormalize bool
 	// quotaKind 本 run 请求的账本票类型（A 客户端 / B 预取；旧路径恒为 A）。
 	quotaKind quotaKind
@@ -508,7 +508,8 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		// 新引擎两层模型：分片层（≥3MB、[3MB,100MB]、<3MB 不分片）+ 块层（块完全落在
 		// 所属分片内，work-stealing 块不得绕过 3MB 分片下限）。
 		abShards = planChunkTasks(planStart, planEnd, firstSize, regularSize)
-		abBlocks = planShardBlocks(abShards, wsBlockSize)
+		abBlocks = planShardBlocksWithRace(abShards, wsBlockSize,
+			eff.ChunkedDownloadRaceStrategyAEnabled && abShardEnabled, eff.ChunkedDownloadRaceStrategyARatio)
 		ranges = make([]chunkRange, len(abBlocks))
 		for i, b := range abBlocks {
 			ranges[i] = chunkRange{start: b.start, end: b.end}
@@ -676,7 +677,11 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 func resolveChunkShardSizes(eff config.Options, total int64) (first, regular int64) {
 	regular = eff.ChunkedDownloadShardSize
 	if regular <= 0 {
-		regular = config.AutoChunkShardSize(total)
+		if eff.ChunkedDownloadMultiSourceAB {
+			regular = config.AutoChunkShardSizeAB(total)
+		} else {
+			regular = config.AutoChunkShardSize(total)
+		}
 	}
 	regular = config.ClampChunkShardSize(regular)
 	if regular <= 0 {
@@ -1173,8 +1178,8 @@ func (run *chunkDownloadRun) hasTaskLocked() bool {
 // 为什么需要预览：慢层准入公式要看「这个片是不是首片 / 游标片」（P0-4），必须先知道
 // 目标片再决定从哪一层派源；预览与随后的 popTaskLocked 在同一把锁内，结果必然一致。
 func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
-	// 首片快速路径闸门：首个 A 目标在首片达到 256KB（或完成/失败/1.5s 超时）之前只放行
-	// 0 号任务（首片首块），后续分片/块待闸门打开后一次性并发启动。
+	// 首片快速路径闸门：首个 A 目标在首片达到 256KB（或完成/失败/1.5s 超时）之前只
+	// 阻塞后续分片（shardIndex>0），首片自身的其余块/重排任务正常放行。
 	gateBlocked := run.ab != nil && run.firstGateBlocksLocked(time.Now())
 	if len(run.requeued) > 0 {
 		best := -1
@@ -1182,7 +1187,7 @@ func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
 			if t.abandoned || t.state == chunkTaskDone {
 				continue
 			}
-			if gateBlocked && t.index != 0 {
+			if gateBlocked && t.shardIndex > 0 {
 				continue
 			}
 			if best < 0 || t.start < run.requeued[best].start {
@@ -1198,7 +1203,7 @@ func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
 		if t.abandoned || t.state == chunkTaskDone {
 			continue
 		}
-		if gateBlocked && t.index != 0 {
+		if gateBlocked && t.shardIndex > 0 {
 			continue
 		}
 		return t
@@ -1295,23 +1300,27 @@ func (run *chunkDownloadRun) liveLanes() int {
 func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, progress func(now time.Time, live int)) error {
 	// 客户端断开判定：合并循环（含 takeBlock 的等待）与写失败判定共用同一个来源
 	run.clientGone = clientGone
-	// 全局限速等待的取消上下文：客户端断开/抢占暂停/完成收尾时取消，保证无锁限速等待
-	// 能被立即唤醒（不泄漏 goroutine）。
-	limitBase := context.Background()
-	if run.r != nil {
-		limitBase = context.WithoutCancel(run.r.Context())
-	}
-	limitCtx, cancelLimit := context.WithCancel(limitBase)
-	limitCtxCopy := limitCtx
-	run.limitCtxVal.Store(&limitCtxCopy)
+	// 全局限速等待/guard/上游首块探测的统一可取消上下文：从 WithoutCancel(r.Context())
+	// 派生（B 预取与 manifest 请求断开解耦），但客户端断开/抢占暂停/完成收尾时仍可取消，
+	// 保证无锁限速等待能被立即唤醒（不泄漏 goroutine）。
 	run.mu.Lock()
-	run.cancelLimit = cancelLimit
+	oldCancel := run.resetRunContextLocked()
 	run.mu.Unlock()
-	defer cancelLimit()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	defer func() {
+		run.mu.Lock()
+		c := run.cancelLimit
+		run.mu.Unlock()
+		if c != nil {
+			c()
+		}
+	}()
 	// 多源分片 + A/B 分层新引擎：登记归属/等级/门禁/抢占回调（B 门禁关闭时在此等待，
 	// 期间不发起任何上游请求、不预探测、不占票）。
 	if run.ab != nil {
-		cleanupAB, abErr := run.abBeginMerge(limitCtx)
+		cleanupAB, abErr := run.abBeginMerge(run.runContext())
 		if abErr != nil {
 			return fmt.Errorf("A/B 分层初始化失败: %w", abErr)
 		}
@@ -1428,20 +1437,52 @@ func (run *chunkDownloadRun) noteWritten(n int64) {
 // noteRecv 把「本次从上游 socket 读入」的字节数计入 P0-1 的窗口口径（rate 基准）、进程级
 // netRecv 与本 run 的 netRecvTotal。只有真正读 socket 的调用点才允许累加（分片 lane 的每个
 // Read、竞速两路前缀、guard 前缀、探测首块），绝不能在 appendBlock 里重复累加。
-func (run *chunkDownloadRun) noteRecv(n int64) {
+func (run *chunkDownloadRun) noteRecv(n int64) error {
 	if n <= 0 {
-		return
+		return nil
 	}
 	chunkNetRecvAdd(n)
 	// 全局限速只消费 netRecv（含竞速落败路/guard/探测/尾竞速/预取）：在无锁状态下等待，
-	// 等待可被客户端断开/抢占暂停（run.limitCtxVal）立即取消。
+	// 等待可被客户端断开/抢占暂停（run.limitCtxVal）立即取消；取消错误必须返回给读循环，
+	// 不能忽略（否则断开/暂停后仍继续读上游）。
+	var waitErr error
 	if p := run.limitCtxVal.Load(); p != nil && *p != nil {
-		_ = chunkRateLimit.consume(*p, n)
+		waitErr = chunkRateLimit.consume(*p, n)
 	}
 	run.mu.Lock()
 	run.windowRecv += n
 	run.netRecvTotal += n
 	run.mu.Unlock()
+	return waitErr
+}
+
+// noteRunRecvPrecounted 记录已在 socket 读点（readProbeFirst）完成 netRecv 计量与限速的
+// 首块字节到本 run 的窗口/本层统计，仅更新 run 级指标，绝不重复计进程 netRecv/限速。
+func (run *chunkDownloadRun) noteRunRecvPrecounted(n int64) {
+	if n <= 0 {
+		return
+	}
+	run.mu.Lock()
+	run.windowRecv += n
+	run.netRecvTotal += n
+	run.mu.Unlock()
+}
+
+// mapRunRecvErr 把限速/上游取消错误映射为 run 终止/暂停语义（调用方据此不标坏源）。
+func (run *chunkDownloadRun) mapRunRecvErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if run.isAborted() {
+		return errChunkAborted
+	}
+	if run.isPausedB() {
+		return errChunkPaused
+	}
+	if errors.Is(err, errRateLimitCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return err
 }
 
 // periodic 周期任务（合并循环每次无数据可写时调用一次，约 200ms 一次）：
@@ -1696,6 +1737,7 @@ func (run *chunkDownloadRun) abortAll(reason string) {
 func (run *chunkDownloadRun) closeAll(reason string) {
 	run.mu.Lock()
 	run.tailRaceStopped = true
+	cancelLimit := run.cancelLimit
 	var closes []*probeResult
 	var cancels []func()
 	for _, t := range run.tasks {
@@ -1712,6 +1754,9 @@ func (run *chunkDownloadRun) closeAll(reason string) {
 		delete(run.tailRaceCancels, k)
 	}
 	run.mu.Unlock()
+	if cancelLimit != nil {
+		cancelLimit()
+	}
 	for _, cancel := range cancels {
 		cancel()
 	}

@@ -29,7 +29,7 @@ var errPrefetchChunkWrite = errors.New("预取分片写入失败")
 // handled=false 表示不满足分片条件，调用方继续旧单流读循环。
 func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult, candidates []candidate,
 	key, target, digest string, labels dockerLogInfo, eff config.Options,
-	ent *prefetchStreamEntry, write func([]byte) error) (handled bool, err error) {
+	ent *prefetchStreamEntry, write func([]byte) error, bOwner *prefetchBOwner) (handled bool, err error) {
 	if res == nil || req == nil || ent == nil || write == nil {
 		return false, nil
 	}
@@ -60,8 +60,18 @@ func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult,
 		// 总开关关闭/未启用新引擎：回落旧路径
 		return false, nil
 	}
-	run.setABLevel(levelB, key)
-	run.ab.raceEnabled = eff.ChunkedDownloadRaceStrategyAEnabled
+	if bOwner != nil && chunkLevelMgr.ownerLevel(key) == levelA {
+		// 预取预占已被客户端搭车提升为 A：直接以 A 身份启动并复用归属/数据面。
+		run.setAPreclaim(bOwner)
+	} else {
+		run.setABLevel(levelB, key)
+		if bOwner != nil {
+			// 复用预取发包前已完成的门禁/归属预占，引擎内不再等第二次门禁/重复 claim。
+			run.setBPreclaim(bOwner)
+		}
+	}
+	// B 的竞速策略A必须同时尊重 multi-source-shard 子开关（关闭多源分片时不启用竞速）。
+	run.ab.raceEnabled = eff.ChunkedDownloadRaceStrategyAEnabled && eff.ChunkedDownloadMultiSourceShard
 	run.ab.resliceEnabled = false // B 不触发 A 卡顿再分片（只做慢源换源/暂停让路）
 	// 预取路径重试/换源同样受该 blob 独立预算约束（不共享整任务 5 分钟 ctx）。
 	var writeErr error
@@ -77,15 +87,12 @@ func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult,
 		return writeErr != nil
 	}
 	progress := func(now time.Time, live int) {}
-	// 若此前已有保存的 B 暂停位点（同 run 复用场景/跨 run）：过期或来源校验不一致则丢弃
-	// 重下（安全优先：分片区间/总长变化时不沿用过旧位点）。
-	if rp, expired := chunkLevelMgr.lookupResumePoint(key, time.Now()); expired {
-		s.log.Info("B 暂停位点已过期，丢弃并整 blob 重下",
-			dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
-				"digest", digest, "key", key, "reason", "resume_expired")...)
-		_ = rp
-	}
+	// 跨 run B 暂停位点：按 key 校验 TTL/总长/来源后复用或安全丢弃重下（绝不静默忽略）。
+	s.validateBResumePoint(key, digest, knownTotal, candidates, labels, eff, run)
 	merr := run.merge(writeFn, clientGone, progress)
+	if run.isStoppedForA() {
+		return true, fmt.Errorf("%w: %v", errABOwnerConflict, merr)
+	}
 	if writeErr != nil {
 		return true, fmt.Errorf("%w: %v", errPrefetchChunkWrite, writeErr)
 	}
@@ -93,4 +100,72 @@ func (s *Server) runPrefetchBlobChunkEngine(req *http.Request, res *probeResult,
 		return true, merr
 	}
 	return true, nil
+}
+
+// validateBResumePoint 校验跨 run 的 B 暂停位点（key/过期/总长/来源）：
+//   - 过期/非法/总长变化/来源不在候选列表：丢弃位点并记录原因，整 blob 安全重下；
+//   - 合法但本 run 没有可直接复用的半截文件：记录位点信息（含 VerifiedBitmap 块数、
+//     GuardAnchorHash 是否存在）后安全丢弃并重下，绝不只 `_ = rp` 静默吞掉。
+func (s *Server) validateBResumePoint(key, digest string, knownTotal int64, candidates []candidate,
+	labels dockerLogInfo, eff config.Options, run *chunkDownloadRun) {
+	rp, expired := chunkLevelMgr.lookupResumePoint(key, time.Now())
+	if expired {
+		s.log.Info("B 暂停位点已过期，安全丢弃并整 blob 重下",
+			dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
+				"digest", digest, "key", key, "reason", "resume_expired")...)
+		return
+	}
+	if rp == nil {
+		return
+	}
+	discard := func(reason string) {
+		chunkLevelMgr.discardResumePoint(key)
+		s.log.Info("B 暂停位点校验未通过，安全丢弃并整 blob 重下",
+			dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
+				"digest", digest, "key", key, "reason", reason,
+				"rp_offset", rp.Offset, "rp_total", rp.Total, "known_total", knownTotal,
+				"rp_source", truncate(rp.SourceURL, 200))...)
+	}
+	if rp.Key != "" && rp.Key != key {
+		discard("key_mismatch")
+		return
+	}
+	if rp.Total > 0 && knownTotal > 0 && rp.Total != knownTotal {
+		discard("total_mismatch")
+		return
+	}
+	if rp.Offset < 0 || (knownTotal > 0 && rp.Offset > knownTotal) {
+		discard("offset_out_of_range")
+		return
+	}
+	if rp.SourceURL != "" {
+		found := false
+		for _, c := range candidates {
+			if c.url == rp.SourceURL {
+				found = true
+				break
+			}
+		}
+		if !found {
+			discard("source_changed")
+			return
+		}
+	}
+	// 校验通过但没有对应的可复用半截文件/临时数据（跨 run 仅内存稀疏位点，不把分片位图
+	// 直接续写进 .part 语义）：安全丢弃重下，并记录参与校验的位点字段供观测。
+	bits := 0
+	for _, w := range rp.VerifiedBitmap {
+		for w != 0 {
+			w &= w - 1
+			bits++
+		}
+	}
+	hasAnchor := rp.GuardAnchorHash != ([32]byte{})
+	chunkLevelMgr.discardResumePoint(key)
+	s.log.Info("B 暂停位点校验通过但无可用跨 run 半截数据，安全丢弃并整 blob 重下",
+		dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
+			"digest", digest, "key", key, "reason", "resume_discarded_no_partial",
+			"rp_offset", rp.Offset, "rp_total", rp.Total, "verified_blocks", bits,
+			"guard_anchor", hasAnchor, "rp_source", truncate(rp.SourceURL, 200))...)
+	_ = run
 }

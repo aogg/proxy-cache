@@ -615,8 +615,16 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			n, rerr := pr.Read(buf)
 			if n > 0 {
 				// 上游 socket 读点统一计入 netRecv 并经过全局限速（单源主路径；分片路径在
-				// run.noteRecv 内计量+限速，缓存 HIT/本地回放不经过本循环）。
-				_ = chunkNetRecvThrottle(r.Context(), int64(n))
+				// run.noteRecv 内计量+限速，缓存 HIT/本地回放不经过本循环）；取消错误必须
+				// 立即终止读循环，绝不能在客户端断开/ctx 取消后继续读上游。
+				if terr := chunkNetRecvThrottle(r.Context(), int64(n)); terr != nil {
+					if clientErr != nil || r.Context().Err() != nil {
+						return nil, true, clientGoneAbort()
+					}
+					res.Close()
+					res.settleAbandoned()
+					return nil, true, wrapTruncatedCommit(fmt.Errorf("全局限速等待取消: %w", terr), res.header)
+				}
 				writeOut(buf[:n])
 			}
 			// 断开即停：客户端写失败（clientErr 非 nil）立即终止上游读取——进度日志自然

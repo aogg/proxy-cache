@@ -817,7 +817,7 @@ type chunkGuardEntry struct {
 //
 // 返回值 data 只读共享，调用方不得修改。
 func (run *chunkDownloadRun) taskGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
-	return run.taskGuardAtContext(run.r.Context(), task, offset)
+	return run.taskGuardAtContext(run.runContext(), task, offset)
 }
 
 // taskGuardAtContext 与 taskGuardAt 相同，但 guard Range 请求受传入 ctx 取消（尾部竞速
@@ -827,7 +827,7 @@ func (run *chunkDownloadRun) taskGuardAtContext(ctx context.Context, task *chunk
 		return nil, false
 	}
 	if ctx == nil {
-		ctx = run.r.Context()
+		ctx = run.runContext()
 	}
 	task.guardMu.Lock()
 	for _, e := range task.guardCache {
@@ -869,14 +869,14 @@ func (run *chunkDownloadRun) taskGuardAtContext(ctx context.Context, task *chunk
 //   - 复用胜者候选的连接配置（http-proxy/insecure/auth/超时），绝不另造回源逻辑；
 //   - 必须 206 + 合法 Content-Range + 完整字节才可用，否则 Warn 并返回 ok=false。
 func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
-	return run.fetchGuardAtContext(run.r.Context(), task, offset)
+	return run.fetchGuardAtContext(run.runContext(), task, offset)
 }
 
 // fetchGuardAtContext 带取消上下文的 guard 获取（尾部竞速使用 raceCtx；普通分片路径
 // 通过 fetchGuardAt 传 run.r.Context()）。
 func (run *chunkDownloadRun) fetchGuardAtContext(ctx context.Context, task *chunkTask, offset int64) ([]byte, bool) {
 	if ctx == nil {
-		ctx = run.r.Context()
+		ctx = run.runContext()
 	}
 	if ctx.Err() != nil {
 		return nil, false
@@ -928,11 +928,12 @@ func (run *chunkDownloadRun) fetchGuardAtContext(ctx context.Context, task *chun
 		tmp := make([]byte, int(need))
 		m, rerr := io.ReadFull(res.body, tmp)
 		if m > 0 {
+			// res.first 已在 readProbeFirst 计 netRecv+限速；这里只对 body 后续读取统一计量
+			// 并消费限速，取消错误必须立即中止（返回 false，不把未对账内容当成功）。
+			if terr := chunkNetRecvThrottle(ctx, int64(m)); terr != nil {
+				return nil, false
+			}
 			buf = append(buf, tmp[:m]...)
-			// 进程级 netRecv 计量（方案 2.4 明确包含 guard 前缀的 64KB）；窗口口径不含它
-			//（每片边界一次固定开销，算进自适应速率会污染趋势）。
-			chunkNetRecvAdd(int64(m))
-			_ = chunkRateLimit.consume(ctx, int64(m))
 		}
 		if rerr != nil {
 			if ctx.Err() != nil {

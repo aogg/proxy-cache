@@ -67,7 +67,7 @@ func abTestEff(mutate func(o *config.Options)) config.Options {
 		o.ChunkedDownloadRaceSources = 2
 		o.ChunkedDownloadASlowRatio = 0.60
 		o.ChunkedDownloadASevereRatio = 0.30
-		o.ChunkedDownloadASlowShareNormalize = true
+		o.ChunkedDownloadASlowShareNormalize = false
 		o.ChunkedDownloadAvgSamples = 3
 		o.ChunkedDownloadAvgWindow = time.Second
 		o.ChunkedDownloadSlowForecast = 5 * time.Second
@@ -555,31 +555,29 @@ func TestABResliceSamplerAndApply(t *testing.T) {
 		t.Fatalf("再分片状态异常: tasks=%d old=%d sh0.end=%d resliced=%v count=%d",
 			len(run.tasks), oldTaskCount, run.ab.shards[0].end, run.ab.shards[0].resliced, run.ab.resliceCount)
 	}
-	// 重叠区去重：模拟游标推进到 R0+512KB，新任务已有缓冲，旧重叠任务缓冲应被裁剪/丢弃
+	// 重叠区去重：模拟游标推进到 R0+512KB，旧任务缓冲中早于游标的重复字节应被裁剪并计
+	// droppedBytes（实际开始绝对偏移 = start+received-bufBytes，不按旧 start 瞎裁）。
 	target := int64(dec.R0)
 	var newTask, oldTask *chunkTask
 	for _, tk := range run.tasks {
-		if tk.start <= target && tk.end >= target {
-			if tk.resliceGen > 0 && newTask == nil {
-				newTask = tk
-			} else if tk.resliceGen == 0 && oldTask == nil {
-				oldTask = tk
-			}
+		if tk.resliceGen > 0 && tk.start <= target && tk.end >= target && newTask == nil {
+			newTask = tk
+		}
+		if tk.resliceGen == 0 && !tk.abandoned && tk.start < target && tk.end < target &&
+			(oldTask == nil || tk.end > oldTask.end) {
+			oldTask = tk
 		}
 	}
-	if newTask == nil {
-		t.Fatal("未找到新网格任务")
+	if newTask == nil || oldTask == nil {
+		t.Fatalf("未找到新网格/旧重叠前任务: new=%v old=%v", newTask, oldTask)
 	}
 	run.next = target + (512 << 10)
-	// 给旧任务（若存在重叠）与新任务都塞入已收字节
 	oldDroppedBefore := run.ab.droppedBytes
-	if oldTask != nil {
-		oldTask.buf = [][]byte{make([]byte, 600<<10)}
-		oldTask.bufBytes = 600 << 10
-		oldTask.received = 600 << 10
-	}
+	oldTask.buf = [][]byte{make([]byte, oldTask.length())}
+	oldTask.bufBytes = int(oldTask.length())
+	oldTask.received = oldTask.length()
 	run.trimDuplicateTasksLocked()
-	if oldTask != nil && run.ab.droppedBytes <= oldDroppedBefore {
+	if run.ab.droppedBytes <= oldDroppedBefore {
 		t.Fatalf("重叠区旧任务字节应被丢弃计冗余: before=%d after=%d", oldDroppedBefore, run.ab.droppedBytes)
 	}
 	// maxReslice 限制：count 达上限后不再应用
@@ -712,21 +710,17 @@ func TestABResliceEndToEndMergeDedup(t *testing.T) {
 	nt.received = nt.length()
 	run.tasks = append(run.tasks, nt)
 	run.mu.Unlock()
-	run.merge(writeOutCollector(t, data), func() bool { return false }, func(time.Time, int) {})
-}
-
-// writeOutCollector 返回把合并输出与期望原文逐字节比对的 write 回调（测试辅助）。
-func writeOutCollector(t *testing.T, data []byte) func([]byte) {
-	t.Helper()
 	var got bytes.Buffer
-	return func(p []byte) {
+	if err := run.merge(func(p []byte) {
 		got.Write(p)
-		if got.Len() == len(data) && !bytes.Equal(got.Bytes(), data) {
-			t.Fatalf("合并输出与原文不一致")
-		}
-		if got.Len() > len(data) {
-			t.Fatalf("合并输出超出总长: %d > %d", got.Len(), len(data))
-		}
+	}, func() bool { return false }, func(time.Time, int) {}); err != nil {
+		t.Fatalf("合并失败: %v", err)
+	}
+	if got.Len() != len(data) {
+		t.Fatalf("合并输出总长度不符: got=%d want=%d", got.Len(), len(data))
+	}
+	if !bytes.Equal(got.Bytes(), data) {
+		t.Fatal("合并输出与原文不一致")
 	}
 }
 
@@ -963,6 +957,16 @@ func TestABPrefetchBMultiLayerConcurrent(t *testing.T) {
 		}
 		if e.BodySize() != blobSize {
 			t.Errorf("缓存 blob %s 长度 = %d, want %d", d, e.BodySize(), blobSize)
+		}
+		rc, serr := e.Section(0, -1)
+		if serr != nil {
+			t.Fatalf("读取缓存 blob %s 失败: %v", d, serr)
+		}
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(rc)
+		_ = rc.Close()
+		if !bytes.Equal(buf.Bytes(), blobData) {
+			t.Errorf("缓存 blob %s 内容与原文不一致", d)
 		}
 		_ = e.Close()
 	}

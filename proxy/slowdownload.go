@@ -715,8 +715,11 @@ func (src *slowSource) pump(m *slowMerger) {
 		}
 		n, rerr := pr.Read(buf)
 		if n > 0 {
-			// 上游 socket 读点统一计入 netRecv 并经过全局限速（含 slowdownload 多源读）。
-			_ = chunkNetRecvThrottle(m.ctx, int64(n))
+			// 上游 socket 读点统一计入 netRecv 并经过全局限速（含 slowdownload 多源读）；
+			// 取消错误必须立即中止 pump（客户端断开/abort 后不再把字节写入缓冲）。
+			if terr := chunkNetRecvThrottle(m.ctx, int64(n)); terr != nil {
+				return
+			}
 		}
 		m.mu.Lock()
 		if n > 0 {

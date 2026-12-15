@@ -40,6 +40,14 @@ type raceReadResult struct {
 	stream *chunkStream
 	// err 读取/打开失败原因。
 	err error
+	// sourceFault 是否为该源自身问题（能力/内容/读失败）；guard 不可用/取消/暂停为 false。
+	sourceFault bool
+	// kind 源失败分类（sourceFault=true 时有效）。
+	kind chunkSourceFailure
+	// guardUnavailable 严格引擎下非胜者源拿不到跨源 guard（非源坏但必须拒绝该路）。
+	guardUnavailable bool
+	// canceled 该路因上下文取消/暂停中止（绝不当源失败）。
+	canceled bool
 }
 
 // pickRaceBackupLocked 找一个可参与首片竞速的备源（run.mu 下调用）：
@@ -120,11 +128,11 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 	results := make(chan raceReadResult, 2)
 	// 主路：胜者既有连接（已在指定偏移的顺序流上）
 	go func() {
-		prefix, err := run.readRacePrefix(mainStream, threshold)
+		prefix, err := run.readRacePrefix(task, mainStream, threshold)
 		results <- raceReadResult{which: 0, prefix: prefix, stream: mainStream, err: err}
 	}()
 	// 备路：另一个源的 Range 请求（用自己的候选连接配置）
-	backupCtx, cancelBackup := context.WithCancel(run.r.Context())
+	backupCtx, cancelBackup := context.WithCancel(run.runContext())
 	defer cancelBackup()
 	go func() {
 		st, err := run.openRaceStream(backupCtx, task, backup)
@@ -137,7 +145,7 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 			results <- raceReadResult{which: 1, err: verr}
 			return
 		}
-		prefix, rerr := run.readRacePrefix(st, threshold)
+		prefix, rerr := run.readRacePrefix(task, st, threshold)
 		results <- raceReadResult{which: 1, prefix: prefix, stream: st, err: rerr}
 	}()
 
@@ -151,7 +159,10 @@ func (run *chunkDownloadRun) raceFirstTask(task *chunkTask, mainSrc *chunkSource
 		}
 		// 失败/未达门槛：如果是备源且显然是源的问题，立即剔除备源（主源继续）。
 		// 备源失败只说明这个备份用不上，绝不因此回退主并发（window=false）。
-		if r.which == 1 && r.err != nil {
+		if r.which == 1 && r.err != nil &&
+			!errors.Is(r.err, errChunkPaused) && !errors.Is(r.err, errChunkAborted) &&
+			!errors.Is(r.err, errRateLimitCanceled) && !errors.Is(r.err, context.Canceled) &&
+			!errors.Is(r.err, context.DeadlineExceeded) {
 			run.markSourceBad(backup, chunkFailureRaceBackup, r.err)
 		}
 	}
@@ -284,7 +295,7 @@ func (run *chunkDownloadRun) openRaceStream(ctx context.Context, task *chunkTask
 // P0-1：竞速**两路**的判定前缀都是从上游 socket 真实读入的字节（落败路也一样），必须
 // 计入 netRecv/窗口速率——旧实现走 readRacePrefix 直读 stream.body，一个字节都没进计数，
 // 正是手工记录「两路各 500KiB、只认 500KiB」指出的洞。
-func (run *chunkDownloadRun) readRacePrefix(stream *chunkStream, threshold int64) ([]byte, error) {
+func (run *chunkDownloadRun) readRacePrefix(task *chunkTask, stream *chunkStream, threshold int64) ([]byte, error) {
 	buf := make([]byte, 0, int(threshold))
 	if len(stream.first) > 0 {
 		take := int64(len(stream.first))
@@ -293,8 +304,9 @@ func (run *chunkDownloadRun) readRacePrefix(stream *chunkStream, threshold int64
 		}
 		buf = append(buf, stream.first[:take]...)
 		stream.first = stream.first[take:]
-		// 探测阶段已读到的首块：只计入进程级 netRecv（它不属于本窗口的链路速率）
-		chunkNetRecvAdd(take)
+		// 首块已在 readProbeFirst 唯一完成 netRecv 计量+限速；这里只更新本层/窗口统计。
+		run.noteRunRecvPrecounted(take)
+		run.abNoteRacePrefixProgress(task, int64(len(buf)))
 	}
 	if int64(len(buf)) >= threshold {
 		return buf, nil
@@ -312,7 +324,11 @@ func (run *chunkDownloadRun) readRacePrefix(stream *chunkStream, threshold int64
 		n, err := pr.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
-			run.noteRecv(int64(n))
+			// 唯一读点计量+限速；取消必须中止竞速读取（不把未消费限速/已取消字节提交）。
+			if terr := run.noteRecv(int64(n)); terr != nil {
+				return buf, run.mapRunRecvErr(terr)
+			}
+			run.abNoteRacePrefixProgress(task, int64(len(buf)))
 		}
 		if err != nil {
 			if int64(len(buf)) >= threshold {

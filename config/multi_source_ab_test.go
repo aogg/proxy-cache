@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestMultiSourceABDefaults 新功能总开关默认 false；子开关默认值仅在总开关开时生效；
@@ -34,8 +36,8 @@ func TestMultiSourceABDefaults(t *testing.T) {
 			o.ChunkedDownloadRaceStrategyARatio, o.ChunkedDownloadRaceSources)
 	}
 	if o.ChunkedDownloadASlowRatio != 0.60 || o.ChunkedDownloadASevereRatio != 0.30 ||
-		!o.ChunkedDownloadASlowShareNormalize {
-		t.Errorf("A 卡顿默认 60%%/30%%/归一化 true，得到 %v/%v/%v",
+		o.ChunkedDownloadASlowShareNormalize {
+		t.Errorf("A 卡顿默认 60%%/30%%/归一化 false，得到 %v/%v/%v",
 			o.ChunkedDownloadASlowRatio, o.ChunkedDownloadASevereRatio, o.ChunkedDownloadASlowShareNormalize)
 	}
 	if o.ChunkedDownloadAvgSamples != 3 || o.ChunkedDownloadAvgWindow != time.Second ||
@@ -164,3 +166,86 @@ func TestMultiSourceABValidate(t *testing.T) {
 		t.Error("max-reslice 负数应报错")
 	}
 }
+
+// TestMultiSourceABDomainRuleYAML 规则级新键解析与校验（domain-rules）：
+// 规则覆盖全局进入 Options；规则级非法值 Validate 快速失败。
+func TestMultiSourceABDomainRuleYAML(t *testing.T) {
+	data := `
+chunked-download-multi-source-ab: false
+chunked-download-a-slow-share-normalize: false
+domain-rules:
+  - name: ab-rule
+    match: 'rule\.example\.com'
+    chunked-download-multi-source-ab: true
+    chunked-download-multi-source-shard: false
+    chunked-download-ab-scheduling: true
+    chunked-download-first-shard-fastpath: false
+    chunked-download-race-strategy-a-enabled: false
+    chunked-download-race-strategy-a-ratio: 0.12
+    chunked-download-race-sources: 3
+    chunked-download-first-race-gate-bytes: 128KB
+    chunked-download-first-race-gate-timeout: 800ms
+    chunked-download-a-slow-reslice-enabled: false
+    chunked-download-a-slow-ratio: 0.70
+    chunked-download-a-severe-ratio: 0.20
+    chunked-download-a-slow-share-normalize: true
+    chunked-download-avg-samples: 5
+    chunked-download-avg-window: 500ms
+    chunked-download-slow-forecast: 2s
+    chunked-download-max-reslice: 1
+    chunked-download-reslice-min-interval: 1s
+    chunked-download-b-shard-enabled: false
+    chunked-download-b-gate-ratio: 0.6
+    chunked-download-b-gate-hysteresis: 0s
+    chunked-download-b-resume-ttl: 5m
+`
+	var c Config
+	if err := yamlUnmarshalHelper([]byte(data), &c); err != nil {
+		t.Fatalf("规则级新键 YAML 解析失败: %v", err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("合法规则级新键 Validate 失败: %v", err)
+	}
+	o := c.ResolveOptions("rule.example.com", "https://files.example.com/x", true)
+	if !o.ChunkedDownloadMultiSourceAB || o.ChunkedDownloadMultiSourceShard ||
+		!o.ChunkedDownloadABScheduling || o.ChunkedDownloadFirstShardFastpath ||
+		o.ChunkedDownloadRaceStrategyAEnabled || o.ChunkedDownloadRaceStrategyARatio != 0.12 ||
+		o.ChunkedDownloadRaceSources != 3 ||
+		o.ChunkedDownloadFirstRaceGateBytes != 128<<10 ||
+		o.ChunkedDownloadFirstRaceGateTimeout != 800*time.Millisecond ||
+		o.ChunkedDownloadASlowResliceEnabled || o.ChunkedDownloadASlowRatio != 0.70 ||
+		o.ChunkedDownloadASevereRatio != 0.20 || !o.ChunkedDownloadASlowShareNormalize ||
+		o.ChunkedDownloadAvgSamples != 5 || o.ChunkedDownloadAvgWindow != 500*time.Millisecond ||
+		o.ChunkedDownloadSlowForecast != 2*time.Second || o.ChunkedDownloadMaxReslice != 1 ||
+		o.ChunkedDownloadResliceMinInterval != time.Second ||
+		o.ChunkedDownloadBShardEnabled || o.ChunkedDownloadBGateRatio != 0.6 ||
+		o.ChunkedDownloadBGateHysteresis != 0 ||
+		o.ChunkedDownloadBResumeTTL != 5*time.Minute {
+		t.Fatalf("规则级新键覆盖未生效: %+v", o)
+	}
+	// 未命中规则回退全局默认（normalize=false）
+	o2 := c.ResolveOptions("other.example.com", "https://files.example.com/x", true)
+	if o2.ChunkedDownloadMultiSourceAB || o2.ChunkedDownloadASlowShareNormalize {
+		t.Fatalf("未命中规则应回退全局默认 false: %+v", o2)
+	}
+	// 规则级非法值校验快速失败
+	bad := Default()
+	bad.DomainRules = []DomainRule{{
+		Name: "bad", Match: `bad\.example\.com`,
+		ChunkedDownloadRaceStrategyARatio: func() *float64 { v := 1.5; return &v }(),
+	}}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "race-strategy-a-ratio") {
+		t.Errorf("规则级 race-strategy-a-ratio 非法应报错，得到 %v", err)
+	}
+	bad2 := Default()
+	bad2.DomainRules = []DomainRule{{
+		Name: "bad2", Match: `bad2\.example\.com`,
+		ChunkedDownloadRaceSources: intPtrTest(4),
+	}}
+	if err := bad2.Validate(); err == nil {
+		t.Error("规则级 race-sources=4 越界应报错")
+	}
+}
+
+func yamlUnmarshalHelper(data []byte, v any) error { return yaml.Unmarshal(data, v) }
+func intPtrTest(v int) *int                        { return &v }

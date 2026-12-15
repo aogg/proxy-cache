@@ -144,7 +144,7 @@ docker run -d --name proxy-cache \
 | `chunked-download-adaptive` | bool | `true` | 自适应并发开关：每 2s 窗口按**从上游接收的字节**（不是写给客户端的字节）比较「加一路后的聚合吞吐增益」，连续两个窗口 <10% 冻结加路；出现**数据通路失败**（读中途失败 / 超时 / 提前 EOF / 确认的内容不一致）→ 回退一路；**没失败但掉速**（聚合速率连续两个窗口低于掉速前参考窗口 70%）→ 同样回退一路，与加路增益共用 2 窗口冷却（迟滞防震荡）；源能力问题（忽略 Range / 401/403/525 / HTML / 建连或 DNS 失败）只封禁源、**不**回退并发；`false` = 固定初始路数 |
 | `chunked-download-sources` | string | `multi` | 分片来源模式：`multi`（**默认**多源分片：预探测按实测吞吐收敛源池后把分片分到不同候选源，内容一致性由跨源 guard 对账保证）/ `winner`（旧行为：全部分片打同一个胜出候选 URL） |
 | `chunked-download-max-sources` | int | `3` | **多源分片源池收敛后的快层源数上限**，允许 `[1, 8]`：预探测全部完成后按 `probeBps` 从高到低，前 N 个且吞吐 ≥「最快源 50%」的**非胜者**源进入快层（胜者源始终保留、不占这 N 个名额）；排名之外 / 低于比例的下沉为 `slow` 层（**不再剔除**；慢层默认关闭时等价于旧 `slow_probe` 剔除）。**最快源 < 100KB/s 时跳过 50% 比例剔除**（只保留 top-N 上限）——64KB 探测在并发探测 + TLS 建连下只有 25~53KB/s，按比例剔除会把真正能跑 200KB/s+ 的源误剔除（实测曾收敛到只剩 1 个慢源、窗口只有 57KB/s）。依据 2026-12-11 实测：11 个候选源里只有 3 个真正可用，混入慢源会被有序输出的头阻塞放大（吞吐在 105KB/s~1.37MB/s 乱跳）；只留 3 个源 + 4MB 分片则稳定 439~449KB/s |
-| `chunked-download-shard-size` | bytes | `0`（自动） | 常规分片大小：`0` = 自动档（<1GB 用 **4MB**、<4GB 用 8MB、<16GB 用 16MB、**≥16GB 用 32MB**）；显式值必须在 `[3MB, 100MB]`，实际切片保证每片 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）。档位下调依据同一组实测：3MB 分片反而更差（分片太多，预探测/guard 开销与头阻塞占比高）；100MB 只允许显式配置（100MB 片在 15MB/s 上要 6.7s 才拉完，晚于卡顿判定窗口） |
+| `chunked-download-shard-size` | bytes | `0`（自动） | 常规分片大小：`0` = 自动档；总开关 `chunked-download-multi-source-ab` **关闭**时保持旧档位（<1GB **4MB**、<4GB 8MB、<16GB 16MB、**≥16GB 32MB**，不自动放大）；总开关**开启**时新引擎档位为 <1GB 4MB、<4GB 8MB、<16GB 16MB、<64GB 32MB、<256GB 64MB、**≥256GB 100MB**。显式值必须在 `[3MB, 100MB]`，实际切片保证每片 ≥3MB 且 ≤100MB（尾巴不足 3MB 并进前一片）。档位下调依据同一组实测：3MB 分片反而更差（分片太多，预探测/guard 开销与头阻塞占比高） |
 | `chunked-download-first-shard-size` | bytes | `3MB` | 首分片大小（首片仍优先接管胜者既有连接以最快出首字节）；必须在 `[3MB, 100MB]` |
 | `chunked-download-per-source` | int | `1` | **慢层**单源最多同时在飞的分片数，允许 `[1, 4]`；实测多路压同一镜像源会互相拖慢，慢层默认 1（快层用 `chunked-download-fast-per-source`） |
 | `chunked-download-fast-per-source` | int | `4` | **快层单源在飞上限**，允许 `[1, 8]`（`0` = 默认 4）。这是修 multi 模式天花板的提速要点：旧行为 `laneLimit = 源数 × per-source`，3 个快源 × 1 = 只有 3 路，天生打不过 winner 模式的 8 路（实测 multi 112/142s vs winner 18s）；分层后快层放大到 4，慢层仍硬钉 `per-source`。真实容量 = min(`max-concurrency`, 快层源数 × 本值 + 慢层容量) |
@@ -171,7 +171,7 @@ docker run -d --name proxy-cache \
 | `chunked-download-first-race-gate-timeout` | duration | `1500ms` | 首片闸门兜底超时（首片完成/失败同样放行） |
 | `chunked-download-a-slow-reslice-enabled` | bool | `true` | A 级卡顿再分片子开关（env `PROXY_CACHE_CHUNK_A_SLOW_RESLICE`） |
 | `chunked-download-a-slow-ratio` / `-a-severe-ratio` | float | `0.60` / `0.30` | A 卡顿阈值（平均速度 60%，严重慢速 30%） |
-| `chunked-download-a-slow-share-normalize` | bool | `true` | 60% 阈值按公平份额 `v_k < 0.60×v_avg/lanes_eff` 归一化；false 切回字面 `0.60×v_avg` |
+| `chunked-download-a-slow-share-normalize` | bool | `false` | 60% 阈值默认按字面 `v_k < 0.60×v_avg`；true 可开启公平份额 `v_k < 0.60×v_avg/lanes_eff` 归一化 |
 | `chunked-download-avg-samples` / `-avg-window` | int / duration | `3` / `1s` | 平均速度最少样本数/采样周期（参考 aria2） |
 | `chunked-download-slow-forecast` | duration | `5s` | 卡顿后 5 秒预估进度起点 |
 | `chunked-download-max-reslice` / `-reslice-min-interval` | int / duration | `2` / `3s` | 每 run 最大再分片次数/两次再分片最小间隔 |
@@ -641,7 +641,7 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 
 ### 分片状态机
 
-- **切分**：按 `chunked-download-shard-size` 把剩余区间 `[游标, 总长-1]` 切成**多个任务**（首片用 `first-shard-size`），各任务首尾相接、互不重叠、正好铺满；每片实际大小保证 `[3MB, 100MB]`，尾巴不足 3MB 时并进前一片。自动档：<1GB 用 **4MB**、<4GB 用 8MB、更大用 16MB；
+- **切分**：按 `chunked-download-shard-size` 把剩余区间 `[游标, 总长-1]` 切成**多个任务**（首片用 `first-shard-size`），各任务首尾相接、互不重叠、正好铺满；每片实际大小保证 `[3MB, 100MB]`，尾巴不足 3MB 时并进前一片。自动档：<1GB 用 **4MB**、<4GB 用 8MB、<16GB 用 16MB、≥16GB 用 32MB（总开关 `chunked-download-multi-source-ab` 开启时新引擎再提供 ≥64GB 64MB、≥256GB 100MB 两档）；
 - **任务队列 + lane**：lane 从队列领取任务（不再「一次性按并发数均分」），任务数可上百；**未领取的任务不分配任何缓冲**（内存上界 = 实际在飞 lane 数 × 1MB）；
 - **源分配（multi）**：源池 = 胜者源 + 其余候选（排除 selfRef / 熔断冷却中 / 运行期已判不支持 Range 的源），按候选速度评分从高到低排序（无样本时轮询公平）；lane 绑定源，任务按 round-robin 分到各源，单源在飞不超过 `per-source`；每个分片请求都用**该源自己的候选连接配置**（http-proxy / insecure / auth / 超时）走同一个 `startUpstream`；
 - **源池预探测 + 按实测吞吐收敛（multi，自动开启）**：commit 之后、**不阻塞首片出数**的前提下，对源池里每个非胜者源**并行**发一条 `Range: bytes={起点}-{起点+64KB-1}`（4s 硬超时），验证「能建连 + 206 且 Content-Range 完全一致 + 这 64KB 能真的读齐」；探测失败的源**直接剔除、不进入源池**。

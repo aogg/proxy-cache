@@ -101,15 +101,17 @@ type quotaLedger struct {
 	pausedB     atomic.Int64
 	// notifyCh 释放/配置变化时关闭并替换，唤醒等待中的 A（不持锁等待）。
 	notifyCh chan struct{}
-	// preemptors B 侧让路回调（按优先级注册：冗余竞速回收在前、暂停可选块在后）。
-	preemptors []func() int
+	// preemptNext / preemptors B 侧让路回调（稳定 ID map：B run 乱序结束/注销只删自己的
+	// 回调，绝不按切片下标误删别人，也不会留下已结束 run 的死回调泄漏）。
+	preemptNext int64
+	preemptors  map[int64]func() int
 	// preemptFlag = 异步抢占触发防重入（避免每个 A 申请都重复回调 B）。
 	preemptFlag atomic.Bool
 }
 
 // newQuotaLedger 创建账本（max <= 0 = 只记账不限制）。
 func newQuotaLedger(max int) *quotaLedger {
-	l := &quotaLedger{notifyCh: make(chan struct{})}
+	l := &quotaLedger{notifyCh: make(chan struct{}), preemptors: make(map[int64]func() int)}
 	l.max.Store(int64(max))
 	l.bMax.Store(defaultChunkBMax)
 	l.aFloor.Store(defaultChunkAFloor)
@@ -229,6 +231,8 @@ func (l *quotaLedger) canAcquireLocked(kind quotaKind) bool {
 		if l.usedB.Load()+1 > l.bMax.Load() {
 			return false
 		}
+		// B 只能用「非 A 保底剩余」：A+B 总票数不得超过 max-aFloor（A 保底额度不被 B
+		// 侵占，A 自己可继续用到 max），并受总上限 max 约束，绝不超卖。
 		if used+1 > max-l.aFloor.Load() {
 			return false
 		}
@@ -298,24 +302,23 @@ func (l *quotaLedger) acquireQuotaTicket(kind quotaKind) (*quotaTicket, bool) {
 	return &quotaTicket{ledger: l, kind: kind}, true
 }
 
-// registerPreemptor 注册 B 侧让路回调（返回注销函数）。回调返回本次回收的票数（观测）。
+// registerPreemptor 注册 B 侧让路回调（返回稳定 ID 注销函数）。回调返回本次回收的票数
+// （观测）。注销按 ID 精确删除：B run 乱序结束不会误删其他 run 的回调，也不会泄漏死回调。
 func (l *quotaLedger) registerPreemptor(fn func() int) func() {
 	if l == nil || fn == nil {
 		return func() {}
 	}
 	l.mu.Lock()
-	idx := len(l.preemptors)
-	l.preemptors = append(l.preemptors, fn)
+	if l.preemptors == nil {
+		l.preemptors = make(map[int64]func() int)
+	}
+	l.preemptNext++
+	id := l.preemptNext
+	l.preemptors[id] = fn
 	l.mu.Unlock()
 	return func() {
 		l.mu.Lock()
-		for i, p := range l.preemptors {
-			_ = p
-			if i == idx {
-				l.preemptors = append(l.preemptors[:i], l.preemptors[i+1:]...)
-				break
-			}
-		}
+		delete(l.preemptors, id)
 		l.mu.Unlock()
 	}
 }
@@ -323,10 +326,51 @@ func (l *quotaLedger) registerPreemptor(fn func() int) func() {
 // reclaimForALocked 收集抢占回调快照（锁内），释放锁后由调用方执行。
 func (l *quotaLedger) snapshotPreemptors() []func() int {
 	l.mu.Lock()
-	out := make([]func() int, len(l.preemptors))
-	copy(out, l.preemptors)
+	out := make([]func() int, 0, len(l.preemptors))
+	for _, fn := range l.preemptors {
+		if fn != nil {
+			out = append(out, fn)
+		}
+	}
 	l.mu.Unlock()
 	return out
+}
+
+// preemptorCount 当前登记的回调数量（测试观测；锁内读取）。
+func (l *quotaLedger) preemptorCount() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.preemptors)
+}
+
+// waitRoomForA 在锁外等待 A 出现余票（或超时），用于 A 抢占 B 阶段 1 取消冗余竞速后
+// 给票短暂归还窗口（不持任何 run/账本锁）。
+func (l *quotaLedger) waitRoomForA(wait time.Duration) bool {
+	if l == nil {
+		return true
+	}
+	if wait <= 0 {
+		wait = defaultAPreemptWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if l.hasRoomFor(quotaKindA) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		ch := l.snapshotWaitCh()
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ch:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 }
 
 // acquireQuotaPreempt 为 A 级申请票：额度耗尽且 B 在飞时先回收 B 冗余竞速/暂停 B，
@@ -397,8 +441,12 @@ func (l *quotaLedger) requestPreemptForA() bool {
 	}
 	l.preemptions.Add(1)
 	l.waits.Add(1)
-	preemptors := make([]func() int, len(l.preemptors))
-	copy(preemptors, l.preemptors)
+	preemptors := make([]func() int, 0, len(l.preemptors))
+	for _, fn := range l.preemptors {
+		if fn != nil {
+			preemptors = append(preemptors, fn)
+		}
+	}
 	l.mu.Unlock()
 	go func() {
 		defer l.preemptFlag.Store(false)

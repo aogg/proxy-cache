@@ -2,16 +2,20 @@
 //
 // 规则（手工记录「多源分片并发竞速[竞速策略A]」）：
 //   - 分片内进度最新到达 5% 的保留后撤销其他进度慢的：实现为**先到达门槛者胜出**；
-//   - 门槛 = clamp(片长 × ratio, 64KB, 4MB)（ratio 默认 0.05，配置可调）；
+//   - 门槛 = clamp(片长 × ratio, 64KB, 4MB)（ratio 默认 0.05，配置可调）；每个分片的
+//     首块长度由 planShardBlocksWithRace 放大到至少该门槛，使一次竞速完整覆盖 5%
+//     （34MB 片真的竞速约 1.7MB，不会被 512KB 常规块截断）；
 //   - 参与方默认 2 路（主源 + 1 备源，可配 2~3）；每路占进程账本一张票（含落败路）；
-//   - 落败路立即 cancel + 关闭底层连接，只计 netRecv（run.noteRecv，已接限速器），
-//     不写块缓冲、不计 netEff；
-//   - 备源胜出前必须过跨源 64KB guard 对账（不一致判该源坏并换源）；
+//   - 红线条条保留：主路（含非胜者主源）同样做 HTML 判断、206+Content-Range 严格校验
+//     （仅胜者既有连接的不带 Range 200 流除外）与非胜者源跨源 64KB guard 对账；备源
+//     胜出前同样必须过 guard，不一致判源坏；guard 不可得时绝不默认信任非胜者源（该路
+//     失败/换源，可用胜者流兜底）；
+//   - 落败路立即 cancel + 关闭底层连接，只计 netRecv（readProbeFirst/run.noteRecv 已接
+//     全局限速），不写块缓冲、不计 netEff；
+//   - 胜出流（含备源胜出）在 run.mu 下登记 task.res，客户端断开/A 抢占/暂停时能被
+//     abortAll/pauseB 立即关闭，不留悬挂连接；结束时 detach；
 //   - 仅总开关开启（run.ab != nil）+ race-strategy-a-enabled 时生效；总开关关闭时旧
 //     chunkrace.go 的 raceFirstTask 路径保持不变。
-//
-// 每个分片的第一个块发起一次策略A竞速（relay: 首块竞速门槛覆盖片内 5% 前缀——门槛
-// 超过块长时按块长截断，后续块由工作窃取/尾竞速继续并行）；B 级同样支持。
 
 package proxy
 
@@ -19,9 +23,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// errABGuardUnavailable 严格引擎下非胜者源拿不到跨源 guard：不是源内容坏，但绝不能
+// 默认信任未对账字节，该路失败/换源（可用胜者流兜底）。
+var errABGuardUnavailable = errors.New("跨源 guard 不可用，拒绝未对账的非胜者源")
 
 // abRacePath 一条竞速路的状态。
 type abRacePath struct {
@@ -30,6 +40,7 @@ type abRacePath struct {
 	ticket   *quotaTicket
 	extra    bool // 是否备源（需要归还 src.active + ticket）
 	released atomic.Bool
+	cancel   context.CancelFunc
 }
 
 // pickABRaceBackupsLocked 挑选竞速备源（run.mu 下调用）：排除主源、已剔除、冷却中、
@@ -61,6 +72,42 @@ func (run *chunkDownloadRun) pickABRaceBackupsLocked(main *chunkSource, n int) [
 	return out
 }
 
+// checkABRaceResponse 校验一条竞速流的响应红线：
+//   - 所有路径都判 HTML 反爬/错误页；
+//   - 非胜者既有连接（!usedWinner）必须 206 + Content-Range 严格匹配；
+//   - 非胜者源（!src.isWinner）必须成功取得非空跨源 guard（不可得返回 guardUnavailable，
+//     不判源坏但拒绝该路）；guard 内容比对由调用方在读到前缀后执行。
+func (run *chunkDownloadRun) checkABRaceResponse(ctx context.Context, task *chunkTask, src *chunkSource,
+	st *chunkStream, usedWinner bool) (guard []byte, err error, kind chunkSourceFailure, sourceFault, guardUnavailable bool) {
+	if st == nil || st.res == nil {
+		return nil, errors.New("竞速流为空"), chunkSourceFailure{}, false, false
+	}
+	if htmlPageContentType(st.res.header.Get("Content-Type")) {
+		return nil, fmt.Errorf("竞速源返回 HTML 页（content-type=%s）", st.res.header.Get("Content-Type")),
+			chunkFailureHTML, true, false
+	}
+	if !usedWinner {
+		if verr := validateChunkRange(st.res.status, st.res.header, task.start, task.end, run.total); verr != nil {
+			if st.res.status == http.StatusOK {
+				return nil, verr, chunkFailureRangeUnsupported, true, false
+			}
+			return nil, verr, chunkFailureBadRange, true, false
+		}
+	}
+	if src != nil && !src.isWinner {
+		g, ok := run.taskGuardAtContext(ctx, task, task.start)
+		if !ok || len(g) == 0 {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr, chunkSourceFailure{}, false, false
+			}
+			return nil, fmt.Errorf("%w: 偏移 %d", errABGuardUnavailable, task.start),
+				chunkSourceFailure{}, false, true
+		}
+		guard = g
+	}
+	return guard, nil, chunkSourceFailure{}, false, false
+}
+
 // raceShardTask 尝试对任务所属分片执行竞速策略A。返回 true = 本任务已由竞速流程处理
 // （完成/重新排队/失败），调用方必须 return；false = 不适用（继续走普通 fetchTask）。
 func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource, useWinner bool) bool {
@@ -72,7 +119,7 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	if run.isPausedB() || run.isAborted() {
 		return false
 	}
-	// 只有分片首块发起一次竞速（后续块由普通调度/窃取/尾竞速处理）
+	// 只有分片首块发起一次竞速（首块长度已覆盖分片 5% 门槛；后续块由普通调度/窃取/尾竞速处理）
 	var sh *chunkShard
 	var shLen int64
 	run.mu.Lock()
@@ -123,13 +170,18 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		if st != nil && st.res != nil {
 			st.res.Close()
 		}
-		if p != nil && p.extra && p.released.CompareAndSwap(false, true) {
-			run.mu.Lock()
-			if p.src != nil && p.src.active > 0 {
-				p.src.active--
+		if p != nil {
+			if p.cancel != nil {
+				p.cancel()
 			}
-			run.mu.Unlock()
-			p.ticket.release()
+			if p.extra && p.released.CompareAndSwap(false, true) {
+				run.mu.Lock()
+				if p.src != nil && p.src.active > 0 {
+					p.src.active--
+				}
+				run.mu.Unlock()
+				p.ticket.release()
+			}
 		}
 	}
 	if len(paths) == 0 {
@@ -156,136 +208,305 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	}
 
 	// 竞速上下文：A 到达抢占 B 时由 preemptForA 取消（立即关闭备路/落败路）。
-	raceCtx, cancelRace := context.WithCancel(context.Background())
-	cancelID := run.registerABRaceCancel(func() { cancelRace() })
-	defer func() {
+	raceCtx, cancelRace := context.WithCancel(run.runContext())
+	// 跟踪竞速期间的所有流与备路 ctx：取消时立即关闭/取消（胜出流在选定后 untrack，
+	// 登记 task.res 由 abortAll/pauseB 统一关闭，绝不留悬挂连接）。
+	var trackMu sync.Mutex
+	var trackedStreams []*probeResult
+	var trackedPaths []*abRacePath
+	trackStream := func(res *probeResult) bool {
+		if res == nil {
+			return true
+		}
+		trackMu.Lock()
+		if raceCtx.Err() != nil {
+			trackMu.Unlock()
+			res.Close()
+			return false
+		}
+		trackedStreams = append(trackedStreams, res)
+		trackMu.Unlock()
+		return true
+	}
+	untrackStream := func(res *probeResult) {
+		if res == nil {
+			return
+		}
+		trackMu.Lock()
+		for i, x := range trackedStreams {
+			if x == res {
+				trackedStreams = append(trackedStreams[:i], trackedStreams[i+1:]...)
+				break
+			}
+		}
+		trackMu.Unlock()
+	}
+	trackPath := func(p *abRacePath) bool {
+		if p == nil {
+			return true
+		}
+		trackMu.Lock()
+		if raceCtx.Err() != nil {
+			trackMu.Unlock()
+			return false
+		}
+		trackedPaths = append(trackedPaths, p)
+		trackMu.Unlock()
+		return true
+	}
+	untrackPath := func(p *abRacePath) {
+		if p == nil {
+			return
+		}
+		trackMu.Lock()
+		for i, x := range trackedPaths {
+			if x == p {
+				trackedPaths = append(trackedPaths[:i], trackedPaths[i+1:]...)
+				break
+			}
+		}
+		trackMu.Unlock()
+	}
+	closeAllTracked := func() {
+		trackMu.Lock()
+		streams := append([]*probeResult(nil), trackedStreams...)
+		pathsCopy := append([]*abRacePath(nil), trackedPaths...)
+		trackedStreams = nil
+		trackedPaths = nil
+		trackMu.Unlock()
+		for _, st := range streams {
+			st.Close()
+		}
+		for _, p := range pathsCopy {
+			if p != nil && p.cancel != nil {
+				p.cancel()
+			}
+		}
+	}
+	cancelID := run.registerABRaceCancel(func() {
 		cancelRace()
+		closeAllTracked()
+	})
+	defer func() {
+		trackMu.Lock()
+		rest := append([]*probeResult(nil), trackedStreams...)
+		pRest := append([]*abRacePath(nil), trackedPaths...)
+		trackedStreams = nil
+		trackedPaths = nil
+		trackMu.Unlock()
+		cancelRace()
+		for _, st := range rest {
+			st.Close()
+		}
+		for _, p := range pRest {
+			if p != nil && p.cancel != nil {
+				p.cancel()
+			}
+		}
 		run.unregisterABRaceCancel(cancelID)
 	}()
 
 	// 主路流：首块允许接管胜者既有连接（快速出首字节，不额外建连）
-	mainStream, _, mainErr := run.openTaskStream(task, task.start, mainSrc, useWinner)
 	results := make(chan raceReadResult, len(paths)+1)
 	// 主路读取协程
 	run.abRaceWG.Add(1)
 	go func() {
 		defer run.abRaceWG.Done()
-		if mainErr != nil {
-			results <- raceReadResult{which: 0, err: mainErr}
+		st, usedWinner, err := run.openTaskStreamContext(raceCtx, task, task.start, mainSrc, useWinner)
+		if err != nil {
+			results <- raceReadResult{which: 0, err: err,
+				sourceFault: !isRaceCanceled(err, raceCtx) && !run.isPausedB() && !run.isAborted(),
+				kind:        chunkFailureConnect}
 			return
 		}
-		prefix, err := run.readRacePrefix(mainStream, threshold)
-		results <- raceReadResult{which: 0, prefix: prefix, stream: mainStream, err: err}
+		if !trackStream(st.res) {
+			results <- raceReadResult{which: 0, stream: st, err: errChunkAborted}
+			return
+		}
+		guard, verr, kind, fault, guardUnavail := run.checkABRaceResponse(raceCtx, task, mainSrc, st, usedWinner)
+		if verr != nil {
+			results <- raceReadResult{which: 0, stream: st, err: verr, kind: kind,
+				sourceFault: fault && !isRaceCanceled(verr, raceCtx), guardUnavailable: guardUnavail,
+				canceled: isRaceCanceled(verr, raceCtx)}
+			return
+		}
+		prefix, rerr := run.readRacePrefix(task, st, threshold)
+		if rerr != nil {
+			fault := !isRaceCanceled(rerr, raceCtx) && !run.isPausedB() && !run.isAborted()
+			results <- raceReadResult{which: 0, prefix: prefix, stream: st, err: rerr,
+				sourceFault: fault, kind: chunkFailureRead, canceled: !fault}
+			return
+		}
+		if guard != nil && !guardMatchesBytes(guard, prefix) {
+			results <- raceReadResult{which: 0, prefix: prefix, stream: st,
+				err: fmt.Errorf("%w: 主路非胜者源偏移 %d 起 %d 字节与胜者源不一致",
+					errChunkGuardMismatch, task.start, len(guard)),
+				kind: chunkFailureContent, sourceFault: true}
+			return
+		}
+		results <- raceReadResult{which: 0, prefix: prefix, stream: st}
 	}()
-	// 备路协程（顺序启动，每路独立源配置/严格 Range 校验/HTML 判据）
+	// 备路协程（顺序启动，每路独立源配置/严格 Range 校验/HTML 判据/跨源 guard 对账）
 	for i, p := range paths {
 		p.which = i + 1
 		path := p
-		backupCtx, cancelBackup := context.WithCancel(raceCtx)
+		pathCtx, cancelPath := context.WithCancel(run.runContext())
+		path.cancel = cancelPath
+		if !trackPath(path) {
+			cancelPath()
+			results <- raceReadResult{which: path.which, err: errChunkAborted, canceled: true}
+			continue
+		}
 		run.abRaceWG.Add(1)
-		go func(which int, streamResCh chan raceReadResult) {
+		go func(which int, streamResCh chan raceReadResult, path *abRacePath, ctx context.Context) {
 			defer run.abRaceWG.Done()
-			defer cancelBackup()
-			st, err := run.openRaceStream(backupCtx, task, path.src)
+			st, err := run.openRaceStream(ctx, task, path.src)
 			if err != nil {
-				results <- raceReadResult{which: which, err: err}
+				results <- raceReadResult{which: which, err: err,
+					sourceFault: !isRaceCanceled(err, ctx) && !run.isPausedB() && !run.isAborted(),
+					kind:        chunkFailureConnect}
 				return
 			}
-			if verr := validateChunkRange(st.res.status, st.res.header, task.start, task.end, run.total); verr != nil {
-				st.res.Close()
-				results <- raceReadResult{which: which, err: verr}
+			if !trackStream(st.res) {
+				results <- raceReadResult{which: which, stream: st, err: errChunkAborted, canceled: true}
 				return
 			}
-			if htmlPageContentType(st.res.header.Get("Content-Type")) {
-				st.res.Close()
-				results <- raceReadResult{which: which, err: fmt.Errorf("竞速备源返回 HTML 页")}
+			guard, verr, kind, fault, guardUnavail := run.checkABRaceResponse(ctx, task, path.src, st, false)
+			if verr != nil {
+				results <- raceReadResult{which: which, stream: st, err: verr, kind: kind,
+					sourceFault: fault && !isRaceCanceled(verr, ctx), guardUnavailable: guardUnavail,
+					canceled: isRaceCanceled(verr, ctx)}
 				return
 			}
-			prefix, rerr := run.readRacePrefix(st, threshold)
-			results <- raceReadResult{which: which, prefix: prefix, stream: st, err: rerr}
-		}(path.which, results)
+			prefix, rerr := run.readRacePrefix(task, st, threshold)
+			if rerr != nil {
+				fault := !isRaceCanceled(rerr, ctx) && !run.isPausedB() && !run.isAborted()
+				results <- raceReadResult{which: which, prefix: prefix, stream: st, err: rerr,
+					sourceFault: fault, kind: chunkFailureRead, canceled: !fault}
+				return
+			}
+			if guard != nil && !guardMatchesBytes(guard, prefix) {
+				results <- raceReadResult{which: which, prefix: prefix, stream: st,
+					err: fmt.Errorf("%w: 备源偏移 %d 起 %d 字节与胜者源不一致",
+						errChunkGuardMismatch, task.start, len(guard)),
+					kind: chunkFailureContent, sourceFault: true}
+				return
+			}
+			results <- raceReadResult{which: which, prefix: prefix, stream: st}
+		}(path.which, results, path, pathCtx)
 	}
 
-	// 等待第一路达到门槛；备源失败只剔除该备源（主源继续），绝不整体回退。
+	// 等待第一路达到门槛；主/备源失败按红线剔除，绝不整体回退未对账字节。
 	totalPaths := len(paths) + 1
 	remaining := totalPaths
 	var winner *raceReadResult
 	var winnerPath *abRacePath
 	var winnerStream *chunkStream
+	var winnerCancel context.CancelFunc
 	loserBytes := int64(0)
+	var mainFailErr error
+	var mainFailKind chunkSourceFailure
+	mainFailFault := false
+	canceledEarly := false
 	for remaining > 0 {
 		r := <-results
 		remaining--
 		if r.err == nil && int64(len(r.prefix)) >= threshold {
-			// 备源胜出必须过 64KB guard 对账
-			if r.which > 0 {
-				guard, guardOK := run.taskGuardAt(task, task.start)
-				if guardOK && len(guard) > 0 && !run.guardMatchesAt(task, task.start, r.prefix) {
-					run.markSourceBad(paths[r.which-1].src, chunkFailureContent, errChunkGuardMismatch)
-					loserBytes += int64(len(r.prefix))
-					releasePath(paths[r.which-1], r.stream)
-					continue
-				}
-			}
 			winner = &r
 			winnerStream = r.stream
 			if r.which > 0 {
 				winnerPath = paths[r.which-1]
+				// 胜出备路不再属于“冗余竞速”：untrack 其流与 ctx，取消落败路时不得误杀。
+				if winnerStream != nil && winnerStream.res != nil {
+					untrackStream(winnerStream.res)
+				}
+				untrackPath(winnerPath)
+				winnerCancel = winnerPath.cancel
+			} else if winnerStream != nil && winnerStream.res != nil {
+				untrackStream(winnerStream.res)
 			}
 			break
 		}
-		if r.err != nil {
+		if len(r.prefix) > 0 {
 			loserBytes += int64(len(r.prefix))
-			if r.which > 0 {
-				// 备源失败只剔除该备源（主源继续）；立即关闭流并归还票/active（幂等）
-				run.markSourceBad(paths[r.which-1].src, chunkFailureRaceBackup, r.err)
-				releasePath(paths[r.which-1], r.stream)
-			} else if r.stream != nil && r.stream.res != nil {
-				// 主源失败：关闭主源流，避免泄漏
+		}
+		if r.which > 0 {
+			p := paths[r.which-1]
+			if r.err != nil && r.sourceFault && !r.canceled && !isRaceCanceled(r.err, raceCtx) {
+				run.markSourceBad(p.src, r.kind, r.err)
+			}
+			if r.stream != nil && r.stream.res != nil {
+				untrackStream(r.stream.res)
+			}
+			untrackPath(p)
+			releasePath(p, r.stream)
+		} else {
+			if r.err != nil {
+				mainFailErr = r.err
+				mainFailKind = r.kind
+				mainFailFault = r.sourceFault && !r.canceled && !isRaceCanceled(r.err, raceCtx)
+				if mainFailFault && r.kind.immediate {
+					run.markSourceBad(mainSrc, r.kind, r.err)
+				}
+			}
+			if r.stream != nil && r.stream.res != nil {
 				run.detachTaskRes(task, r.stream.res)
+				untrackStream(r.stream.res)
 				r.stream.res.Close()
 			}
-			continue
 		}
-		// 未达门槛即结束（提前 EOF/读出错以外）：丢弃该路并释放备源资源
-		loserBytes += int64(len(r.prefix))
-		if r.which > 0 {
-			releasePath(paths[r.which-1], r.stream)
-		} else if r.stream != nil && r.stream.res != nil {
-			run.detachTaskRes(task, r.stream.res)
-			r.stream.res.Close()
+		if raceCtx.Err() != nil || run.isPausedB() || run.isAborted() || run.isStoppedForA() {
+			canceledEarly = true
+			break
 		}
+	}
+	if winner != nil {
+		winnerStream = winner.stream
 	}
 	// 取消其余竞速路并异步 drain（关闭流 + 释放备源票/active；落败字节已计入 netRecv）
 	cancelRace()
+	closeAllTracked()
 	winnerWhich := -1
 	if winner != nil {
 		winnerWhich = winner.which
 	}
-	run.abRaceWG.Add(1)
-	go func(rem int, winnerWhich int, winnerStream *chunkStream) {
-		defer run.abRaceWG.Done()
-		for rem > 0 {
-			r := <-results
-			rem--
-			if r.which > 0 && winnerWhich != r.which {
-				releasePath(paths[r.which-1], r.stream)
-				continue
-			}
-			if r.which == 0 && r.stream != nil && r.stream != winnerStream {
-				if r.stream.res != nil {
-					r.stream.res.Close()
+	if remaining > 0 || canceledEarly {
+		run.abRaceWG.Add(1)
+		go func(rem int, winnerWhich int, winnerStream *chunkStream, task *chunkTask) {
+			defer run.abRaceWG.Done()
+			for rem > 0 {
+				r := <-results
+				rem--
+				if len(r.prefix) > 0 {
+					run.mu.Lock()
+					ab.raceLoserBytes += int64(len(r.prefix))
+					run.mu.Unlock()
+				}
+				if r.which > 0 {
+					p := paths[r.which-1]
+					if winnerWhich != r.which {
+						if r.err != nil && r.sourceFault && !r.canceled {
+							run.markSourceBad(p.src, r.kind, r.err)
+						}
+						releasePath(p, r.stream)
+					}
+					continue
+				}
+				if r.err != nil && r.sourceFault && r.kind.immediate && !r.canceled {
+					run.markSourceBad(mainSrc, r.kind, r.err)
+				}
+				if r.stream != nil && r.stream != winnerStream {
+					if r.stream.res != nil {
+						run.detachTaskRes(task, r.stream.res)
+						r.stream.res.Close()
+					}
 				}
 			}
-		}
-	}(remaining, winnerWhich, winnerStream)
+		}(remaining, winnerWhich, winnerStream, task)
+	}
 
 	if winner == nil {
-		// 全部竞速路失败：关闭主路，归还备源票；主源错误按普通失败/重排处理。
-		if mainStream != nil {
-			run.detachTaskRes(task, mainStream.res)
-			mainStream.res.Close()
-		}
+		// 全部竞速路失败/被抢占取消：归还备源票；主路/备路错误按红线处理，暂停/终止只重新排队。
 		for _, p := range paths {
 			if p != winnerPath {
 				releasePath(p, nil)
@@ -294,9 +515,16 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		run.mu.Lock()
 		sh.raced = false
 		run.mu.Unlock()
-		if mainErr != nil {
-			if run.handleSourceTaskFailure(task, mainSrc, mainErr, chunkFailureConnect) {
-				return true
+		if canceledEarly || run.isPausedB() || run.isAborted() || run.isStoppedForA() ||
+			raceCtx.Err() != nil && mainFailErr == nil {
+			run.requeueTask(task)
+			return true
+		}
+		if mainFailErr != nil {
+			if mainFailFault {
+				if run.handleSourceTaskFailure(task, mainSrc, mainFailErr, mainFailKind) {
+					return true
+				}
 			}
 		}
 		run.requeueTask(task)
@@ -312,20 +540,23 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	chosenStream := winnerStream
 	if winner.which > 0 {
 		chosenSrc = winnerPath.src
-		// 关闭主源连接（若已打开）
-		if mainStream != nil && mainStream.res != nil {
-			run.detachTaskRes(task, mainStream.res)
-			mainStream.res.Close()
+		// 备源胜出：胜出流必须在 run.mu 下登记到 task.res，abortAll/pauseB/客户端断开才能
+		// 关闭这条连接（否则悬挂）；登记在 appendBlock/readTask 之前完成。主源/其它落败流
+		// 已由 closeAllTracked 关闭，旧的 task.res 指针随后被覆盖为胜出备源流。
+		if chosenStream != nil && chosenStream.res != nil {
+			run.mu.Lock()
+			if run.aborted || task.abandoned {
+				run.mu.Unlock()
+				chosenStream.res.Close()
+				if winnerCancel != nil {
+					winnerCancel()
+				}
+				releasePath(winnerPath, nil)
+				return true
+			}
+			task.res = chosenStream.res
+			run.mu.Unlock()
 		}
-		// 主路 winnerStream 不算（上面已关闭）
-	} else if mainStream != nil && mainStream.res != nil {
-		// 主源胜出：任务连接保持登记（后续 readTask/finish 关闭）
-		run.mu.Lock()
-		task.res = mainStream.res
-		run.mu.Unlock()
-	}
-	if chosenStream == nil {
-		chosenStream = mainStream
 	}
 	run.s.log.Info("竞速策略A保留先到的一路（落败路立即取消，重复流量只计 netRecv 并受全局限速）",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
@@ -337,6 +568,19 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 			"candidate", truncate(chosenSrc.cand.url, 300))...)
 
 	// 胜者前缀写入块缓冲（按绝对偏移）；后续从当前偏移续拉同一块
+	if run.isPausedB() || run.isStoppedForA() || run.isAborted() {
+		if chosenStream != nil && chosenStream.res != nil {
+			run.detachTaskRes(task, chosenStream.res)
+			chosenStream.res.Close()
+		}
+		if winnerPath != nil {
+			releasePath(winnerPath, nil)
+		} else if winnerCancel != nil {
+			winnerCancel()
+		}
+		run.requeueTask(task)
+		return true
+	}
 	if err := run.appendBlock(task, winner.prefix); err != nil {
 		if chosenStream != nil && chosenStream.res != nil {
 			run.detachTaskRes(task, chosenStream.res)
@@ -344,6 +588,9 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		}
 		if winnerPath != nil {
 			releasePath(winnerPath, nil)
+		}
+		if winnerCancel != nil {
+			winnerCancel()
 		}
 		if errors.Is(err, errChunkAborted) || errors.Is(err, errChunkAbandoned) {
 			return true
@@ -359,6 +606,8 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		}
 		if winnerPath != nil {
 			releasePath(winnerPath, nil)
+		} else if winnerCancel != nil {
+			winnerCancel()
 		}
 	}
 	if run.taskReceived(task) >= run.taskLength(task) {
@@ -384,6 +633,11 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 		run.requeueTask(task)
 		return true
 	}
+	if errors.Is(readErr, errRateLimitCanceled) || errors.Is(readErr, context.Canceled) ||
+		errors.Is(readErr, context.DeadlineExceeded) {
+		run.requeueTask(task)
+		return true
+	}
 	if errors.Is(readErr, errChunkYield) || errors.Is(readErr, errChunkSourcePruned) {
 		run.requeueTask(task)
 		return true
@@ -402,4 +656,17 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	}
 	run.requeueTask(task)
 	return true
+}
+
+// isRaceCanceled 判断竞速路径错误是否来自取消/暂停（绝不当源失败）。
+func isRaceCanceled(err error, ctx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errRateLimitCanceled) || errors.Is(err, errChunkPaused) ||
+		errors.Is(err, errChunkAborted) || errors.Is(err, errChunkAbandoned)
 }
