@@ -260,7 +260,7 @@ func (m *levelManager) broadcastLocked() {
 //     回调并等待其结束信号/归属释放；旧 B 绝不 finalize/写缓存），promoted=true；
 //   - 其他（同级别不同 run / A→B）：拒绝。
 func (m *levelManager) claimOwner(key string, level chunkLevel, runID int64) (ok bool, promoted bool) {
-	ok, promoted, _ = m.claimOwnerWithHooks(key, level, runID, false, nil, nil)
+	ok, promoted, _, _ = m.claimOwnerWithHooksGen(key, level, runID, false, nil, nil)
 	return ok, promoted
 }
 
@@ -272,8 +272,16 @@ func (m *levelManager) claimOwner(key string, level chunkLevel, runID int64) (ok
 //   - 新请求自己的 hooks 与归属写入同一临界区，A 接管/搭车提升都能看到回调。
 func (m *levelManager) claimOwnerWithHooks(key string, level chunkLevel, runID int64,
 	requireGate bool, promote func() bool, stop func()) (ok bool, promoted bool, gateClosed bool) {
+	ok, promoted, gateClosed, _ = m.claimOwnerWithHooksGen(key, level, runID, requireGate, promote, stop)
+	return ok, promoted, gateClosed
+}
+
+// claimOwnerWithHooksGen 同 claimOwnerWithHooks，额外返回本次归属生效时的代数 gen
+// （供预取预占凭据记录并校验归属未被替换/提升）。
+func (m *levelManager) claimOwnerWithHooksGen(key string, level chunkLevel, runID int64,
+	requireGate bool, promote func() bool, stop func()) (ok bool, promoted bool, gateClosed bool, gen int64) {
 	if key == "" || level == levelNone {
-		return true, false, false
+		return true, false, false, 0
 	}
 	var stopOld func()
 	var done chan struct{}
@@ -281,7 +289,7 @@ func (m *levelManager) claimOwnerWithHooks(key string, level chunkLevel, runID i
 	now := m.now()
 	if requireGate && !m.gate.open {
 		m.mu.Unlock()
-		return false, false, true
+		return false, false, true, 0
 	}
 	if cur := m.owners[key]; cur != nil {
 		if cur.runID == runID {
@@ -289,17 +297,19 @@ func (m *levelManager) claimOwnerWithHooks(key string, level chunkLevel, runID i
 				cur.level = levelA
 				cur.gen++
 				cur.updatedAt = now
+				gen = cur.gen
 				m.installOwnerHooksLocked(runID, promote, stop)
 				m.mu.Unlock()
-				return true, true, false
+				return true, true, false, gen
 			}
+			gen = cur.gen
 			m.installOwnerHooksLocked(runID, promote, stop)
 			m.mu.Unlock()
-			return true, false, false
+			return true, false, false, gen
 		}
 		if cur.level == levelA && level == levelB {
 			m.mu.Unlock()
-			return false, false, false
+			return false, false, false, 0
 		}
 		if cur.level == levelB && level == levelA {
 			oldRunID := cur.runID
@@ -309,6 +319,7 @@ func (m *levelManager) claimOwnerWithHooks(key string, level chunkLevel, runID i
 			cur.runID = runID
 			cur.gen++
 			cur.updatedAt = now
+			gen = cur.gen
 			m.installOwnerHooksLocked(runID, promote, stop)
 			m.mu.Unlock()
 			if stopOld != nil {
@@ -321,15 +332,15 @@ func (m *levelManager) claimOwnerWithHooks(key string, level chunkLevel, runID i
 				// 收尾不会无限阻塞。
 				<-done
 			}
-			return true, true, false
+			return true, true, false, gen
 		}
 		m.mu.Unlock()
-		return false, false, false
+		return false, false, false, 0
 	}
 	m.owners[key] = &levelOwner{key: key, level: level, runID: runID, gen: 1, updatedAt: now}
 	m.installOwnerHooksLocked(runID, promote, stop)
 	m.mu.Unlock()
-	return true, false, false
+	return true, false, false, 1
 }
 
 // attachBOwnerHooks 预占 B 归属后，在 levelManager 同一临界区内校验 owner 绑定

@@ -67,15 +67,26 @@ func (s *Server) runPrefetchBlobChunkEngine(ctx context.Context, req *http.Reque
 	// 把预取 blob 的独立任务 ctx（含超时/取消）作为 run 父上下文：与 manifest 请求断开
 	// 解耦，但超时能取消读/限速等待并释放票与归属。
 	run.setRunBaseContext(ctx)
-	if bOwner != nil && chunkLevelMgr.ownerLevel(key) == levelA {
-		// 预取预占已被客户端搭车提升为 A：直接以 A 身份启动并复用归属/数据面。
-		run.setAPreclaim(bOwner)
-	} else {
-		run.setABLevel(levelB, key)
-		if bOwner != nil {
+	if bOwner != nil {
+		// 校验预占归属仍属于本凭据：owner 缺失或被另一 A 抢走（runID 变化）→ 返回
+		// errABOwnerConflict 按正常让路跳过（不登记 activeA、不拉流、不占 A 票、不写缓存）。
+		o := chunkLevelMgr.ownerOf(key)
+		if o == nil || o.runID != bOwner.runID {
+			return true, errABOwnerConflict
+		}
+		switch o.level {
+		case levelA:
+			// 预取预占已被客户端搭车提升为 A：直接以 A 身份启动并复用归属/数据面。
+			run.setAPreclaim(bOwner)
+		case levelB:
+			run.setABLevel(levelB, key)
 			// 复用预取发包前已完成的门禁/归属预占，引擎内不再等第二次门禁/重复 claim。
 			run.setBPreclaim(bOwner)
+		default:
+			return true, errABOwnerConflict
 		}
+	} else {
+		run.setABLevel(levelB, key)
 	}
 	// B 的竞速策略A必须同时尊重 multi-source-shard 子开关（关闭多源分片时不启用竞速）。
 	run.ab.raceEnabled = eff.ChunkedDownloadRaceStrategyAEnabled && eff.ChunkedDownloadMultiSourceShard

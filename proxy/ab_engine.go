@@ -31,38 +31,256 @@ var errABGateClosed = errors.New("B级门禁已关闭（正常让路跳过）")
 var errChunkPaused = errors.New("B级已暂停（A级抢占让路，可续拉）")
 
 // prefetchBOwner 预取路径在发任何网络请求前预占的 B 归属凭据：
-// claim 时已 claim owner + activeB 计数；交给引擎后由 abBeginMerge 复用，绝不再等第二次
-// 门禁/重复 claim；提升为 A 时只停止 activeB 计数但保留归属；结束时幂等释放。
+// claim 时已 claim owner + activeB 计数，并在同一临界区绑定 promote/stop/done hooks
+// （hook 闭包指向本对象，覆盖引擎路径与单流路径，消除「无 hooks 的 B 写者」窗口）；
+// 提升为 A 时停止 activeB、登记/复用 activeA 并记在本对象上；release 幂等释放归属、
+// hooks 与 activeA（含 finalize 窗口/错误路径遗留），绝不泄漏 activeA。
 type prefetchBOwner struct {
 	mu       sync.Mutex
 	key      string
 	runID    int64
+	gen      int64
 	bActive  bool
 	released bool
+	// stoppedForA 已被 A 接管停止（单流读取需尽快中止并返回正常让路）。
+	stoppedForA bool
+	// aRunID 本凭据登记/复用的 activeA 表项 id（release 时幂等 removeARun）。
+	aRunID int64
+	// run 引擎路径绑定到本凭据的 run（单流期间为 nil，提升走惰性单流路径）。
+	run *chunkDownloadRun
+	// streamCancel 单流读取的取消函数（A 接管时由 stopForA 取消读/关闭连接）。
+	streamCancel context.CancelFunc
 }
 
-// claimBOwner 在发起任何上游请求前 claim B 归属（失败返回 errABOwnerConflict）。
+// claimBOwner 在发起任何上游请求前 claim B 归属（失败返回 errABOwnerConflict）；
+// hooks 由 owner 自身惰性委托（claim 即绑定，单流阶段同样具备 promote/stop 能力）。
 func claimBOwner(key string) (*prefetchBOwner, error) {
-	return claimBOwnerWithHooks(key, false, nil, nil)
+	return claimBOwnerForRun(key, false, nil)
 }
 
-// claimBOwnerWithHooks 在同一 levelManager 临界区完成 B 归属 claim、门禁检查与
+// claimBOwnerForRun 在同一 levelManager 临界区完成 B 归属 claim、门禁检查与
 // promote/stop/done hooks 注册，并登记 activeB 计数；消除 claim 与 hook 注册之间的
-// 双写/漏提升窗口（requireGate=true 时门禁关闭返回 errABGateClosed）。
-func claimBOwnerWithHooks(key string, requireGate bool, promote func() bool, stop func()) (*prefetchBOwner, error) {
+// 双写/漏提升窗口（requireGate=true 时门禁关闭返回 errABGateClosed）。run 非空时直接
+// 绑定引擎 run，promote/stop 委托到 run 的数据面升级/停止。
+func claimBOwnerForRun(key string, requireGate bool, run *chunkDownloadRun) (*prefetchBOwner, error) {
 	if key == "" {
 		return nil, nil
 	}
 	runID := chunkLevelMgr.allocRunID()
-	ok, _, gateClosed := chunkLevelMgr.claimOwnerWithHooks(key, levelB, runID, requireGate, promote, stop)
+	owner := &prefetchBOwner{key: key, runID: runID, bActive: true, run: run}
+	ok, _, gateClosed, gen := chunkLevelMgr.claimOwnerWithHooksGen(key, levelB, runID, requireGate, owner.promoteOwner, owner.stopForA)
 	if !ok {
 		if gateClosed {
 			return nil, errABGateClosed
 		}
 		return nil, errABOwnerConflict
 	}
+	owner.initGen(gen)
 	chunkLevelMgr.startBRun(key)
-	return &prefetchBOwner{key: key, runID: runID, bActive: true}, nil
+	return owner, nil
+}
+
+// initGen 记录 claim 时的归属代数（只增不减，避免与并发提升的 sync 互相覆盖）。
+func (c *prefetchBOwner) initGen(gen int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.gen < gen {
+		c.gen = gen
+	}
+	c.mu.Unlock()
+}
+
+// currentGen 读取本凭据记录的归属代数。
+func (c *prefetchBOwner) currentGen() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
+// syncGenFromOwner 从 levelManager 同步当前归属代数（promoteToA 递增 gen 后由 hook 调用）。
+func (c *prefetchBOwner) syncGenFromOwner() {
+	if c == nil {
+		return
+	}
+	o := chunkLevelMgr.ownerOf(c.key)
+	if o == nil || o.runID != c.runID {
+		return
+	}
+	c.mu.Lock()
+	if c.gen < o.gen {
+		c.gen = o.gen
+	}
+	c.mu.Unlock()
+}
+
+// bindRun 把引擎 run 绑定到本凭据（在 setBPreclaim/setAPreclaim 时调用）。
+func (c *prefetchBOwner) bindRun(run *chunkDownloadRun) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.released {
+		return false
+	}
+	c.run = run
+	return true
+}
+
+// bindStreamCancel 绑定单流读取的取消函数（A 接管时 stopForA 调用它中止旧 B）；
+// 已停止/已释放时立即取消新绑定的流，避免停止后继续拉流。
+func (c *prefetchBOwner) bindStreamCancel(cancel context.CancelFunc) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.released || c.stoppedForA {
+		c.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	c.streamCancel = cancel
+	c.mu.Unlock()
+}
+
+// lostOrStopped 单流读取期间检测归属丢失/被 A 接管（返回 true 应中止旧 B）。
+func (c *prefetchBOwner) lostOrStopped() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	stopped := c.stoppedForA || c.released
+	key, runID := c.key, c.runID
+	c.mu.Unlock()
+	if stopped {
+		return true
+	}
+	o := chunkLevelMgr.ownerOf(key)
+	return o == nil || o.runID != runID
+}
+
+// isStoppedForA 本凭据是否已被 A 接管停止。
+func (c *prefetchBOwner) isStoppedForA() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stoppedForA
+}
+
+// ensureARun 幂等为本凭据登记 activeA（搭车提升/预取预占提升共用）：已登记直接复用，
+// 被停止/已释放返回 0；登记成功记录在 owner 上供 release 幂等清理。返回值第二个表示
+// 是否为本次新建登记。
+func (c *prefetchBOwner) ensureARun(shardCount int) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.released || c.stoppedForA {
+		return 0, false
+	}
+	if c.aRunID != 0 {
+		return c.aRunID, false
+	}
+	if shardCount < 1 {
+		shardCount = 1
+	}
+	id := chunkLevelMgr.registerARunNoFirst(c.key, shardCount)
+	if id == 0 {
+		return 0, false
+	}
+	c.aRunID = id
+	return id, true
+}
+
+// forgetARun 清除本凭据对某 activeA 表项的追踪（run 释放路径已 removeARun 时调用）。
+func (c *prefetchBOwner) forgetARun(id int64) {
+	if c == nil || id == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.aRunID == id {
+		c.aRunID = 0
+	}
+	c.mu.Unlock()
+}
+
+// promoteOwner levelManager 的 promote hook：有引擎 run 时委托真实数据面升级，
+// 单流期间（run 尚未创建/未接管）走惰性提升（停 activeB、登记 activeA 供 release 清理）。
+func (c *prefetchBOwner) promoteOwner() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	if c.released || c.stoppedForA {
+		c.mu.Unlock()
+		return false
+	}
+	run := c.run
+	c.mu.Unlock()
+	var ok bool
+	if run != nil {
+		ok = run.promoteBToA()
+	} else {
+		ok = c.promoteSingleStream()
+	}
+	c.syncGenFromOwner()
+	return ok
+}
+
+// promoteSingleStream 单流阶段的惰性 B→A 提升：停止 activeB 计数并登记 activeA
+// （不消耗首个真实 A 的首片资格；由 bOwner.release 幂等清理）。
+func (c *prefetchBOwner) promoteSingleStream() bool {
+	c.mu.Lock()
+	if c.released || c.stoppedForA {
+		c.mu.Unlock()
+		return false
+	}
+	if c.run != nil {
+		run := c.run
+		c.mu.Unlock()
+		return run.promoteBToA()
+	}
+	if c.aRunID != 0 {
+		c.mu.Unlock()
+		return false
+	}
+	c.mu.Unlock()
+	c.stopB()
+	_, registered := c.ensureARun(1)
+	return registered
+}
+
+// stopForA levelManager 的 stop hook：A 接管旧 B 时设置停止标记、停止引擎 run 并取消
+// 单流读取（立刻关闭上游连接，绝不白耗带宽/双写）。
+func (c *prefetchBOwner) stopForA() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.released || c.stoppedForA {
+		c.mu.Unlock()
+		return
+	}
+	c.stoppedForA = true
+	run := c.run
+	cancelStream := c.streamCancel
+	c.mu.Unlock()
+	if run != nil {
+		run.stopBForA()
+	}
+	if cancelStream != nil {
+		cancelStream()
+	}
 }
 
 // stopB 停止 activeB 统计（搭车提升为 A 时调用；owner 保留给同一 run 继续持有）。
@@ -81,7 +299,8 @@ func (c *prefetchBOwner) stopB() {
 	chunkLevelMgr.finishBRun(key)
 }
 
-// release 幂等释放归属与 activeB 统计（旧 B 被 A 接管/引擎退出/预检失败均走这里）。
+// release 幂等释放归属、hooks、activeB 与 activeA（旧 B 被 A 接管/引擎退出/预检失败/
+// finalize 窗口/abBeginMerge 报错路径均走这里；多次或已删的 activeA 清理幂等）。
 func (c *prefetchBOwner) release() {
 	if c == nil {
 		return
@@ -94,13 +313,34 @@ func (c *prefetchBOwner) release() {
 	c.released = true
 	wasActive := c.bActive
 	c.bActive = false
-	key, runID := c.key, c.runID
+	key, runID, aRunID := c.key, c.runID, c.aRunID
+	run := c.run
+	c.aRunID = 0
+	c.run = nil
+	c.streamCancel = nil
 	c.mu.Unlock()
 	if wasActive {
 		chunkLevelMgr.finishBRun(key)
 	}
+	// 收口可能由 run 释放路径单独登记的 activeA（幂等去重）。
+	ids := make([]int64, 0, 2)
+	if aRunID != 0 {
+		ids = append(ids, aRunID)
+	}
+	if run != nil && run.ab != nil {
+		run.mu.Lock()
+		rid := run.ab.aRunID
+		run.ab.aRunID = 0
+		run.mu.Unlock()
+		if rid != 0 && rid != aRunID {
+			ids = append(ids, rid)
+		}
+	}
 	chunkLevelMgr.releaseOwner(key, runID)
 	chunkLevelMgr.unregisterOwnerHooks(runID)
+	for _, id := range ids {
+		chunkLevelMgr.removeARun(id)
+	}
 }
 
 // abKeyOrDefault 返回当前 run 的 blob 缓存键：优先显式设置（prefetch 传入），否则复用
@@ -154,6 +394,7 @@ func (run *chunkDownloadRun) setBPreclaim(owner *prefetchBOwner) {
 	if run == nil || run.ab == nil || owner == nil {
 		return
 	}
+	owner.bindRun(run)
 	run.mu.Lock()
 	run.ab.bOwner = owner
 	run.ab.ownerRunID = owner.runID
@@ -169,6 +410,7 @@ func (run *chunkDownloadRun) setAPreclaim(owner *prefetchBOwner) {
 	if run == nil || run.ab == nil || owner == nil {
 		return
 	}
+	owner.bindRun(run)
 	run.mu.Lock()
 	run.ab.bOwner = owner
 	run.ab.ownerRunID = owner.runID
@@ -262,15 +504,21 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 	preOwner := ab.bOwner
 	run.mu.Unlock()
 
-	// 预取预占后、引擎启动前若被客户端搭车提升为 A：owner.level 已是 A（或 owner 已被
-	// A 接管为其它 runID），按已提升/让路处理。
+	// 预取预占后、引擎启动前若被客户端搭车提升为 A：owner 必须仍属于本凭据且
+	// runID/gen 匹配；被其它 A 抢走/已释放/代际变化立即按正常让路跳过。
 	if preOwner != nil {
-		if o := chunkLevelMgr.ownerOf(key); o != nil && o.runID == preOwner.runID && o.level == levelA {
+		o := chunkLevelMgr.ownerOf(key)
+		if o == nil || o.runID != preOwner.runID || o.gen != preOwner.currentGen() {
+			return func() {}, errABOwnerConflict
+		}
+		if o.level == levelA {
 			level = levelA
 			run.mu.Lock()
 			ab.level = levelA
 			run.quotaKind = quotaKindA
 			run.mu.Unlock()
+		} else if o.level != levelB {
+			return func() {}, errABOwnerConflict
 		}
 	}
 
@@ -284,9 +532,18 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 		var isFirst bool
 		var ok bool
 		if preOwner != nil {
-			// 已由搭车提升：owner.runID 保留为当前 run；只登记 activeA 并停止 activeB 计数。
-			// 提升 A 不走首片快速路径，也不得消耗「首个真正客户端 A」的资格。
-			runID = chunkLevelMgr.registerARunNoFirst(key, shardCount)
+			// 已由搭车提升：必须校验归属仍属于本凭据且 runID/gen/level 一致（owner 被
+			// 其它 A 抢走时按正常让路跳过，不登记 activeA/不拉流）；复用/登记 activeA
+			// 并停止 activeB 计数。提升 A 不走首片快速路径，也不消耗首个真实 A 资格。
+			o := chunkLevelMgr.ownerOf(key)
+			if o == nil || o.runID != preOwner.runID || o.gen != preOwner.currentGen() || o.level != levelA {
+				return func() {}, errABOwnerConflict
+			}
+			aID, _ := preOwner.ensureARun(shardCount)
+			if aID == 0 {
+				return func() {}, errABOwnerConflict
+			}
+			runID = aID
 			isFirst = false
 			ok = true
 			preOwner.stopB()
@@ -359,16 +616,18 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 			run.mu.Lock()
 			ownerRunID := ab.ownerRunID
 			aRunID := ab.aRunID
+			owner := ab.bOwner
+			pre := preOwner != nil || ab.bOwner != nil
 			run.mu.Unlock()
-			if preOwner != nil {
-				// 预占归属由 prefetchOneBlob 外层在 prefetchBlobStreaming（含 finalize）
-				// 结束后释放；这里只注销本 run 的 activeA，绝不提前释放归属/activeB。
-			} else {
+			if !pre {
 				chunkLevelMgr.releaseOwner(key, ownerRunID)
 				chunkLevelMgr.unregisterOwnerHooks(ownerRunID)
 			}
 			if aRunID != 0 {
 				chunkLevelMgr.removeARun(aRunID)
+				if owner != nil {
+					owner.forgetARun(aRunID)
+				}
 			}
 		}, nil
 	}
@@ -377,14 +636,13 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 		if !run.eff.ChunkedDownloadABScheduling {
 			return func() {}, nil
 		}
-		promoteFn := func() bool { return run.promoteBToA() }
-		stopFn := func() { run.stopBForA() }
 		var owner *prefetchBOwner
 		internal := false
 		if preOwner != nil {
-			// 预取发包前已 claim：在 levelManager 同一临界区完成 owner 绑定校验+hook 注册。
+			// 预取发包前已 claim：hooks 在 claim 时已原子绑定到 owner 自身（惰性委托
+			// run/单流），这里只做归属绑定校验与门禁复核（不覆盖已有 hooks）。
 			owner = preOwner
-			ok, promoted, gateClosed, gen := chunkLevelMgr.attachBOwnerHooks(key, owner.runID, promoteFn, stopFn)
+			ok, promoted, gateClosed, gen := chunkLevelMgr.attachBOwnerHooks(key, owner.runID, nil, nil)
 			if !ok {
 				return func() {}, errABOwnerConflict
 			}
@@ -397,14 +655,17 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 				return func() {}, errABOwnerConflict
 			}
 			if promoted || o.level == levelA {
-				// 提升发生在 hook 注册前/窗口内：补做数据面升级（promoteBToA 幂等）。
-				run.promoteBToA()
+				// 提升发生在校验窗口内：补做数据面升级（promoteBToA 幂等，已收尾则拒绝）。
+				if !run.promoteBToA() {
+					return func() {}, errABOwnerConflict
+				}
 				return func() {
 					run.mu.Lock()
 					aID := ab.aRunID
 					run.mu.Unlock()
 					if aID != 0 {
 						chunkLevelMgr.removeARun(aID)
+						owner.forgetARun(aID)
 					}
 					// preOwner 归属/hooks/activeB 由 prefetchOneBlob 外层释放
 				}, nil
@@ -421,25 +682,37 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 				return func() {}, fmt.Errorf("B级预取等待门禁被取消: %w", ctx.Err())
 			}
 			var err error
-			owner, err = claimBOwnerWithHooks(key, true, promoteFn, stopFn)
+			owner, err = claimBOwnerForRun(key, true, run)
 			if err != nil {
 				return func() {}, err
 			}
 			internal = true
-			// 注册后再校验 owner runID/level/gen 与门禁：不匹配立即让路。
+			// claim 已绑定 hooks；先把归属写入 run（promoteBToA 需按 owner 追踪 activeA）。
+			run.mu.Lock()
+			ab.bOwner = owner
+			ab.runID = owner.runID
+			ab.ownerRunID = owner.runID
+			ab.bActive = true
+			ab.key = key
+			run.mu.Unlock()
+			// 注册后再校验 owner runID/gen/level 与门禁：不匹配立即让路。
 			o := chunkLevelMgr.ownerOf(key)
-			if o == nil || o.runID != owner.runID {
+			if o == nil || o.runID != owner.runID || o.gen != owner.currentGen() {
 				owner.release()
 				return func() {}, errABOwnerConflict
 			}
 			if o.level == levelA {
-				run.promoteBToA()
+				if !run.promoteBToA() {
+					owner.release()
+					return func() {}, errABOwnerConflict
+				}
 				return func() {
 					run.mu.Lock()
 					aID := ab.aRunID
 					run.mu.Unlock()
 					if aID != 0 {
 						chunkLevelMgr.removeARun(aID)
+						owner.forgetARun(aID)
 					}
 					owner.release()
 				}, nil
@@ -523,6 +796,7 @@ func (run *chunkDownloadRun) abBeginMerge(ctx context.Context) (func(), error) {
 			}
 			if aID != 0 {
 				chunkLevelMgr.removeARun(aID)
+				owner.forgetARun(aID)
 			}
 			if internal {
 				// 本 run 内部 claim 的归属在此释放；预占的 preOwner 归属由
@@ -563,7 +837,9 @@ func (run *chunkDownloadRun) isStoppedForA() bool {
 // promoteBToA 把正在运行的 B 预取 run 真实升级为 A（客户端搭车）：
 //   - run.ab.level 改 A、新票走 quotaKindA；
 //   - 注销账本抢占回调（A 预取不再被 A 抢占暂停）；
-//   - 停止 activeB 计数并登记 activeA、更新门禁统计；
+//   - 停止 activeB 计数并登记/复用 activeA（经 owner 统一追踪，release 幂等清理）、
+//     更新门禁统计；
+//   - merge 已收尾（含 finalize 窗口）/被接管时拒绝登记 activeA，避免无人清理的泄漏；
 //   - 若处于暂停态则恢复读取并重建限速取消上下文。
 func (run *chunkDownloadRun) promoteBToA() bool {
 	if run == nil || run.ab == nil {
@@ -571,11 +847,7 @@ func (run *chunkDownloadRun) promoteBToA() bool {
 	}
 	ab := run.ab
 	run.mu.Lock()
-	if ab.level == levelA {
-		run.mu.Unlock()
-		return false
-	}
-	if ab.stoppedForA || run.aborted {
+	if ab.level == levelA || ab.mergeDone || ab.stoppedForA || run.aborted {
 		run.mu.Unlock()
 		return false
 	}
@@ -611,9 +883,28 @@ func (run *chunkDownloadRun) promoteBToA() bool {
 	if owner != nil {
 		owner.stopB()
 	}
-	// 提升 A 不走首片快速路径，不消耗「首个真正客户端 A」的首片快速路径资格。
-	aID := chunkLevelMgr.registerARunNoFirst(key, shardCount)
+	// 登记/复用 activeA：与 merge 收尾在 run.mu 下串行；merge 已完成/被接管则不登记。
 	run.mu.Lock()
+	if ab.mergeDone || ab.stoppedForA || run.aborted {
+		run.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		return false
+	}
+	var aID int64
+	if owner != nil {
+		aID, _ = owner.ensureARun(shardCount)
+	} else {
+		aID = chunkLevelMgr.registerARunNoFirst(key, shardCount)
+	}
+	if aID == 0 {
+		run.mu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		return false
+	}
 	ab.aRunID = aID
 	total, prog, dl := run.aShardStatsLocked()
 	run.mu.Unlock()
@@ -632,6 +923,22 @@ func (run *chunkDownloadRun) promoteBToA() bool {
 		run.ensureLanes()
 	}
 	return true
+}
+
+// markABMergeDone 标记本 run 的 merge 已收尾（清理前调用）：禁止后续 promoteBToA 再
+// 登记 activeA（覆盖 finalize 窗口搭车提升），并幂等清理本 run 已登记的 activeA 表项。
+func (run *chunkDownloadRun) markABMergeDone() {
+	if run == nil || run.ab == nil {
+		return
+	}
+	run.mu.Lock()
+	run.ab.mergeDone = true
+	aID := run.ab.aRunID
+	run.ab.aRunID = 0
+	run.mu.Unlock()
+	if aID != 0 {
+		chunkLevelMgr.removeARun(aID)
+	}
 }
 
 // preemptForA A 级到达/缺票时对 B 级让路：

@@ -163,7 +163,8 @@ type resliceDecision struct {
 	ShardIndex int
 	// C5 5 秒后预计进度（已夹到 planEnd+1）。
 	C5 int64
-	// R0 新分片起点（对齐到块边界，>= C 且 >= C5）。
+	// R0 新分片起点（按 planStart/blockSize 理论块网格向上对齐，>= C 且 >= C5；
+	// 不保证与竞速放大首块后的旧任务边界对齐）。
 	R0 int64
 	// R1 第二新分片起点（= R0 + 常规分片大小）。
 	R1 int64
@@ -175,7 +176,8 @@ type resliceDecision struct {
 	NewShards []chunkRange
 }
 
-// alignUpBlock 把偏移向上对齐到块边界（网格原点 planStart，块大小 blockSize）。
+// alignUpBlock 把偏移向上对齐到理论块网格（网格原点 planStart，块大小 blockSize；
+// 仅按该网格计算，不保证与竞速放大首块后旧任务的实际边界一致）。
 func alignUpBlock(v, planStart, blockSize int64) int64 {
 	if blockSize <= 0 {
 		return v
@@ -195,7 +197,8 @@ func alignUpBlock(v, planStart, blockSize int64) int64 {
 //   - v_pred = min(v_k, v_avg / lanes_eff)（保守不高估）；
 //   - c5 = c + ceil(forecast秒 × v_pred)，夹到 planEnd+1；
 //   - c5 >= planEnd+1 时不再分片；
-//   - R0 = c5 向上对齐到块边界（保证 R0 >= c 且 >= c5）；超出 planEnd 放弃；
+//   - R0 = c5 按 planStart/blockSize 理论块网格向上对齐（保证 R0 >= c 且 >= c5，
+//     不保证与竞速放大首块后的旧任务边界对齐）；超出 planEnd 放弃；
 //   - R1 = R0 + 常规分片大小；
 //   - 原分片收缩到 min(原终点, R1-1)；若收缩后终点 < c 放弃（不产生负长度）；
 //   - 新网格 [R0, planEnd] 按常规分片大小重排（复用 planChunkTasks 的尾巴规则）。
@@ -277,6 +280,8 @@ type abEngine struct {
 	ownerRunID int64
 	// aRunID activeA 表项 id（B 搭车提升为 A 后单独登记；清理时据此 removeARun）。
 	aRunID int64
+	// mergeDone merge 已收尾（cleanup 前置位）：finalize 窗口的搭车提升不得再登记 activeA。
+	mergeDone bool
 	// bActive 本 run 是否已计入 activeB（避免提升/清理重复扣减）。
 	bActive bool
 	// bOwner 预取路径在发包前已完成门禁/归属预占的凭据（nil = 未预占，由 merge 内自行 claim）。

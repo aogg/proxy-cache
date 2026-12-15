@@ -5,10 +5,11 @@
 //  2. 平均速度可用：1s 窗口采样、至少 3 个有效样本（参考 aria2）；连续 2 个窗口零增长
 //     判为停滞（客户端不读/暂停，非上游慢）→ 不再分片、不换源；
 //  3. 片速 v_k 低于阈值：默认按字面 v_k < ratio × v_avg（ratio 默认 0.60），可配置
-//     a-slow-share-normalize=true 切到公平份额 v_k < ratio × v_avg / lanes_eff
+//     chunked-download-a-slow-share-normalize=true 切到公平份额 v_k < ratio × v_avg / lanes_eff
 //     （单路时两者等价）；<30%（a-severe-ratio）记严重慢速日志；
 //  4. 5 秒预估公式：v_pred=min(v_k, v_avg/lanes_eff)（lanes_eff≥1），c5=c+ceil(5s×v_pred)；
-//     新分片起点 R0 向上对齐块边界，第二新片起点 R1=R0+常规片大小；原片收缩到
+//     新分片起点 R0 按 planStart/blockSize 理论块网格向上对齐（不保证与竞速放大首块后
+//     旧任务的实际边界对齐），第二新片起点 R1=R0+常规片大小；原片收缩到
 //     min(原终点, R1-1)，即原片下载到第 2 个新分片开始位置停止；
 //  5. 防抖：每 run 最多 maxReslice（默认 2）次，间隔 ≥ reslice-min-interval（默认 3s）。
 //
@@ -513,6 +514,6 @@ func (run *chunkDownloadRun) abSevereRatioVal() float64 {
 // run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 false=字面 0.60×v_avg）。
 func (run *chunkDownloadRun) abSlowNormalizeVal() bool {
 	// 由 newChunkDownloadRun 按生效配置写入 abSlowNormalize 快照（默认 false，显式
-	// a-slow-share-normalize=true 才归一化公平份额）。
+	// chunked-download-a-slow-share-normalize=true 才归一化公平份额）。
 	return run.abSlowNormalize
 }

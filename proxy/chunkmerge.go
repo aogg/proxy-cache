@@ -676,7 +676,8 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 }
 
 // resolveChunkShardSizes 解析本次实际分片大小：
-//   - 常规分片：显式配置 ?? 自动档（按对象总长：<1GB 4MB / <4GB 8MB / 更大 16MB）；
+//   - 常规分片：显式配置 ?? 自动档（总开关关闭：旧档 <1GB 4MB、<4GB 8MB、<16GB 16MB、
+//     ≥16GB 32MB；总开关开启：AB 新档在旧档基础上 ≥64GB 64MB、≥256GB 100MB）；
 //     结果钳制到 [3MB, 100MB]；
 //   - 首分片：显式配置 ?? 3MB；同样钳制到 [3MB, 100MB]；
 //   - 对象总长不足 3MB 时统一返回单任务大小（planChunkTasks 会收敛为一片）。
@@ -1349,9 +1350,15 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 	if run.ab != nil {
 		cleanupAB, abErr := run.abBeginMerge(run.runContext())
 		if abErr != nil {
+			// 错误路径可能已注册 hooks 并被搭车提升：标记收尾并清理可能登记的 activeA。
+			run.markABMergeDone()
 			return fmt.Errorf("A/B 分层初始化失败: %w", abErr)
 		}
-		defer cleanupAB()
+		defer func() {
+			// 先标记 merge 收尾禁止 finalize 窗口再登记 activeA，再执行清理（幂等）。
+			run.markABMergeDone()
+			cleanupAB()
+		}()
 	}
 	// merge 返回前统一收口尾部竞速 + 策略A竞速：先禁止新登记、再取消全部竞速上下文并
 	// 等待全部竞速/drain 协程退出（quota 在协程退出前归还），任何返回路径都走这里。

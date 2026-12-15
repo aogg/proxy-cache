@@ -1115,16 +1115,35 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 		// 超时能打断阻塞读（关闭上游连接）与限速等待，不能悬挂。
 		streamCtx, cancelStream := context.WithCancel(ctx)
 		defer cancelStream()
+		// 单流路径同样在读取前绑定 A 接管停止钩子：claim 时已把 stop 回调挂在 owner 上，
+		// 这里把单流取消函数挂进去，A 接管可立刻取消读取/关闭上游连接（不白耗带宽）。
+		if bOwner != nil {
+			bOwner.bindStreamCancel(cancelStream)
+		}
 		stopClose := context.AfterFunc(streamCtx, func() { res.Close() })
 		defer stopClose()
 		for {
+			// 归属检测：被其它 run 抢走或已被 A 接管停止 → 按正常让路跳过（不计失败/不写缓存）。
+			if bOwner != nil && bOwner.lostOrStopped() {
+				return fail(errABOwnerConflict)
+			}
 			if streamCtx.Err() != nil {
+				if bOwner != nil && bOwner.isStoppedForA() {
+					return fail(errABOwnerConflict)
+				}
 				return fail(streamCtx.Err())
 			}
 			n, rerr := pr.Read(buf)
 			if n > 0 {
+				// 读取返回后再次检测归属：被 A 接管/抢走时不继续限速/写临时文件/广播。
+				if bOwner != nil && bOwner.lostOrStopped() {
+					return fail(errABOwnerConflict)
+				}
 				if terr := chunkNetRecvThrottle(streamCtx, int64(n)); terr != nil {
 					if ctxErr := streamCtx.Err(); ctxErr != nil {
+						if bOwner != nil && bOwner.isStoppedForA() {
+							return fail(errABOwnerConflict)
+						}
 						return fail(ctxErr)
 					}
 					return fail(fmt.Errorf("预取流式回源限速等待取消（%s）: %w", res.url, terr))
@@ -1136,10 +1155,16 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 			}
 			if rerr != nil {
 				if ctxErr := streamCtx.Err(); ctxErr != nil {
+					if bOwner != nil && bOwner.isStoppedForA() {
+						return fail(errABOwnerConflict)
+					}
 					return fail(ctxErr)
 				}
 				if errors.Is(rerr, io.EOF) {
 					break // 完整读完：磁盘前缀即完整 body，半截数据不存在，可以入库
+				}
+				if bOwner != nil && bOwner.lostOrStopped() {
+					return fail(errABOwnerConflict)
 				}
 				// blob 半截保留：读上游失败时把已下载前缀（临时文件内容）保留为半截文件
 				//（仅全局开关开启；同目录 rename 零拷贝、进度不回退，见 partial_resume.go）。
@@ -1160,6 +1185,10 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 				return fail(fmt.Errorf("预取流式回源读上游失败（%s）: %w", res.url, rerr))
 			}
 		}
+	}
+	if bOwner != nil {
+		// 单流结束（含失败）后解除取消函数绑定；后续 finalize 期间的接管不再取消读上下文。
+		bOwner.bindStreamCancel(nil)
 	}
 	res.Close()
 
