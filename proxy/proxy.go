@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.2.0"
+var Version = "1.3.0"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{

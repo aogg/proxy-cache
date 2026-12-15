@@ -614,6 +614,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		for {
 			n, rerr := pr.Read(buf)
 			if n > 0 {
+				// 上游 socket 读点统一计入 netRecv 并经过全局限速（单源主路径；分片路径在
+				// run.noteRecv 内计量+限速，缓存 HIT/本地回放不经过本循环）。
+				_ = chunkNetRecvThrottle(r.Context(), int64(n))
 				writeOut(buf[:n])
 			}
 			// 断开即停：客户端写失败（clientErr 非 nil）立即终止上游读取——进度日志自然

@@ -82,9 +82,17 @@ func run() error {
 	// 启动时按生效配置一次性设定（env PROXY_CACHE_CHUNK_MAX_INFLIGHT > chunked-download-
 	// max-inflight > 默认 40；0 = 只记账不限制，作为回滚阶梯的一级）。
 	maxInflight := cfg.GlobalChunkedDownloadMaxInflight()
-	proxy.ConfigureChunkQuota(maxInflight)
-	logger.Info("进程级在飞分片账本已配置",
-		"max_inflight", maxInflight, "unlimited", maxInflight == 0)
+	aFloor := cfg.GlobalChunkedDownloadAFloor()
+	bMax := cfg.GlobalChunkedDownloadBMax()
+	proxy.ConfigureChunkQuotaLimits(maxInflight, aFloor, bMax)
+	// 全局限速（默认 0 = 不限速，保持线上行为；只消费 netRecv 实际网络接收字节）
+	rateLimit := cfg.GlobalChunkedDownloadGlobalRateLimit()
+	rateBurst := cfg.GlobalChunkedDownloadGlobalRateLimitBurst()
+	proxy.ConfigureChunkRateLimit(rateLimit, rateBurst)
+	logger.Info("进程级在飞分片账本/全局限速已配置",
+		"max_inflight", maxInflight, "a_floor", aFloor, "b_max", bMax,
+		"unlimited", maxInflight == 0,
+		"rate_limit", rateLimit, "rate_limit_burst", rateBurst)
 
 	// 缓存管理器：按目录复用 Cache 实例（全局目录 + 各规则独立目录），janitor 随信号 ctx 取消退出
 	cacheMgr := cache.NewManager(ctx)

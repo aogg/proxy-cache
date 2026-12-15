@@ -61,6 +61,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"proxy-cache/cache"
@@ -194,6 +195,41 @@ func (s *Server) maybePrefetchImageLayers(r *http.Request, target string, ent *c
 // 顺序排队 + Server 级信号量限并发；任务级超时兜底（独立 context，绝不使用请求的
 // context），到期放弃剩余 layer（已写入缓存的 layer 保留，客户端请求照常命中）。
 func (s *Server) prefetchImageLayers(r *http.Request, name, ref string, digests []string, eff config.Options, disk *cache.Cache) {
+	// 防御：预取开关关闭时 B 不启动（不创建任何网络请求/不预探测/不占票）。
+	if s.cfg != nil && !s.cfg.GlobalDockerPrefetchEnabled() {
+		return
+	}
+	// 新引擎（B 级走多源分片）：多层镜像各 blob 各自独立超时、同时并发启动（不再串行
+	// for 循环，也不再共享整任务 5 分钟预算导致尾层饿死）；总并发仍受全局账本 B 额度约束。
+	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling && eff.ChunkedDownloadBShardEnabled {
+		var wg sync.WaitGroup
+		for _, digest := range digests {
+			d := digest
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// panic 隔离在 maybePrefetchImageLayers 的 goroutine 防护之外，这里单独兜底
+				defer func() {
+					if rec := recover(); rec != nil {
+						s.log.Error("docker layer 预取子任务 panic，已按任务失败处理（不影响客户端请求）",
+							dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128), "panic", rec)...)
+					}
+				}()
+				// 记录 B 意图（门禁关闭时仅保留意图，不发请求/不探测/不占票；等待在
+				// prefetchOneBlob/prefetchBlobStreaming 内按门禁进行）。
+				if key := cacheKeyForPrefetchBlob(r, name, d); key != "" {
+					chunkLevelMgr.recordBIntent(key)
+				}
+				blobCtx, cancel := context.WithTimeout(context.Background(), prefetchTaskTimeout)
+				defer cancel()
+				s.prefetchOneBlob(blobCtx, r, name, d, eff, disk)
+			}()
+		}
+		wg.Wait()
+		s.log.Debug("docker layer 预取任务结束（多层并发）",
+			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128), "blobs", len(digests))...)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), prefetchTaskTimeout)
 	defer cancel()
 	for i, digest := range digests {
@@ -208,6 +244,15 @@ func (s *Server) prefetchImageLayers(r *http.Request, name, ref string, digests 
 	}
 	s.log.Debug("docker layer 预取任务结束",
 		dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "ref", truncate(ref, 128), "blobs", len(digests))...)
+}
+
+// cacheKeyForPrefetchBlob 计算预取 blob 的缓存键（与 prefetchOneBlob 内一致）。
+func cacheKeyForPrefetchBlob(r *http.Request, name, digest string) string {
+	if r == nil {
+		return ""
+	}
+	blobTarget := "v2/" + name + "/blobs/" + digest
+	return cache.Key(config.BuildMatchStr(r.Host, blobTarget))
 }
 
 // prefetchOneBlob 预取单个 blob（/v2/<name>/blobs/<digest>）：
@@ -245,15 +290,36 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 	}
 	defer s.prefetchInflightRemove(blobKey)
 
-	// Server 级有界并发：信号量等待受任务 ctx 约束（超时放弃，绝不悬挂）
-	slots := s.prefetchSlotsChan()
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	case <-ctx.Done():
-		s.log.Debug("预取放弃：等待并发额度超时",
-			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", ctx.Err())...)
-		return
+	// B 级门禁：新引擎开启时，门禁关闭期间只保留意图、不发任何网络请求/不预探测/不占票；
+	// 等待门禁可被 ctx（独立超时/取消）中断。
+	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadABScheduling {
+		// 单一归属：该 blob 已由 A 级写者服务时，B 不得启动（不发起网络请求）。
+		if chunkLevelMgr.ownerLevel(blobKey) == levelA {
+			s.log.Debug("预取跳过：blob 已由 A 级目标拥有（单一归属，B 不启动）",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest)...)
+			return
+		}
+		chunkLevelMgr.setGateConfig(eff.ChunkedDownloadBGateRatio, eff.ChunkedDownloadBGateHysteresis)
+		if !chunkLevelMgr.waitBGate(ctx) {
+			s.log.Debug("预取放弃：等待 B 级门禁被取消",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", ctx.Err())...)
+			return
+		}
+	}
+
+	// Server 级有界并发：信号量等待受任务 ctx 约束（超时放弃，绝不悬挂）。
+	// 新引擎开启时不再用预取单独信号量串行化 blob（多层同时并发；实际在飞流由全局账本
+	// B 额度约束，总票仍受 40 上限）；旧路径保持原信号量语义。
+	if !(eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadBShardEnabled) {
+		slots := s.prefetchSlotsChan()
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-ctx.Done():
+			s.log.Debug("预取放弃：等待并发额度超时",
+				dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest, "err", ctx.Err())...)
+			return
+		}
 	}
 
 	// 任务剩余预算折算为本 blob 的回源约束：flight 等待上限与单次尝试总超时（http-timeout）

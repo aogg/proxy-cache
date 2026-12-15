@@ -174,6 +174,10 @@ func readProbeFirst(body io.Reader, wd *progressWatchdog) ([]byte, bool, error) 
 	total := 0
 	for {
 		n, err := pr.Read(buf[total:])
+		if n > 0 {
+			// 候选探测首块同样是上游 socket 真实读入：计入 netRecv 并受限速器约束
+			_ = chunkNetRecvThrottle(context.Background(), int64(n))
+		}
 		total += n
 		if err != nil {
 			if errors.Is(err, io.EOF) {

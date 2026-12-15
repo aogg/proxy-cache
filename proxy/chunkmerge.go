@@ -27,11 +27,13 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"proxy-cache/config"
@@ -162,6 +164,12 @@ type chunkTask struct {
 	// work-stealing 后台校验不拦它（否则整段剩余内容都要攒齐才能校验，破坏有界内存），
 	// 仍按既有单流读一块交付一块语义，最终整文件 sha256+长度强校验兜底。
 	fallbackStream bool
+	// shardIndex 所属分片序号（多源分片 A/B 新引擎两层模型：块完全落在所属分片内；
+	// 旧路径为 0/未使用）。
+	shardIndex int
+	// resliceGen 网格代数（原计划 0；A 卡顿再分片产生的新网格递增；合并时重叠区优先
+	// 使用高代数的任务驱动游标）。
+	resliceGen int
 }
 
 // length 该片的字节数（闭区间）。
@@ -363,6 +371,25 @@ type chunkDownloadRun struct {
 	tailRaceWG      sync.WaitGroup
 	tailRaceStopped bool
 	wsTailRaces     int
+
+	// ---- 多源分片 + A/B 分层 + 竞速策略A（总开关 chunked-download-multi-source-ab） ----
+	// ab 新引擎状态；nil = 总开关关闭（旧路径逐字节不变）。
+	ab *abEngine
+	// abSlowNormalize A 卡顿 60% 是否按公平份额归一化（默认 true；配置可切回字面）。
+	abSlowNormalize bool
+	// quotaKind 本 run 请求的账本票类型（A 客户端 / B 预取；旧路径恒为 A）。
+	quotaKind quotaKind
+	// limitCtxVal 当前 run 的限速等待取消上下文（合并循环启动时创建；abort/close 时取消，
+	// 保证限速等待可被客户端断开/抢占/暂停立即唤醒）。原子指针避免读路径加锁/竞争。
+	limitCtxVal atomic.Pointer[context.Context]
+	cancelLimit context.CancelFunc
+	// notifyLevel 是否需要通知 levelManager 统计变更（reslice/完成等；避免持 run.mu 调用）。
+	levelStatsDirty bool
+	// abRaceNext / abRaceCancels 策略A竞速取消函数登记（A 抢占 B 时立即回收冗余竞速）。
+	abRaceNext    uint64
+	abRaceCancels map[uint64]context.CancelFunc
+	// abRaceWG 追踪策略A竞速协程（merge 返回前等待全部退出，无 goroutine/连接/票泄漏）。
+	abRaceWG sync.WaitGroup
 }
 
 // newChunkDownloadRun 创建一次分片下载运行态：
@@ -378,12 +405,22 @@ type chunkDownloadRun struct {
 func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates []candidate, eff config.Options,
 	labels dockerLogInfo, logSource, target string, winner *probeResult,
 	planStart, planEnd, total int64, laneCount, maxLanes int, adaptiveOn bool) *chunkDownloadRun {
+	// 多源分片 + A/B 分层新引擎总开关（默认 false；关闭时旧路径逐字节不变）。
+	abMode := eff.ChunkedDownloadMultiSourceAB
+	abShardEnabled := abMode && eff.ChunkedDownloadMultiSourceShard
+	// 新引擎开启且 multi-source-shard 打开时，源池按 multi 语义构建（不再只依赖
+	// chunked-download-sources==multi：winner 配置下只要总开关+子开关打开也能多源分片；
+	// 旧路径（abMode=false）保持原 sources 语义不变）。
+	sourceEff := eff
+	if abShardEnabled && !eff.ChunkedSourcesMulti() {
+		sourceEff.ChunkedDownloadSources = config.ChunkedDownloadSourcesMulti
+	}
 	sourcesMode := config.ChunkedDownloadSourcesWinner
-	if eff.ChunkedSourcesMulti() {
+	if sourceEff.ChunkedSourcesMulti() {
 		sourcesMode = config.ChunkedDownloadSourcesMulti
 	}
 	firstSize, regularSize := resolveChunkShardSizes(eff, total)
-	sources := buildChunkSources(s, candidates, cand, eff)
+	sources := buildChunkSources(s, candidates, cand, sourceEff)
 	perSource := eff.ChunkedDownloadPerSource
 	if perSource <= 0 {
 		perSource = config.DefaultChunkedDownloadPerSource
@@ -453,7 +490,7 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 			adaptiveOn = false
 		}
 	}
-	wsMode := eff.ChunkedDownloadWorkStealing
+	wsMode := eff.ChunkedDownloadWorkStealing || abMode
 	wsBlockSize := eff.ChunkedDownloadBlockSize
 	if wsBlockSize <= 0 {
 		wsBlockSize = config.DefaultChunkedDownloadBlockSize
@@ -465,7 +502,18 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 		wsBlockSize = config.ChunkedDownloadBlockSizeMax
 	}
 	var ranges []chunkRange
-	if wsMode {
+	var abShards []chunkRange
+	var abBlocks []plannedBlock
+	if abMode {
+		// 新引擎两层模型：分片层（≥3MB、[3MB,100MB]、<3MB 不分片）+ 块层（块完全落在
+		// 所属分片内，work-stealing 块不得绕过 3MB 分片下限）。
+		abShards = planChunkTasks(planStart, planEnd, firstSize, regularSize)
+		abBlocks = planShardBlocks(abShards, wsBlockSize)
+		ranges = make([]chunkRange, len(abBlocks))
+		for i, b := range abBlocks {
+			ranges[i] = chunkRange{start: b.start, end: b.end}
+		}
+	} else if wsMode {
 		// work-stealing 新调度模式：按 block-size 均匀切块（默认 512KB；可调大适配生产
 		// 34MB/8 路链路），不再受旧分片 [3MB,100MB] 下限约束；区间完整性红线不变。
 		ranges = planWorkStealingBlocks(planStart, planEnd, wsBlockSize)
@@ -476,7 +524,11 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	}
 	tasks := make([]*chunkTask, 0, len(ranges))
 	for i, rg := range ranges {
-		tasks = append(tasks, &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskPending})
+		t := &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskPending}
+		if abMode && i < len(abBlocks) {
+			t.shardIndex = abBlocks[i].shardIndex
+		}
+		tasks = append(tasks, t)
 	}
 	maxSources := eff.ChunkedDownloadMaxSources
 	if maxSources <= 0 {
@@ -504,6 +556,61 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	run.cond = sync.NewCond(&run.mu)
 	if len(tasks) > 0 && winner != nil {
 		run.winnerTask = tasks[0]
+	}
+	if abMode {
+		ab := &abEngine{
+			key:                "", // 调用方（stream/prefetch）可设置缓存键；空则合并时按目标推导
+			level:              levelA,
+			firstGateBytes:     eff.ChunkedDownloadFirstRaceGateBytes,
+			firstGateTimeout:   eff.ChunkedDownloadFirstRaceGateTimeout,
+			raceEnabled:        eff.ChunkedDownloadRaceStrategyAEnabled && abShardEnabled,
+			raceRatio:          eff.ChunkedDownloadRaceStrategyARatio,
+			raceSources:        eff.ChunkedDownloadRaceSources,
+			resliceEnabled:     eff.ChunkedDownloadASlowResliceEnabled,
+			maxReslice:         eff.ChunkedDownloadMaxReslice,
+			resliceMinInterval: eff.ChunkedDownloadResliceMinInterval,
+		}
+		if ab.raceRatio <= 0 || ab.raceRatio > 1 {
+			ab.raceRatio = 0.05
+		}
+		if ab.raceSources < 2 || ab.raceSources > 3 {
+			ab.raceSources = 2
+		}
+		if ab.maxReslice < 0 {
+			ab.maxReslice = 2
+		}
+		if ab.resliceMinInterval <= 0 {
+			ab.resliceMinInterval = 3 * time.Second
+		}
+		if eff.ChunkedDownloadSlowForecast <= 0 {
+			run.eff.ChunkedDownloadSlowForecast = 5 * time.Second
+		}
+		if eff.ChunkedDownloadAvgWindow <= 0 {
+			run.eff.ChunkedDownloadAvgWindow = time.Second
+		}
+		if eff.ChunkedDownloadAvgSamples <= 0 {
+			run.eff.ChunkedDownloadAvgSamples = 3
+		}
+		run.abSlowNormalize = eff.ChunkedDownloadASlowShareNormalize
+		// 分片元数据与块任务关联
+		for si, rg := range abShards {
+			sh := &chunkShard{index: si, start: rg.start, end: rg.end, originalEnd: rg.end}
+			ab.shards = append(ab.shards, sh)
+		}
+		for _, t := range tasks {
+			if t.shardIndex >= 0 && t.shardIndex < len(ab.shards) {
+				ab.shards[t.shardIndex].blocks = append(ab.shards[t.shardIndex].blocks, t)
+			}
+		}
+		// 新引擎默认 A 级（客户端主路径）；预取路径在合并前调用 setABLevel 设为 B。
+		if eff.ChunkedDownloadABScheduling && logSource == dockerLogSourcePrefetch {
+			ab.level = levelB
+		}
+		run.quotaKind = quotaKindA
+		if ab.level == levelB {
+			run.quotaKind = quotaKindB
+		}
+		run.ab = ab
 	}
 	if wsMode {
 		run.wsMode = true
@@ -688,15 +795,19 @@ func (run *chunkDownloadRun) broadcast() {
 // 分片区间互不重叠且铺满 [planStart, planEnd]，正常必然命中；回退单流后胜者片（或追加
 // 的尾片）的 end 已延到 planEnd，因此游标全程都能命中它。
 func (run *chunkDownloadRun) taskAtLocked(offset int64) *chunkTask {
+	var best *chunkTask
 	for _, t := range run.tasks {
 		if t.abandoned {
 			continue
 		}
 		if offset >= t.start && offset <= t.end {
-			return t
+			// 重叠区（reslice/竞速）：优先使用更高网格代数的任务驱动游标；同代数先到先得。
+			if best == nil || t.resliceGen > best.resliceGen {
+				best = t
+			}
 		}
 	}
-	return nil
+	return best
 }
 
 // takeBlock 取「游标处」的就绪块（等不到就阻塞在 cond 上，由周期节拍/写入方唤醒）。
@@ -756,6 +867,10 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 			task.buf = task.buf[1:]
 			task.bufBytes -= len(head)
 			run.next += int64(len(head))
+			// 重叠/重复任务中已交付字节按绝对偏移丢弃计冗余（reslice 合并去重）
+			if run.ab != nil {
+				run.trimDuplicateTasksLocked()
+			}
 			// 块完全按序消费完才释放本 run 的全局缓冲槽（校验中/待交付期间槽仍由该块持有）。
 			if run.wsMode && task.bufBytes == 0 && run.next > task.end {
 				run.releaseWSBufferSlotLocked(task)
@@ -895,13 +1010,15 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 		if src == nil {
 			return
 		}
-		// 进程级在飞账本（P0-3）：拿不到票就不 spawn，等已有 lane 退出后由周期节拍重试。
-		if !chunkQuota.acquireQuota(quotaKindA) {
+		// 进程级在飞账本（P0-3 / A+B 统一账本）：拿不到票就不 spawn，等已有 lane 退出后由
+		// 周期节拍重试；A 缺票会先回收 B 冗余竞速/暂停 B（短暂等待），绝不阻塞合并游标。
+		ticket, ok := run.acquireRunQuota()
+		if !ok {
 			return
 		}
 		task = run.popTaskLocked()
 		if task == nil {
-			chunkQuota.releaseQuota(quotaKindA)
+			ticket.release()
 			return
 		}
 		src.active++
@@ -918,24 +1035,23 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 				"per_source", run.perSource, "per_source_fast", run.fastPerSource,
 				"tier", src.tier.String(),
 				"quota_used", chunkQuota.snapshot().used)...)
-		go func(task *chunkTask, src *chunkSource, useWinner bool) {
+		go func(task *chunkTask, src *chunkSource, useWinner bool, ticket *quotaTicket) {
 			// 票在 lane 真正退出时归还（run 本身不持有，避免 run 结束但 goroutine 未退时泄漏）。
 			// 注意顺序：lane 停止读取上游后**先归还票再补路**——laneExit 会调 ensureLanesLocked，
-			// 若旧票还没还，帐本满额时补路会被自己的旧票卡住（轻则白等 200ms 周期节拍，
-			// 重则尾片/游标片长时间没人拉）。released 保证只归还一次（defer 兜底 panic 路径）。
+			// 若旧票还没还，帐本满额时补路会被自己的旧票卡住。ticket 保证幂等只归还一次。
 			released := false
 			release := func() {
 				if released {
 					return
 				}
 				released = true
-				chunkQuota.releaseQuota(quotaKindA)
+				ticket.release()
 			}
 			defer release()
 			run.lane(task, src, useWinner, 0)
 			release()
 			run.laneExit(src, 0)
-		}(task, src, useWinner)
+		}(task, src, useWinner, ticket)
 	}
 }
 
@@ -1057,10 +1173,16 @@ func (run *chunkDownloadRun) hasTaskLocked() bool {
 // 为什么需要预览：慢层准入公式要看「这个片是不是首片 / 游标片」（P0-4），必须先知道
 // 目标片再决定从哪一层派源；预览与随后的 popTaskLocked 在同一把锁内，结果必然一致。
 func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
+	// 首片快速路径闸门：首个 A 目标在首片达到 256KB（或完成/失败/1.5s 超时）之前只放行
+	// 0 号任务（首片首块），后续分片/块待闸门打开后一次性并发启动。
+	gateBlocked := run.ab != nil && run.firstGateBlocksLocked(time.Now())
 	if len(run.requeued) > 0 {
 		best := -1
 		for i, t := range run.requeued {
 			if t.abandoned || t.state == chunkTaskDone {
+				continue
+			}
+			if gateBlocked && t.index != 0 {
 				continue
 			}
 			if best < 0 || t.start < run.requeued[best].start {
@@ -1074,6 +1196,9 @@ func (run *chunkDownloadRun) nextTaskLocked() *chunkTask {
 	for i := run.assign; i < len(run.tasks); i++ {
 		t := run.tasks[i]
 		if t.abandoned || t.state == chunkTaskDone {
+			continue
+		}
+		if gateBlocked && t.index != 0 {
 			continue
 		}
 		return t
@@ -1170,9 +1295,42 @@ func (run *chunkDownloadRun) liveLanes() int {
 func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, progress func(now time.Time, live int)) error {
 	// 客户端断开判定：合并循环（含 takeBlock 的等待）与写失败判定共用同一个来源
 	run.clientGone = clientGone
-	// merge 返回前统一收口尾部竞速：先禁止新登记、再取消全部竞速上下文并等待全部竞速/
-	// drain 协程退出（quota 在协程退出前归还），客户端断开/回退/正常完成/失败都走这里。
-	defer run.stopTailRaces()
+	// 全局限速等待的取消上下文：客户端断开/抢占暂停/完成收尾时取消，保证无锁限速等待
+	// 能被立即唤醒（不泄漏 goroutine）。
+	limitBase := context.Background()
+	if run.r != nil {
+		limitBase = context.WithoutCancel(run.r.Context())
+	}
+	limitCtx, cancelLimit := context.WithCancel(limitBase)
+	limitCtxCopy := limitCtx
+	run.limitCtxVal.Store(&limitCtxCopy)
+	run.mu.Lock()
+	run.cancelLimit = cancelLimit
+	run.mu.Unlock()
+	defer cancelLimit()
+	// 多源分片 + A/B 分层新引擎：登记归属/等级/门禁/抢占回调（B 门禁关闭时在此等待，
+	// 期间不发起任何上游请求、不预探测、不占票）。
+	if run.ab != nil {
+		cleanupAB, abErr := run.abBeginMerge(limitCtx)
+		if abErr != nil {
+			return fmt.Errorf("A/B 分层初始化失败: %w", abErr)
+		}
+		defer cleanupAB()
+	}
+	// merge 返回前统一收口尾部竞速 + 策略A竞速：先禁止新登记、再取消全部竞速上下文并
+	// 等待全部竞速/drain 协程退出（quota 在协程退出前归还），任何返回路径都走这里。
+	defer func() {
+		run.stopTailRaces()
+		run.mu.Lock()
+		for k, c := range run.abRaceCancels {
+			if c != nil {
+				go c()
+			}
+			delete(run.abRaceCancels, k)
+		}
+		run.mu.Unlock()
+		run.abRaceWG.Wait()
+	}()
 	// work-stealing 后台校验线程池（默认 1~4 线程，默认 2）：校验通过才解锁交付，
 	// 校验失败标记坏源并只重下该块；退出时统一停止等待，不泄漏 goroutine。
 	// 必须在源池预探测之前启动：预探测 goroutine 可能在探测结束/失败时调用 ensureLanes，
@@ -1193,10 +1351,14 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 	stopTicker := make(chan struct{})
 	defer close(stopTicker)
 	go func() {
-		// 周期广播：跑周期任务（自适应/进度）并兜底 cond 漏唤醒
+		// 周期广播：跑周期任务（自适应/进度）并兜底 cond 漏唤醒；新引擎开启时周期任务在
+		// 这里驱动（首片闸门超时放行 / A 卡顿再分片 / B 暂停恢复），不依赖合并循环收到数据。
 		for {
 			select {
 			case <-ticker.C:
+				if run.ab != nil {
+					run.periodic(time.Now())
+				}
 				run.broadcast()
 			case <-stopTicker:
 				return
@@ -1271,6 +1433,11 @@ func (run *chunkDownloadRun) noteRecv(n int64) {
 		return
 	}
 	chunkNetRecvAdd(n)
+	// 全局限速只消费 netRecv（含竞速落败路/guard/探测/尾竞速/预取）：在无锁状态下等待，
+	// 等待可被客户端断开/抢占暂停（run.limitCtxVal）立即取消。
+	if p := run.limitCtxVal.Load(); p != nil && *p != nil {
+		_ = chunkRateLimit.consume(*p, n)
+	}
 	run.mu.Lock()
 	run.windowRecv += n
 	run.netRecvTotal += n
@@ -1281,6 +1448,18 @@ func (run *chunkDownloadRun) noteRecv(n int64) {
 //   - 自适应窗口结算（满 chunkAdaptiveWindow 结算一次：加路/减路/冻结）；
 //   - 补齐 lane（自适应加路后立即拉起来）。
 func (run *chunkDownloadRun) periodic(now time.Time) {
+	if run.ab != nil {
+		// 首片闸门兜底（完成/失败/超时放行）
+		run.mu.Lock()
+		if run.ab.firstGateActive && !run.ab.firstGateOpen {
+			_ = run.firstGateBlocksLocked(now)
+		}
+		run.mu.Unlock()
+		// A 级卡顿再分片（1s 窗口、≥3 样本、60%、5s 预估）
+		run.resliceTick(now)
+		// B 暂停后按门禁/额度恢复续拉
+		run.maybeResumeB()
+	}
 	if run.adaptive != nil {
 		run.settleWindow(now, true)
 	}
@@ -1456,6 +1635,10 @@ func (run *chunkDownloadRun) abortAll(reason string) {
 	if run.abortReason == "" {
 		run.abortReason = reason
 	}
+	if run.ab != nil && run.ab.level == levelA && run.ab.runID != 0 {
+		// 标记 activeA 不可下载（门禁可据此放行 B）；实际 remove 在 merge 退出 defer。
+		run.levelStatsDirty = true
+	}
 	var closes []*probeResult
 	for _, t := range run.tasks {
 		run.releaseWSBufferSlotLocked(t)
@@ -1482,9 +1665,20 @@ func (run *chunkDownloadRun) abortAll(reason string) {
 		}
 		delete(run.tailRaceCancels, k)
 	}
+	// 取消策略A竞速与限速等待（优先级：关闭连接 + 取消 ctx + 票随协程 defer 归还）
+	for k, cancel := range run.abRaceCancels {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+		delete(run.abRaceCancels, k)
+	}
+	cancelLimit := run.cancelLimit
 	run.cond.Broadcast()
 	run.mu.Unlock()
 	run.signalStopWSVerifyPool()
+	if cancelLimit != nil {
+		cancelLimit()
+	}
 	for _, cancel := range cancels {
 		cancel()
 	}

@@ -661,6 +661,11 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 	}
 	// 客户端断开 / 降级 / 完成后注销订阅：仅停止读取，预取那一路继续填缓存不受影响
 	defer ent.unsubscribe(sub)
+	// 客户端搭车在途预取流：总开关开启时把该 blob 提升为 A（单一归属；不新增第二路
+	// 写者，共享同一数据面，预取流继续广播给搭车客户端）；总开关关闭时保持旧行为不变。
+	if eff.ChunkedDownloadMultiSourceAB {
+		markServedFromPrefetchHub(key)
+	}
 
 	// //////////////////  立即响应（首字节时序优化）  //////////////////////////////////////////
 	// 执行方响应头快照已就绪 → 照抄快照（既有行为，头最真实）；未就绪（执行方仍在候选
@@ -1001,15 +1006,45 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		}
 		prog.addBytes(len(res.first)) // 活跃下载周期汇总累加
 	}
+	// 新引擎（总开关开启且 b-shard 开启）：预取 blob 走统一多源分片引擎（B 级）。
+	chunkHandled := false
+	if eff.ChunkedDownloadMultiSourceAB && eff.ChunkedDownloadBShardEnabled {
+		handled, cerr := s.runPrefetchBlobChunkEngine(req, res, candidates, key, target, digest, labels, eff, ent,
+			func(p []byte) error {
+				if err := ent.writeBroadcast(p); err != nil {
+					return err
+				}
+				prog.addBytes(len(p))
+				return nil
+			})
+		if handled {
+			chunkHandled = true
+			if cerr != nil {
+				if s.cfg != nil && s.cfg.GlobalDockerPartialResumeEnabled() {
+					labels.sourceHost = partSourceHost(res.url)
+					s.keepPrefetchPartial(disk, key, tmp.Name(), ent.writtenOf(), labels)
+				}
+				res.settleFailed()
+				s.log.Error("预取分片回源失败（B 级；已广播搭车订阅者终止/降级，半截数据不入库）",
+					dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "digest", digest,
+						"candidate", truncate(res.url, 300),
+						"status", res.status, "bytes", ent.writtenOf(), "err", cerr)...)
+				return fail(fmt.Errorf("预取分片回源失败（%s）: %w", res.url, cerr))
+			}
+		}
+	}
+	// 旧路径（总开关关闭 / b-shard 关闭 / 不满足分片门槛）：单流读循环原样保留。
 	// 上游读经 progressReader 记入看门狗：read-timeout（无新增数据超时）语义与客户端
 	// 流式路径一致，慢速但持续传输的大 blob 不会被误砍；res.body 为 nil 表示探测期已到
 	// EOF / 无实体响应（与 fetchViaCandidatesStreaming 的保护一致），直接走 EOF 收尾
-	if res.body != nil {
+	if !chunkHandled && res.body != nil {
 		pr := &progressReader{r: res.body, wd: res.wd}
 		buf := make([]byte, streamChunkSize)
 		for {
 			n, rerr := pr.Read(buf)
 			if n > 0 {
+				// P0-1 / 全局限速：预取单流读点同样计入 netRecv 并受限速器约束
+				_ = chunkNetRecvThrottle(req.Context(), int64(n))
 				if err := ent.writeBroadcast(buf[:n]); err != nil {
 					return fail(fmt.Errorf("预取流式回源写临时文件失败（%s）: %w", res.url, err))
 				}

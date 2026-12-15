@@ -1,0 +1,497 @@
+// reslice.go —— A 级卡顿判定与再分片（手工记录「[A级目标]卡顿时」）。
+//
+// 判定条件（同时成立，仅 A 级 run 生效，B 不触发）：
+//  1. 客户端进度 c=run.next 落在某原定分片内；
+//  2. 平均速度可用：1s 窗口采样、至少 3 个有效样本（参考 aria2）；连续 2 个窗口零增长
+//     判为停滞（客户端不读/暂停，非上游慢）→ 不再分片、不换源；
+//  3. 片速 v_k 低于阈值：默认按公平份额归一化 v_k < ratio × v_avg / lanes_eff（ratio
+//     默认 0.60；单路时等价字面 60%），可配置 a-slow-share-normalize=false 切回字面；
+//     <30%（a-severe-ratio）记严重慢速日志；
+//  4. 5 秒预估公式：v_pred=min(v_k, v_avg/lanes_eff)，c5=c+ceil(5s×v_pred)；
+//     新分片起点 R0 向上对齐块边界，第二新片起点 R1=R0+常规片大小；原片收缩到
+//     min(原终点, R1-1)，即原片下载到第 2 个新分片开始位置停止；
+//  5. 防抖：每 run 最多 maxReslice（默认 2）次，间隔 ≥ reslice-min-interval（默认 3s）。
+//
+// 合并去重：新网格与原片重叠区可能同时下载；合并游标仍按 run.next 严格有序输出，重复
+// 到达的字节在 trimDuplicateTasksLocked 中按绝对偏移丢弃并计入冗余（netRecv-netEff），
+// 绝不重复写客户端/缓存，也不触发越界错误。
+
+package proxy
+
+import (
+	"math"
+	"time"
+)
+
+// clientProgressSampler A 级客户端进度/平均速度采样器（1s 窗口，≥3 样本可用）。
+type clientProgressSampler struct {
+	// windowStart 当前采样窗口起点。
+	windowStart time.Time
+	// lastClient 上一窗口结束时客户端已交付字节（run.next）。
+	lastClient int64
+	// lastShardRecv 上一窗口结束时游标所在分片累计接收字节。
+	lastShardRecv int64
+	// samples 有效速度样本数（客户端有推进的窗口）。
+	samples int
+	// recent 最近若干窗口的客户端速率（bytes/s），用于平均速度。
+	recent []float64
+	// avgBps 平均速度（recent 均值）。
+	avgBps float64
+	// lastShardBps 最近一窗口游标分片接收速率（bytes/s）。
+	lastShardBps float64
+	// stalledWindows 连续零增长窗口数（≥2 判停滞）。
+	stalledWindows int
+}
+
+// observe 喂入一次窗口采样（纯函数，供单测直接验证）：
+//   - delivered 当前客户端已交付绝对偏移；
+//   - shardReceived 当前游标分片累计接收字节；
+//   - avgWindow 采样窗口（默认 1s）；返回本窗口客户端速率与片速率。
+func (s *clientProgressSampler) observe(delivered, shardReceived int64, now time.Time, avgWindow time.Duration) (clientBps, shardBps float64) {
+	if avgWindow <= 0 {
+		avgWindow = time.Second
+	}
+	if s.windowStart.IsZero() {
+		s.windowStart = now
+		s.lastClient = delivered
+		s.lastShardRecv = shardReceived
+		return 0, 0
+	}
+	elapsed := now.Sub(s.windowStart)
+	if elapsed < avgWindow {
+		return 0, 0
+	}
+	secs := elapsed.Seconds()
+	clientDelta := delivered - s.lastClient
+	shardDelta := shardReceived - s.lastShardRecv
+	if clientDelta < 0 {
+		clientDelta = 0
+	}
+	if shardDelta < 0 {
+		shardDelta = 0
+	}
+	clientBps = float64(clientDelta) / secs
+	shardBps = float64(shardDelta) / secs
+	if clientDelta <= 0 {
+		s.stalledWindows++
+	} else {
+		s.stalledWindows = 0
+		s.samples++
+		s.recent = append(s.recent, clientBps)
+		if len(s.recent) > 8 {
+			s.recent = s.recent[len(s.recent)-8:]
+		}
+		sum := 0.0
+		for _, v := range s.recent {
+			sum += v
+		}
+		s.avgBps = sum / float64(len(s.recent))
+	}
+	s.lastClient = delivered
+	s.lastShardRecv = shardReceived
+	s.lastShardBps = shardBps
+	s.windowStart = now
+	return clientBps, shardBps
+}
+
+// avgAvailable 平均速度样本数是否达到可用阈值。
+func (s *clientProgressSampler) avgAvailable(need int) bool {
+	if need <= 0 {
+		need = 3
+	}
+	return s.samples >= need && s.avgBps > 0
+}
+
+// findShardAtLocked 返回覆盖绝对偏移 off 的存活分片（优先最高代数/reslice 新片；
+// run.mu 下调用）。
+func (run *chunkDownloadRun) findShardAtLocked(off int64) (int, *chunkShard) {
+	ab := run.ab
+	if ab == nil {
+		return -1, nil
+	}
+	bestIdx := -1
+	var best *chunkShard
+	for i := len(ab.shards) - 1; i >= 0; i-- {
+		sh := ab.shards[i]
+		if sh == nil || sh.end < sh.start {
+			continue
+		}
+		if off >= sh.start && off <= sh.end {
+			if best == nil || sh.gen > best.gen {
+				bestIdx, best = i, sh
+			}
+		}
+	}
+	return bestIdx, best
+}
+
+// resliceLocalProgressLocked 按当前游标找到分片并返回 (idx, shard, shardRecv)。
+func (run *chunkDownloadRun) resliceLocalProgressLocked() (int, *chunkShard, int64) {
+	idx, sh := run.findShardAtLocked(run.next)
+	if sh == nil {
+		return -1, nil, 0
+	}
+	return idx, sh, sh.received
+}
+
+// resliceTick A 级卡顿采样/判定/再分片入口（merge 周期调用；仅 A 级 + 总开关 + 子开关）：
+// 采样与判定在 run.mu 下完成，应用再分片后唤醒等待方。返回是否执行了再分片。
+func (run *chunkDownloadRun) resliceTick(now time.Time) bool {
+	ab := run.ab
+	if ab == nil || !ab.resliceEnabled || ab.level != levelA || run.aborted {
+		return false
+	}
+	run.mu.Lock()
+	if run.aborted || ab.done || run.next > run.planEnd {
+		run.mu.Unlock()
+		return false
+	}
+	if !ab.sampler.windowStart.IsZero() && now.Sub(ab.sampler.windowStart) < run.abAvgWindow() {
+		run.mu.Unlock()
+		return false
+	}
+	idx, sh, shRecv := run.resliceLocalProgressLocked()
+	if sh == nil {
+		run.mu.Unlock()
+		return false
+	}
+	clientBps, shardBps := ab.sampler.observe(run.next, shRecv, now, run.abAvgWindow())
+	_ = clientBps
+	// 停滞判定：连续 2 个零增长窗口不触发再分片（客户端不读，非上游慢）。
+	if ab.sampler.stalledWindows >= 2 {
+		if ab.lastProgressNote.IsZero() || now.Sub(ab.lastProgressNote) >= 2*time.Second {
+			ab.lastProgressNote = now
+			run.s.log.Info("A级停滞（客户端进度不推进，不触发再分片）",
+				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+					"shard", sh.index, "cursor", run.next,
+					"stalled_windows", ab.sampler.stalledWindows)...)
+		}
+		run.mu.Unlock()
+		return false
+	}
+	if !ab.sampler.avgAvailable(run.abAvgSamples()) {
+		run.mu.Unlock()
+		return false
+	}
+	if ab.maxReslice <= 0 || ab.resliceCount >= ab.maxReslice {
+		run.mu.Unlock()
+		return false
+	}
+	if !ab.lastResliceAt.IsZero() && now.Sub(ab.lastResliceAt) < ab.resliceMinInterval {
+		run.mu.Unlock()
+		return false
+	}
+	lanesEff := run.active
+	if run.desired > lanesEff {
+		lanesEff = run.desired
+	}
+	if lanesEff < 1 {
+		lanesEff = 1
+	}
+	vAvg := ab.sampler.avgBps
+	vk := shardBps
+	thr := aSlowThreshold(vAvg, lanesEff, run.abSlowRatioVal(), run.abSlowNormalizeVal())
+	if vk <= 0 || vk >= thr {
+		run.mu.Unlock()
+		return false
+	}
+	severe := vk < run.abSevereRatioVal()*vAvg/float64(lanesEff)
+	if severe {
+		run.s.log.Info("A级卡顿判定：严重慢速",
+			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+				"shard", sh.index, "cursor", run.next,
+				"v_shard", int64(vk), "v_avg", int64(vAvg),
+				"lanes_eff", lanesEff, "thr_k", int64(thr),
+				"severe_ratio", run.abSevereRatioVal())...)
+	}
+	dec, ok := computeResliceDecision(run.next, run.planStart, run.planEnd,
+		sh.start, sh.end, run.wsBlockSize, run.shardSize, vk, vAvg, lanesEff,
+		run.abSlowForecast(), sh.index)
+	if !ok {
+		run.mu.Unlock()
+		return false
+	}
+	unlockAndNotify := run.applyResliceLocked(dec, idx, sh, now, vk, vAvg, lanesEff, thr)
+	run.mu.Unlock()
+	if unlockAndNotify {
+		run.notifyALevelStats()
+		run.broadcast()
+		run.ensureLanes()
+	}
+	return unlockAndNotify
+}
+
+// applyResliceLocked 应用一次再分片方案（run.mu 下调用；返回是否应用成功）：
+//   - 原分片收缩到 OldEndAfter（R1-1 或原终点），标记 resliced；
+//   - 原分片终点之后的旧任务作废（关闭连接/释放缓冲槽/跳过合并）；
+//   - 追加新网格分片与块任务（新代数，合并时优先使用新网格驱动游标）；
+//   - 重叠区原任务保留为低优先级路径，其已收字节由 trimDuplicateTasksLocked 丢弃计数。
+func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx int, sh *chunkShard,
+	now time.Time, vk, vAvg float64, lanesEff int, thr float64) bool {
+	ab := run.ab
+	if ab == nil || sh == nil || len(dec.NewShards) == 0 {
+		return false
+	}
+	if run.aborted || ab.done {
+		return false
+	}
+	gen := 0
+	for _, s := range ab.shards {
+		if s != nil && s.gen > gen {
+			gen = s.gen
+		}
+	}
+	newGen := gen + 1
+	oldEndBefore := sh.end
+	oldEndAfter := dec.OldEndAfter
+	if oldEndAfter > oldEndBefore {
+		oldEndAfter = oldEndBefore
+	}
+	if oldEndAfter < sh.start {
+		return false
+	}
+	sh.resliced = true
+	sh.originalEnd = oldEndBefore
+	sh.end = oldEndAfter
+	// 作废原分片终点之后的旧任务 + 所有被新网格覆盖的原后续分片任务
+	var closes []*probeResult
+	for _, t := range run.tasks {
+		if t == nil || t.abandoned {
+			continue
+		}
+		if t.start > oldEndAfter && t.start >= dec.R0 {
+			if t.res != nil {
+				closes = append(closes, t.res)
+				t.res = nil
+			}
+			t.abandoned = true
+			run.releaseWSBufferSlotLocked(t)
+		} else if t.start > oldEndAfter && t.shardIndex == sh.index {
+			if t.res != nil {
+				closes = append(closes, t.res)
+				t.res = nil
+			}
+			t.abandoned = true
+			run.releaseWSBufferSlotLocked(t)
+		} else if t.shardIndex > sh.index && t.start >= dec.R0 {
+			// 后续原分片被新网格覆盖：作废
+			if t.res != nil {
+				closes = append(closes, t.res)
+				t.res = nil
+			}
+			t.abandoned = true
+			run.releaseWSBufferSlotLocked(t)
+		}
+	}
+	// 追加新网格分片与块
+	blockSize := run.wsBlockSize
+	if blockSize <= 0 {
+		blockSize = defaultChunkedDownloadBlockSizeVal()
+	}
+	for _, rg := range dec.NewShards {
+		blocks := planShardBlocks([]chunkRange{rg}, blockSize)
+		if len(blocks) == 0 {
+			continue
+		}
+		newShard := &chunkShard{
+			index:       len(ab.shards),
+			start:       rg.start,
+			end:         rg.end,
+			originalEnd: rg.end,
+			gen:         newGen,
+		}
+		for _, pb := range blocks {
+			idx := len(run.tasks)
+			t := &chunkTask{
+				index:      idx,
+				start:      pb.start,
+				end:        pb.end,
+				state:      chunkTaskPending,
+				shardIndex: newShard.index,
+				resliceGen: newGen,
+			}
+			run.tasks = append(run.tasks, t)
+			newShard.blocks = append(newShard.blocks, t)
+		}
+		ab.shards = append(ab.shards, newShard)
+	}
+	if run.wsSparse != nil {
+		run.wsSparse.grow(len(run.tasks))
+	}
+	ab.resliceCount++
+	ab.lastResliceAt = now
+	run.levelStatsDirty = true
+	run.cond.Broadcast()
+	// 被作废旧任务的连接在锁外关闭（幂等；不持 run.mu 调 Close）
+	for _, res := range closes {
+		go res.Close()
+	}
+	run.s.log.Info("A级卡顿判定：触发再分片（原分片在第 2 新片起点停止，重叠区丢弃计冗余）",
+		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+			"shard", sh.index, "cursor", dec.C,
+			"v_shard", int64(vk), "v_avg", int64(vAvg),
+			"lanes_eff", lanesEff, "thr_k", int64(thr),
+			"c5", dec.C5, "r0", dec.R0, "r1", dec.R1,
+			"old_end_before", dec.OldEndBefore, "old_end_after", dec.OldEndAfter,
+			"new_shards", len(dec.NewShards), "reslice_seq", ab.resliceCount,
+			"dropped_bytes", ab.droppedBytes)...)
+	// 新分片立即参与并发：在锁外（由调用方）ensureLanes，这里只标记需要唤醒。
+	return true
+}
+
+// trimDuplicateTasksLocked 按当前游标丢弃重叠/重复任务中已交付的前缀字节（run.mu 下调用）：
+//   - 同一绝对偏移可能被原分片（reslice 保留的重叠路径）与新网格双方接收；
+//   - 游标已交付的字节从非驱动路径丢弃并计入 droppedBytes（冗余），绝不再写客户端/缓存；
+//   - 运行中任务的 start/received 同增同减，保证其上游流读取偏移（start+received）不变；
+//   - 校验中/已校验任务不在此处裁剪（等待校验结果/交付后再由合并游标自然跳过）。
+func (run *chunkDownloadRun) trimDuplicateTasksLocked() {
+	ab := run.ab
+	if ab == nil {
+		return
+	}
+	next := run.next
+	for _, t := range run.tasks {
+		if t == nil || t.abandoned || t.verifying || t.verified {
+			continue
+		}
+		if t.start >= next {
+			continue
+		}
+		if t.state == chunkTaskDone || t.state == chunkTaskFailed {
+			continue
+		}
+		delivered := next - t.start
+		if delivered <= 0 {
+			continue
+		}
+		adv := delivered
+		if adv > t.received {
+			adv = t.received
+		}
+		if adv <= 0 {
+			continue
+		}
+		remaining := t.length() - adv
+		if remaining <= 0 {
+			// 整个任务已被其它路径交付：作废并释放缓冲槽/连接
+			t.buf = nil
+			t.bufBytes = 0
+			t.abandoned = true
+			t.state = chunkTaskDone
+			t.received = 0
+			run.releaseWSBufferSlotLocked(t)
+			if t.res != nil {
+				res := t.res
+				t.res = nil
+				go res.Close()
+			}
+			ab.droppedBytes += adv
+			continue
+		}
+		// 从缓冲头部裁掉 adv 字节（与 start 同步推进，保持上游流偏移不变）
+		drop := adv
+		for drop > 0 && len(t.buf) > 0 {
+			head := t.buf[0]
+			if int64(len(head)) <= drop {
+				drop -= int64(len(head))
+				t.bufBytes -= len(head)
+				t.buf = t.buf[1:]
+				continue
+			}
+			head = head[drop:]
+			t.buf[0] = head
+			t.bufBytes -= int(drop)
+			drop = 0
+		}
+		t.start += adv
+		if t.received >= adv {
+			t.received -= adv
+		} else {
+			t.received = 0
+		}
+		ab.droppedBytes += adv
+		// 缓冲长度必须与 received 对齐：若已收的全部被裁掉（received=0）则清空缓冲；
+		// 残余缓冲只保留未交付部分（由 appendBlock 维护 bufBytes）。
+		if t.received == 0 {
+			t.buf = nil
+			t.bufBytes = 0
+		} else if t.bufBytes > int(t.received) {
+			cut := int64(t.bufBytes) - t.received
+			// 从头部再裁 cut 字节（不应发生，防御性收敛）
+			for cut > 0 && len(t.buf) > 0 {
+				head := t.buf[0]
+				if int64(len(head)) <= cut {
+					cut -= int64(len(head))
+					t.bufBytes -= len(head)
+					t.buf = t.buf[1:]
+					continue
+				}
+				t.buf[0] = head[cut:]
+				t.bufBytes -= int(cut)
+				cut = 0
+			}
+		}
+	}
+}
+
+// resliceForecastBytes 返回 5 秒预估增量（测试/日志用纯函数）：ceil(forecast×min(vk,vavg/lanes))。
+func resliceForecastBytes(vk, vAvg float64, lanes int, forecast time.Duration) int64 {
+	if lanes < 1 {
+		lanes = 1
+	}
+	if forecast <= 0 || vk <= 0 || vAvg <= 0 {
+		return 0
+	}
+	vPred := math.Min(vk, vAvg/float64(lanes))
+	return int64(math.Ceil(forecast.Seconds() * vPred))
+}
+
+// run.abAvgWindow 当前 run 生效的采样窗口。
+func (run *chunkDownloadRun) abAvgWindow() time.Duration {
+	if run.eff.ChunkedDownloadAvgWindow > 0 {
+		return run.eff.ChunkedDownloadAvgWindow
+	}
+	return time.Second
+}
+
+// run.abAvgSamples 当前 run 生效的平均速度最少样本数。
+func (run *chunkDownloadRun) abAvgSamples() int {
+	if run.eff.ChunkedDownloadAvgSamples > 0 {
+		return run.eff.ChunkedDownloadAvgSamples
+	}
+	return 3
+}
+
+// run.abSlowForecast 当前 run 生效的卡顿预估时长。
+func (run *chunkDownloadRun) abSlowForecast() time.Duration {
+	if run.eff.ChunkedDownloadSlowForecast > 0 {
+		return run.eff.ChunkedDownloadSlowForecast
+	}
+	return 5 * time.Second
+}
+
+// run.abSlowRatioVal 当前 run 生效的卡顿阈值比例（默认 0.60）。
+func (run *chunkDownloadRun) abSlowRatioVal() float64 {
+	if v := run.eff.ChunkedDownloadASlowRatio; v > 0 && v <= 1 {
+		return v
+	}
+	return 0.60
+}
+
+// run.abSevereRatioVal 当前 run 生效的严重慢速比例（默认 0.30）。
+func (run *chunkDownloadRun) abSevereRatioVal() float64 {
+	if v := run.eff.ChunkedDownloadASevereRatio; v > 0 && v <= 1 {
+		return v
+	}
+	return 0.30
+}
+
+// run.abSlowNormalizeVal 当前 run 是否采用公平份额归一化（默认 true）。
+func (run *chunkDownloadRun) abSlowNormalizeVal() bool {
+	// 直接构造 Options 的测试/路径：字段零值为 false 时按默认 true 处理会与显式 false
+	// 歧义；约定 Options 必须经 config.ResolveOptions 或显式设置。为保持默认规划口径，
+	// 只有当 eff 显式关闭（且总开关配置来自 ResolveOptions 默认 true）才关闭：
+	// 这里用 ChunkedDownloadMultiSourceAB 模式下的默认 true 语义——由 newChunkDownloadRun
+	// 写入 abSlowNormalize 快照更明确，见 run.abSlowNormalize。
+	return run.abSlowNormalize
+}

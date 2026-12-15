@@ -203,6 +203,17 @@ func (b *chunkBitSet) count() int {
 	return n
 }
 
+// grow 扩容位图到至少 n 位（保留已有位；A 卡顿再分片追加新块时使用）。
+func (b *chunkBitSet) grow(n int) {
+	if b == nil || n <= b.bits {
+		return
+	}
+	words := make([]uint64, (n+63)/64)
+	copy(words, b.words)
+	b.words = words
+	b.bits = n
+}
+
 // wsSparseState 运行内稀疏块状态：done 位图记录已校验通过的块（乱序完成也成立），
 // hashes 记录每块摘要（有校验时用于副本一致性对账/观测）。只在 run.mu 下读写。
 type wsSparseState struct {
@@ -244,6 +255,14 @@ func (s *wsSparseState) doneCount() int {
 		return 0
 	}
 	return s.done.count()
+}
+
+// grow 扩容稀疏状态以容纳追加的块（reslice 新网格）。
+func (s *wsSparseState) grow(n int) {
+	if s == nil || s.done == nil {
+		return
+	}
+	s.done.grow(n)
 }
 
 // wsWorkerState 一个 lane worker 的本地队列与进度状态。
@@ -714,13 +733,14 @@ func (run *chunkDownloadRun) ensureLanesWSLocked() {
 		if src == nil {
 			return
 		}
-		if !chunkQuota.acquireQuota(quotaKindA) {
+		ticket, ok := run.acquireRunQuota()
+		if !ok {
 			return
 		}
 		wid := run.ws.registerWorker()
 		task := run.wsClaimTaskLocked(wid, src)
 		if task == nil {
-			chunkQuota.releaseQuota(quotaKindA)
+			ticket.release()
 			run.wsWorkerExitLocked(wid)
 			return
 		}
@@ -740,20 +760,20 @@ func (run *chunkDownloadRun) ensureLanesWSLocked() {
 				"per_source", run.perSource, "per_source_fast", run.fastPerSource,
 				"tier", src.tier.String(),
 				"quota_used", chunkQuota.snapshot().used)...)
-		go func(task *chunkTask, src *chunkSource, useWinner bool, wid int) {
+		go func(task *chunkTask, src *chunkSource, useWinner bool, wid int, ticket *quotaTicket) {
 			released := false
 			release := func() {
 				if released {
 					return
 				}
 				released = true
-				chunkQuota.releaseQuota(quotaKindA)
+				ticket.release()
 			}
 			defer release()
 			run.lane(task, src, useWinner, wid)
 			release()
 			run.laneExit(src, wid)
-		}(task, src, useWinner, wid)
+		}(task, src, useWinner, wid, ticket)
 	}
 }
 

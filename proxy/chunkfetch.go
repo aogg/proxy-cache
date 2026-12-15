@@ -561,7 +561,7 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 		if run.wsMode && workerID > 0 {
 			run.ws.markSlow(workerID, false)
 		}
-		if run.aborted || run.completedLocked() || src == nil || src.removed {
+		if run.aborted || run.completedLocked() || src == nil || src.removed || run.abIsPausedLocked() {
 			run.mu.Unlock()
 			return
 		}
@@ -636,6 +636,12 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		if run.isAborted() {
 			return
 		}
+		// B 级被 A 抢占暂停：保留已收前缀、任务重新排队（不标坏源、不计失败），
+		// lane 随后退出并归还票；门禁/额度恢复后由 maybeResumeB 续拉。
+		if run.isPausedB() {
+			run.requeueTask(task)
+			return
+		}
 		// 该片绑定的源已在「预探测按实测吞吐收敛」中被剔除：立刻把片（从 received 续拉）
 		// 交还队列给快源，绝不在被判慢的源上继续占带宽（也不发新的 Range 请求）。
 		if run.taskSourcePruned(task) {
@@ -658,9 +664,19 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				return
 			}
 		}
-		// 首分片竞速（chunked-download-shard-race）：先由 chunkrace.go 决定保留哪一路；
-		// handled=true 表示本任务已被竞速流程处理（完成/失败/重新排队）。
-		if attempt == 0 && useWinner && run.shardRace {
+		// 竞速策略A（总开关开启时）：所有分片（A/B）首块按 5% 门槛先到者保留、落败路
+		// 立即取消并只计 netRecv；总开关关闭时保持旧首片竞速 raceFirstTask 原样。
+		if attempt == 0 && run.ab != nil {
+			if run.isPausedB() {
+				run.requeueTask(task)
+				return
+			}
+			if run.raceShardTask(task, src, useWinner) {
+				return
+			}
+		} else if attempt == 0 && useWinner && run.shardRace {
+			// 首分片竞速（chunked-download-shard-race）：先由 chunkrace.go 决定保留哪一路；
+			// handled=true 表示本任务已被竞速流程处理（完成/失败/重新排队）。
 			if handled := run.raceFirstTask(task, src); handled {
 				return
 			}
@@ -680,6 +696,11 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		stream, usedWinner, err := run.openTaskStream(task, offset, src, useWinner)
 		if err != nil {
 			if errors.Is(err, errChunkAborted) {
+				return
+			}
+			if run.isPausedB() {
+				// 暂停导致的取消/关闭连接不是源失败
+				run.requeueTask(task)
 				return
 			}
 			// 建连/取响应头阶段失败（DNS / 连接 / TLS / 代理）：该源不能承担分片，
@@ -794,6 +815,11 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 				run.taskStart(task), run.taskEnd(task), run.taskReceived(task), run.taskLength(task))
 		}
 		if errors.Is(readErr, errChunkAborted) || errors.Is(readErr, errChunkAbandoned) {
+			return
+		}
+		if errors.Is(readErr, errChunkPaused) {
+			// B 被 A 抢占暂停：保留已收前缀重新排队，不标坏源/不计失败
+			run.requeueTask(task)
 			return
 		}
 		if errors.Is(readErr, errChunkYield) || errors.Is(readErr, errChunkSourcePruned) {
@@ -1057,6 +1083,10 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 		if run.taskAbandoned(task) {
 			return errChunkAbandoned
 		}
+		// B 级暂停：在块边界/读前收手（保留已收前缀，不在中途丢弃缓冲）
+		if run.isPausedB() {
+			return errChunkPaused
+		}
 		// 该片绑定的源已被预探测收敛剔除（实测太慢）：立即收手，把片从 received 交还队列，
 		// 由快源接着拉——绝不在被判慢的源上继续读。
 		if run.taskSourcePruned(task) {
@@ -1075,6 +1105,9 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 			}
 			if run.isAborted() {
 				return errChunkAborted
+			}
+			if run.isPausedB() {
+				return errChunkPaused
 			}
 			return errChunkYield
 		} else if waited > 0 {
@@ -1102,6 +1135,9 @@ func (run *chunkDownloadRun) readTask(task *chunkTask, src *chunkSource, stream 
 			watch.note(int64(n))
 		}
 		if rerr != nil {
+			if run.isPausedB() {
+				return errChunkPaused
+			}
 			if errors.Is(rerr, io.EOF) {
 				if run.taskReceived(task) >= run.taskLength(task) {
 					return nil
@@ -1131,10 +1167,31 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 		return errChunkAbandoned
 	}
 	err := task.appendLocked(p)
+	progressedChanged := false
+	gateJustOpened := false
 	if err == nil {
 		// 全局聚合速率的采样源（慢分片看门狗）：这里累加的是「真的从上游收到的字节」，
 		// 与「写给客户端的字节」（自适应窗口口径）是两个维度，不能混用。
 		run.recvTotal += int64(len(p))
+		if run.ab != nil && task.shardIndex >= 0 && task.shardIndex < len(run.ab.shards) {
+			sh := run.ab.shards[task.shardIndex]
+			if sh != nil {
+				sh.received += int64(len(p))
+				if !sh.progressed {
+					sh.progressed = true
+					progressedChanged = true
+				}
+				if task.shardIndex == 0 && run.ab.firstGateActive && !run.ab.firstGateOpen {
+					wasOpen := run.ab.firstGateOpen
+					if run.ab.firstGateBytes <= 0 || sh.received >= run.ab.firstGateBytes {
+						run.openFirstGateLocked(time.Now(), "threshold")
+					}
+					if !wasOpen && run.ab.firstGateOpen {
+						gateJustOpened = true
+					}
+				}
+			}
+		}
 		if task.received >= task.length() && (!(run.wsMode && run.wsVerify) || task.fallbackStream) {
 			// work-stealing 开启后台校验时：读满只代表「下载完成」，必须等后台校验通过
 			// 置 verified 后才由 finishTask/handleWSVerifyResult 标记 Done。
@@ -1145,6 +1202,13 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 		}
 	}
 	run.mu.Unlock()
+	if progressedChanged && run.ab != nil && run.ab.level == levelA {
+		// 首次出现进度的分片数变化 → 更新 B 门禁统计（锁外调用 levelManager）
+		run.notifyALevelStats()
+	}
+	if gateJustOpened {
+		go run.ensureLanes()
+	}
 	run.broadcast()
 	return err
 }
@@ -1169,7 +1233,7 @@ func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStrea
 			limit = l
 		}
 	}
-	for !run.aborted && !task.abandoned && !run.taskSourcePrunedLocked(task) &&
+	for !run.aborted && !task.abandoned && !run.abIsPausedLocked() && !run.taskSourcePrunedLocked(task) &&
 		task.bufBytes >= int(limit) && task.received < task.length() {
 		// 缓冲满且游标所在的片没人拉：立刻让路（否则后片占着 lane 与前片缓冲互相等死）
 		if task.start > run.next && run.cursorNeedsLaneLocked() {

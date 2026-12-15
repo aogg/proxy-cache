@@ -1452,6 +1452,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 				for {
 					rd, rerr := fr.body.Read(buf)
 					if rd > 0 {
+						_ = chunkNetRecvThrottle(context.Background(), int64(rd))
 						if werr := writeFallback(buf[:rd]); werr != nil {
 							return nil, true, werr
 						}
@@ -1905,6 +1906,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		for {
 			rd, rdErr := pr.Read(buf)
 			if rd > 0 {
+				_ = chunkNetRecvThrottle(context.Background(), int64(rd))
 				if aerr := writeRemainChunk(buf[:rd]); aerr != nil {
 					return fail(fmt.Errorf("blob 半截续传写半截文件失败（%s）: %w", upRes.url, aerr))
 				}

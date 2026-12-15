@@ -317,8 +317,14 @@ func AutoChunkShardSize(total int64) int64 {
 		size = 4 << 20
 	case total < 4<<30:
 		size = 8 << 20
-	case total >= 16<<30:
+	case total < 16<<30:
+		size = 16 << 20
+	case total < 64<<30:
 		size = 32 << 20
+	case total < 256<<30:
+		size = 64 << 20
+	default:
+		size = 100 << 20
 	}
 	return ClampChunkShardSize(size)
 }
@@ -864,6 +870,29 @@ type DomainRule struct {
 	// chunked-download-tail-race-blocks）：nil（未配置）沿用全局；显式 0 = 回落默认 2
 	//（不继承全局）；非 0 范围 [1, 8]。
 	ChunkedDownloadTailRaceBlocks *int `yaml:"chunked-download-tail-race-blocks"`
+	// 多源分片 + A/B 分层 + 竞速策略A（总开关默认 false；语义同全局同名键）
+	ChunkedDownloadMultiSourceAB        *bool     `yaml:"chunked-download-multi-source-ab"`
+	ChunkedDownloadMultiSourceShard     *bool     `yaml:"chunked-download-multi-source-shard"`
+	ChunkedDownloadABScheduling         *bool     `yaml:"chunked-download-ab-scheduling"`
+	ChunkedDownloadFirstShardFastpath   *bool     `yaml:"chunked-download-first-shard-fastpath"`
+	ChunkedDownloadRaceStrategyAEnabled *bool     `yaml:"chunked-download-race-strategy-a-enabled"`
+	ChunkedDownloadASlowResliceEnabled  *bool     `yaml:"chunked-download-a-slow-reslice-enabled"`
+	ChunkedDownloadBShardEnabled        *bool     `yaml:"chunked-download-b-shard-enabled"`
+	ChunkedDownloadFirstRaceGateBytes   *Bytes    `yaml:"chunked-download-first-race-gate-bytes"`
+	ChunkedDownloadFirstRaceGateTimeout *Duration `yaml:"chunked-download-first-race-gate-timeout"`
+	ChunkedDownloadRaceStrategyARatio   *float64  `yaml:"chunked-download-race-strategy-a-ratio"`
+	ChunkedDownloadRaceSources          *int      `yaml:"chunked-download-race-sources"`
+	ChunkedDownloadASlowRatio           *float64  `yaml:"chunked-download-a-slow-ratio"`
+	ChunkedDownloadASevereRatio         *float64  `yaml:"chunked-download-a-severe-ratio"`
+	ChunkedDownloadASlowShareNormalize  *bool     `yaml:"chunked-download-a-slow-share-normalize"`
+	ChunkedDownloadAvgSamples           *int      `yaml:"chunked-download-avg-samples"`
+	ChunkedDownloadAvgWindow            *Duration `yaml:"chunked-download-avg-window"`
+	ChunkedDownloadSlowForecast         *Duration `yaml:"chunked-download-slow-forecast"`
+	ChunkedDownloadMaxReslice           *int      `yaml:"chunked-download-max-reslice"`
+	ChunkedDownloadResliceMinInterval   *Duration `yaml:"chunked-download-reslice-min-interval"`
+	ChunkedDownloadBGateRatio           *float64  `yaml:"chunked-download-b-gate-ratio"`
+	ChunkedDownloadBGateHysteresis      *Duration `yaml:"chunked-download-b-gate-hysteresis"`
+	ChunkedDownloadBResumeTTL           *Duration `yaml:"chunked-download-b-resume-ttl"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
 	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
@@ -1217,6 +1246,34 @@ type Config struct {
 	// ChunkedDownloadTailRaceBlocks 尾部竞速参与的末尾块数：默认 2，允许 [1, 8]；
 	// 0 = 默认。仅在 work-stealing 开启时生效。
 	ChunkedDownloadTailRaceBlocks *int `yaml:"chunked-download-tail-race-blocks"`
+	// 多源分片 + A/B 分层 + 竞速策略A（默认总开关 false：关闭时完全保持旧路径）
+	ChunkedDownloadMultiSourceAB        *bool     `yaml:"chunked-download-multi-source-ab"`
+	ChunkedDownloadMultiSourceShard     *bool     `yaml:"chunked-download-multi-source-shard"`
+	ChunkedDownloadABScheduling         *bool     `yaml:"chunked-download-ab-scheduling"`
+	ChunkedDownloadFirstShardFastpath   *bool     `yaml:"chunked-download-first-shard-fastpath"`
+	ChunkedDownloadRaceStrategyAEnabled *bool     `yaml:"chunked-download-race-strategy-a-enabled"`
+	ChunkedDownloadASlowResliceEnabled  *bool     `yaml:"chunked-download-a-slow-reslice-enabled"`
+	ChunkedDownloadBShardEnabled        *bool     `yaml:"chunked-download-b-shard-enabled"`
+	ChunkedDownloadFirstRaceGateBytes   *Bytes    `yaml:"chunked-download-first-race-gate-bytes"`
+	ChunkedDownloadFirstRaceGateTimeout *Duration `yaml:"chunked-download-first-race-gate-timeout"`
+	ChunkedDownloadRaceStrategyARatio   *float64  `yaml:"chunked-download-race-strategy-a-ratio"`
+	ChunkedDownloadRaceSources          *int      `yaml:"chunked-download-race-sources"`
+	ChunkedDownloadASlowRatio           *float64  `yaml:"chunked-download-a-slow-ratio"`
+	ChunkedDownloadASevereRatio         *float64  `yaml:"chunked-download-a-severe-ratio"`
+	ChunkedDownloadASlowShareNormalize  *bool     `yaml:"chunked-download-a-slow-share-normalize"`
+	ChunkedDownloadAvgSamples           *int      `yaml:"chunked-download-avg-samples"`
+	ChunkedDownloadAvgWindow            *Duration `yaml:"chunked-download-avg-window"`
+	ChunkedDownloadSlowForecast         *Duration `yaml:"chunked-download-slow-forecast"`
+	ChunkedDownloadMaxReslice           *int      `yaml:"chunked-download-max-reslice"`
+	ChunkedDownloadResliceMinInterval   *Duration `yaml:"chunked-download-reslice-min-interval"`
+	ChunkedDownloadBGateRatio           *float64  `yaml:"chunked-download-b-gate-ratio"`
+	ChunkedDownloadBGateHysteresis      *Duration `yaml:"chunked-download-b-gate-hysteresis"`
+	ChunkedDownloadBResumeTTL           *Duration `yaml:"chunked-download-b-resume-ttl"`
+	// 进程级（无规则级）：A 保底票数、B 上限、全局限速（bytes/s，0 = 不限速）与 burst
+	ChunkedDownloadAFloor               *int   `yaml:"chunked-download-a-floor"`
+	ChunkedDownloadBMax                 *int   `yaml:"chunked-download-b-max-inflight"`
+	ChunkedDownloadGlobalRateLimit      *Bytes `yaml:"chunked-download-global-rate-limit"`
+	ChunkedDownloadGlobalRateLimitBurst *Bytes `yaml:"chunked-download-global-rate-limit-burst"`
 	// DockerPrefetchEnabled docker 镜像 layer 异步预取开关（manifest 驱动，实现见 proxy
 	// 包 prefetch.go）：识别出「路径目标 GET /v2/<name>/manifests/<ref> 回源成功（HTTP 200
 	// 已写入缓存）且响应为单平台 image manifest」后，异步预取该镜像其余 layer blob 写入
@@ -1309,6 +1366,8 @@ type Config struct {
 	// envOverrides 是环境变量覆盖层（Load 阶段解析，ResolveOptions 末尾应用）。
 	// 不参与 YAML 解析、不写入配置文件——因此规则级配置无法盖掉 env（env 优先级最高）。
 	envOverrides chunkEnvOverrides
+	// abEnv 是 A/B 多源分片新配置的环境变量覆盖层（ResolveOptions 末尾应用）。
+	abEnv abEnvOverrides
 }
 
 // Options 是单次请求最终生效的配置（全局默认叠加命中的域名规则覆盖项）。
@@ -1459,6 +1518,59 @@ type Options struct {
 	ChunkedDownloadTailRaceEnabled bool
 	// ChunkedDownloadTailRaceBlocks 尾部竞速参与的末尾块数（默认 2；[1,8]）。
 	ChunkedDownloadTailRaceBlocks int
+	// ---- 多源分片 + A/B 分层 + 竞速策略A（总开关默认 false） ----
+	// ChunkedDownloadMultiSourceAB 新功能总开关（默认 false；关闭时走旧路径）。
+	ChunkedDownloadMultiSourceAB bool
+	// ChunkedDownloadMultiSourceShard 多源分片并发子开关（默认 true，仅总开关开时生效）。
+	ChunkedDownloadMultiSourceShard bool
+	// ChunkedDownloadABScheduling A/B 分层调度子开关（默认 true）。
+	ChunkedDownloadABScheduling bool
+	// ChunkedDownloadFirstShardFastpath 首个 A 首片快速路径子开关（默认 true）。
+	ChunkedDownloadFirstShardFastpath bool
+	// ChunkedDownloadRaceStrategyAEnabled 分片内竞速策略A子开关（默认 true）。
+	ChunkedDownloadRaceStrategyAEnabled bool
+	// ChunkedDownloadASlowResliceEnabled A 级卡顿再分片子开关（默认 true）。
+	ChunkedDownloadASlowResliceEnabled bool
+	// ChunkedDownloadBShardEnabled B 级走分片引擎子开关（默认 true）。
+	ChunkedDownloadBShardEnabled bool
+	// ChunkedDownloadFirstRaceGateBytes 首片放行闸门字节数（默认 256KB）。
+	ChunkedDownloadFirstRaceGateBytes int64
+	// ChunkedDownloadFirstRaceGateTimeout 首片闸门兜底超时（默认 1500ms）。
+	ChunkedDownloadFirstRaceGateTimeout time.Duration
+	// ChunkedDownloadRaceStrategyARatio 分片内竞速门槛比例（默认 0.05）。
+	ChunkedDownloadRaceStrategyARatio float64
+	// ChunkedDownloadRaceSources 分片内竞速路数（默认 2，范围 [2,3]）。
+	ChunkedDownloadRaceSources int
+	// ChunkedDownloadASlowRatio A 卡顿阈值（默认 0.60）。
+	ChunkedDownloadASlowRatio float64
+	// ChunkedDownloadASevereRatio 严重慢速阈值（默认 0.30）。
+	ChunkedDownloadASevereRatio float64
+	// ChunkedDownloadASlowShareNormalize A 卡顿是否按公平份额归一化（默认 true）。
+	ChunkedDownloadASlowShareNormalize bool
+	// ChunkedDownloadAvgSamples 平均速度最少样本数（默认 3）。
+	ChunkedDownloadAvgSamples int
+	// ChunkedDownloadAvgWindow 平均速度采样周期（默认 1s）。
+	ChunkedDownloadAvgWindow time.Duration
+	// ChunkedDownloadSlowForecast 卡顿预估秒数（默认 5s）。
+	ChunkedDownloadSlowForecast time.Duration
+	// ChunkedDownloadMaxReslice 每 run 最大再分片次数（默认 2）。
+	ChunkedDownloadMaxReslice int
+	// ChunkedDownloadResliceMinInterval 两次再分片最小间隔（默认 3s）。
+	ChunkedDownloadResliceMinInterval time.Duration
+	// ChunkedDownloadBGateRatio B 门禁比例（默认 0.5，严格超过）。
+	ChunkedDownloadBGateRatio float64
+	// ChunkedDownloadBGateHysteresis B 门禁迟滞（默认 2s）。
+	ChunkedDownloadBGateHysteresis time.Duration
+	// ChunkedDownloadBResumeTTL B 暂停位点有效期（默认 10m）。
+	ChunkedDownloadBResumeTTL time.Duration
+	// ChunkedDownloadGlobalRateLimit 全局限速 bytes/s（默认 0 = 不限速）。
+	ChunkedDownloadGlobalRateLimit int64
+	// ChunkedDownloadGlobalRateLimitBurst 限速 burst（0 = 1s 量级）。
+	ChunkedDownloadGlobalRateLimitBurst int64
+	// ChunkedDownloadAFloor A 级保底票数（默认 16）。
+	ChunkedDownloadAFloor int
+	// ChunkedDownloadBMax B 级总票上限（默认 24）。
+	ChunkedDownloadBMax int
 }
 
 // ChunkedSourcesMulti 本次请求是否启用多源分片（sources=multi）。
@@ -1737,6 +1849,17 @@ func (c *Config) Validate() error {
 		c.ChunkedDownloadTailRaceBlocks); err != nil {
 		return err
 	}
+	// 多源分片 + A/B 分层 + 竞速策略A 新配置校验（默认关闭，配错快速失败）。
+	if err := validateABConfig("", c.ChunkedDownloadFirstRaceGateBytes,
+		c.ChunkedDownloadFirstRaceGateTimeout, c.ChunkedDownloadRaceStrategyARatio,
+		c.ChunkedDownloadRaceSources, c.ChunkedDownloadASlowRatio, c.ChunkedDownloadASevereRatio,
+		c.ChunkedDownloadAvgSamples, c.ChunkedDownloadAvgWindow, c.ChunkedDownloadSlowForecast,
+		c.ChunkedDownloadMaxReslice, c.ChunkedDownloadResliceMinInterval,
+		c.ChunkedDownloadBGateRatio, c.ChunkedDownloadBGateHysteresis, c.ChunkedDownloadBResumeTTL,
+		c.ChunkedDownloadGlobalRateLimit, c.ChunkedDownloadGlobalRateLimitBurst,
+		c.ChunkedDownloadAFloor, c.ChunkedDownloadBMax); err != nil {
+		return err
+	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
 	// docker-prefetch-enabled: false 而非并发数，两者语义分离避免歧义）
 	if c.DockerPrefetchConcurrency != nil && *c.DockerPrefetchConcurrency <= 0 {
@@ -1937,6 +2060,17 @@ func (c *Config) Validate() error {
 		if err := validateChunkedWorkStealing(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
 			r.ChunkedDownloadBlockSize, r.ChunkedDownloadVerifyThreads,
 			r.ChunkedDownloadVerifyBlockSize, r.ChunkedDownloadTailRaceBlocks); err != nil {
+			return err
+		}
+		// 规则级 A/B 多源分片新配置校验（进程级键无规则级）
+		if err := validateABConfig(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
+			r.ChunkedDownloadFirstRaceGateBytes, r.ChunkedDownloadFirstRaceGateTimeout,
+			r.ChunkedDownloadRaceStrategyARatio, r.ChunkedDownloadRaceSources,
+			r.ChunkedDownloadASlowRatio, r.ChunkedDownloadASevereRatio,
+			r.ChunkedDownloadAvgSamples, r.ChunkedDownloadAvgWindow, r.ChunkedDownloadSlowForecast,
+			r.ChunkedDownloadMaxReslice, r.ChunkedDownloadResliceMinInterval,
+			r.ChunkedDownloadBGateRatio, r.ChunkedDownloadBGateHysteresis, r.ChunkedDownloadBResumeTTL,
+			nil, nil, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -2996,6 +3130,14 @@ func (c *Config) ApplyEnvOverrides() error {
 		return err
 	}
 	c.envOverrides = ov
+	abOv, abErr := parseABEnvOverrides(os.Getenv)
+	if abErr != nil {
+		return abErr
+	}
+	c.abEnv = abOv
+	if err := c.parseProcessABEnv(os.Getenv); err != nil {
+		return err
+	}
 	if v := strings.TrimSpace(os.Getenv(EnvChunkMaxInflight)); v != "" {
 		n, perr := strconv.Atoi(v)
 		if perr != nil || n < 0 {
@@ -3186,6 +3328,8 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		//（见 Options.CandidateProbeTimeoutFor）
 		URLRedirectProbeTimeoutExplicit: c.URLRedirectProbeTimeout != nil,
 	}
+	// 新功能配置全局默认值（总开关默认 false；子开关默认值只在总开关开时生效）
+	c.applyABGlobalDefaults(&o)
 	// //////////////////  全局默认值  end  ////////////////////////////////////////////////
 
 	// //////////////////  构造规则匹配串（入站 Host + 目标）  start  ////////////////////////////////////////////////
@@ -3415,6 +3559,8 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 			}
 			o.ChunkedDownloadTailRaceBlocks = v
 		}
+		// A/B 多源分片新配置规则级覆盖
+		applyABRuleOverrides(&o, r)
 		o.ChunkedDownloadConcurrency, o.ChunkedDownloadMaxConcurrency = resolveChunkedLanes(
 			chunkedLaneOverride(r.ChunkedDownloadConcurrency, c.ChunkedDownloadConcurrency),
 			chunkedLaneOverride(r.ChunkedDownloadMaxConcurrency, c.ChunkedDownloadMaxConcurrency))
@@ -3445,6 +3591,7 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 	// 运维用 env 做的救火动作盖掉（这正是「优先级搞反会让救火手段失效」的场景）。
 	// 解析在 Load 阶段（ApplyEnvOverrides，非法值启动报错），这里只应用。
 	c.applyChunkEnvOverridesToOptions(&o)
+	c.applyABEnvOverridesToOptions(&o)
 	// //////////////////  应用环境变量覆盖层  end  ////////////////////////////////////////////////
 
 	// //////////////////  匹配结果日志  start  ////////////////////////////////////////////////

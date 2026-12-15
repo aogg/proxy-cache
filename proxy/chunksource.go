@@ -932,6 +932,7 @@ func (run *chunkDownloadRun) fetchGuardAtContext(ctx context.Context, task *chun
 			// 进程级 netRecv 计量（方案 2.4 明确包含 guard 前缀的 64KB）；窗口口径不含它
 			//（每片边界一次固定开销，算进自适应速率会污染趋势）。
 			chunkNetRecvAdd(int64(m))
+			_ = chunkRateLimit.consume(ctx, int64(m))
 		}
 		if rerr != nil {
 			if ctx.Err() != nil {

@@ -336,6 +336,9 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 	elapsed := time.Since(begin)
 	// 进程级 netRecv 计量（方案 2.4：含源池预探测的 64KB）；窗口口径不含探测（那是固定开销）。
 	chunkNetRecvAdd(got)
+	if got > 0 {
+		_ = chunkRateLimit.consume(ctx, got)
+	}
 	if got < need {
 		if ctx.Err() != nil {
 			return sourceProbeOutcome{

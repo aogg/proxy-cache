@@ -556,6 +556,56 @@ fallback-direct: true
 #chunked-download-shard-race: false
 #chunked-download-range-probe: true
 
+# 多源分片 + A/B 分层 + 竞速策略A（新引擎，总开关默认 false：关闭时完全保持旧路径）
+#   * 两层模型：分片层（≥3MB、首片/常规片两个 env、<3MB 不分片、自动档最大 100MB）+
+#     块层（work-stealing 块必须落在所属分片内，不绕过 3MB 下限）；
+#   * 所有分片（A/B 级）支持竞速策略A：门槛 clamp(片长×5%,64KB,4MB)，先到者保留，
+#     落败路立即取消/关闭并只计 netRecv（进入全局限速）不写缓存；
+#   * A 级 = 客户端正在下载（含搭车客户端提升），B 级 = 后台 docker 预取；同一 blob
+#     单一归属；B 等 A 级 >50% 分片出现进度（或无可下载 A）才开始（2s 迟滞，无 A 立即）；
+#     门禁关闭时 B 不发网络/不预探测/不占票；A 到达先回收 B 冗余竞速再暂停 B 可选块
+#     （保存可续拉 resumePoint，暂停不算失败）；
+#   * 首个 A 首片快速路径（多源竞速快速出首字节），首片达到 256KB 后后续分片立即并发；
+#     首片特殊路径只适用活跃 A 集合从空变非空后的第一个 A，集合归零复位；
+#   * A 级卡顿：客户端进度在原分片内且片速低于公平份额阈值（默认 60%×v_avg/lanes_eff，
+#     1s 窗口、≥3 样本，可切回字面 60%×v_avg），按 5 秒预估进度开始新分片竞速，原分片在
+#     第 2 新分片起点停止；重叠区丢弃计冗余；每 run 最多 2 次、间隔 ≥3s；
+#   * 全局并发账本默认 40 覆盖 A+B+竞速+尾竞速（A 保底 16、B 上限 24，A 可抢占 B）；
+#   * 全局限速默认 0=不限速，只消费实际网络接收 netRecv（含重复竞速流量），
+#     缓存 HIT/本地回放不限速；限速等待无锁且可被断开/取消立即唤醒；
+#   * 这些新子开关只在总开关打开时生效；回滚：PROXY_CACHE_CHUNK_MULTI_SOURCE_AB=false
+#   * env（优先级 env > 规则 > 全局 > 默认）：
+#     PROXY_CACHE_CHUNK_MULTI_SOURCE_AB / _MULTI_SOURCE_SHARD / _AB_SCHEDULING /
+#     _FIRST_SHARD_FASTPATH / _RACE_STRATEGY_A / _A_SLOW_RESLICE / _B_SHARD /
+#     _FIRST_RACE_GATE_BYTES / _RACE_A_RATIO / _A_FLOOR / _B_MAX /
+#     _GLOBAL_RATE_LIMIT / _GLOBAL_RATE_LIMIT_BURST
+#chunked-download-multi-source-ab: false
+#chunked-download-multi-source-shard: true
+#chunked-download-ab-scheduling: true
+#chunked-download-first-shard-fastpath: true
+#chunked-download-race-strategy-a-enabled: true
+#chunked-download-a-slow-reslice-enabled: true
+#chunked-download-b-shard-enabled: true
+#chunked-download-first-race-gate-bytes: 256KB
+#chunked-download-first-race-gate-timeout: 1500ms
+#chunked-download-race-strategy-a-ratio: 0.05
+#chunked-download-race-sources: 2
+#chunked-download-a-slow-ratio: 0.60
+#chunked-download-a-severe-ratio: 0.30
+#chunked-download-a-slow-share-normalize: true
+#chunked-download-avg-samples: 3
+#chunked-download-avg-window: 1s
+#chunked-download-slow-forecast: 5s
+#chunked-download-max-reslice: 2
+#chunked-download-reslice-min-interval: 3s
+#chunked-download-b-gate-ratio: 0.5
+#chunked-download-b-gate-hysteresis: 2s
+#chunked-download-b-resume-ttl: 10m
+#chunked-download-a-floor: 16
+#chunked-download-b-max-inflight: 24
+#chunked-download-global-rate-limit: 0
+#chunked-download-global-rate-limit-burst: 0
+
 # ----------------------------------------------------------------------------
 # docker 镜像 layer 异步预取（manifest 驱动，全局配置，无规则级覆盖）
 # ----------------------------------------------------------------------------

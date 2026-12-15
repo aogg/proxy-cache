@@ -638,10 +638,15 @@ type slowMerger struct {
 	// false（docker blob）沿用既有 validateResumeResponse 语义——digest 寻址已保证内容
 	// 不可变，不额外比较总长。创建合并器后、加入任何源之前设置（joinSlowSources 读它）。
 	urlTarget bool
+	// ctx / cancel 限速等待取消上下文：abortAll/closeAll（客户端断开/失败）时取消，
+	// 保证 slowdownload 上游读的全局限速等待可被立即唤醒，不卡住/泄漏 goroutine。
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // newSlowMerger 创建合并器；调用 run 前源尚未开始异步填充。
 func newSlowMerger(sources []*slowSource, next, knownTotal, maxBehind int64, log *slog.Logger) *slowMerger {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &slowMerger{
 		sources:    sources,
 		next:       next,
@@ -649,6 +654,8 @@ func newSlowMerger(sources []*slowSource, next, knownTotal, maxBehind int64, log
 		maxBehind:  maxBehind,
 		notify:     make(chan struct{}, len(sources)+2),
 		log:        log,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 }
 
@@ -707,6 +714,10 @@ func (src *slowSource) pump(m *slowMerger) {
 			continue
 		}
 		n, rerr := pr.Read(buf)
+		if n > 0 {
+			// 上游 socket 读点统一计入 netRecv 并经过全局限速（含 slowdownload 多源读）。
+			_ = chunkNetRecvThrottle(m.ctx, int64(n))
+		}
 		m.mu.Lock()
 		if n > 0 {
 			chunk := make([]byte, n)
@@ -990,6 +1001,9 @@ func (m *slowMerger) hasSourceLocked(url string) bool {
 
 // closeAll 关闭全部仍未剪枝的源（成功收尾 / 失败收尾时统一释放连接与看门狗，幂等）。
 func (m *slowMerger) closeAll(reason string) {
+	if m.cancel != nil {
+		m.cancel() // 唤醒/取消限速等待中的读协程（不持锁）
+	}
 	m.mu.Lock()
 	var toClose []*slowSource
 	for _, src := range m.sources {
@@ -1014,6 +1028,9 @@ func (m *slowMerger) closeAll(reason string) {
 // 0 自然退出（run 返回失败），由调用方按「客户端断开终止」出口收尾——绝不再读上游。
 // 幂等：重复调用或与 closeAll / take 剪枝并发均安全（pruned 全部在 m.mu 下读写）。
 func (m *slowMerger) abortAll(reason string) {
+	if m.cancel != nil {
+		m.cancel() // 客户端断开：立即取消限速等待，不再读上游
+	}
 	m.mu.Lock()
 	var toClose []*slowSource
 	for _, src := range m.sources {

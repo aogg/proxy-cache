@@ -160,6 +160,29 @@ docker run -d --name proxy-cache \
 | `chunked-download-verify-block-size` | bytes | `1MB` | 物理校验块大小（参考 down_verify 默认 1MiB），允许 `[64KB, 100MB]`；`0` = 默认。下载块按该大小切分校验单元（长度/偏移/自定义 VerifyFunc/可信摘要逐单元执行） |
 | `chunked-download-tail-race-enabled` | bool | `true` | 尾部竞速开关（仅 work-stealing 开启时生效）：末尾 `tail-race-blocks` 块由最多 3 个源并发拉取，每条副本走严格 Range 校验 + 跨源 guard + 块校验 + 账本计票；先通过校验者胜出，落败路立即取消且不写缓存，重复流量计入 netRecv/layer_net_redundant；落败副本若完成且摘要与胜者不一致判源坏 |
 | `chunked-download-tail-race-blocks` | int | `2` | 尾部竞速参与的末尾块数，允许 `[1, 8]`；`0` = 默认 2（规则级显式 `0` 同样回落默认 2，不继承全局） |
+| `chunked-download-multi-source-ab` | bool | `false` | **多源分片 + A/B 分层 + 竞速策略A 新引擎总开关**（env `PROXY_CACHE_CHUNK_MULTI_SOURCE_AB`）：默认 false 完全走旧路径；开启后分片层（≥3MB，自动档最大 100MB）+ 块层（块不跨片）、全分片竞速策略A、A/B 分层（单一归属、B 门禁、A 抢占 B 可续、搭车提升 A）、首片 256KB 闸门、A 卡顿再分片、B 多源分片预取、全局限速 netRecv。回滚设 false |
+| `chunked-download-multi-source-shard` | bool | `true` | 多源分片子开关（仅总开关开时生效；env `PROXY_CACHE_CHUNK_MULTI_SOURCE_SHARD`） |
+| `chunked-download-ab-scheduling` | bool | `true` | A/B 分层调度子开关（仅总开关开时生效；env `PROXY_CACHE_CHUNK_AB_SCHEDULING`） |
+| `chunked-download-first-shard-fastpath` | bool | `true` | 首个 A 首片特殊路径 + 256KB 闸门子开关（env `PROXY_CACHE_CHUNK_FIRST_SHARD_FASTPATH`）；只适用活跃 A 集合从空变非空后的第一个 A，归零复位 |
+| `chunked-download-race-strategy-a-enabled` | bool | `true` | 分片内竞速策略A子开关（env `PROXY_CACHE_CHUNK_RACE_STRATEGY_A`）：门槛 `clamp(片长×5%,64KB,4MB)` 先到者保留，落败路立即取消并只计 netRecv |
+| `chunked-download-race-strategy-a-ratio` | float | `0.05` | 竞速策略A门槛比例（env `PROXY_CACHE_CHUNK_RACE_A_RATIO`） |
+| `chunked-download-race-sources` | int | `2` | 分片内竞速路数（`[2,3]`，含主源+备源） |
+| `chunked-download-first-race-gate-bytes` | bytes | `256KB` | 首个 A 首片竞速/接收达到该字节后一次性放行后续分片（0=立即；env `PROXY_CACHE_CHUNK_FIRST_RACE_GATE_BYTES`） |
+| `chunked-download-first-race-gate-timeout` | duration | `1500ms` | 首片闸门兜底超时（首片完成/失败同样放行） |
+| `chunked-download-a-slow-reslice-enabled` | bool | `true` | A 级卡顿再分片子开关（env `PROXY_CACHE_CHUNK_A_SLOW_RESLICE`） |
+| `chunked-download-a-slow-ratio` / `-a-severe-ratio` | float | `0.60` / `0.30` | A 卡顿阈值（平均速度 60%，严重慢速 30%） |
+| `chunked-download-a-slow-share-normalize` | bool | `true` | 60% 阈值按公平份额 `v_k < 0.60×v_avg/lanes_eff` 归一化；false 切回字面 `0.60×v_avg` |
+| `chunked-download-avg-samples` / `-avg-window` | int / duration | `3` / `1s` | 平均速度最少样本数/采样周期（参考 aria2） |
+| `chunked-download-slow-forecast` | duration | `5s` | 卡顿后 5 秒预估进度起点 |
+| `chunked-download-max-reslice` / `-reslice-min-interval` | int / duration | `2` / `3s` | 每 run 最大再分片次数/两次再分片最小间隔 |
+| `chunked-download-b-shard-enabled` | bool | `true` | B 级走统一分片引擎子开关（env `PROXY_CACHE_CHUNK_B_SHARD`；预取关闭时 B 不启动） |
+| `chunked-download-b-gate-ratio` | float | `0.5` | B 门禁：全局活跃 A 有进度（received>0）分片比例严格超过该值才开门（49%/50% 关、51% 开）；无可下载 A 立即开 |
+| `chunked-download-b-gate-hysteresis` | duration | `2s` | B 门禁翻转迟滞 |
+| `chunked-download-b-resume-ttl` | duration | `10m` | B 暂停位点 resumePoint 有效期（过期重下） |
+| `chunked-download-a-floor` | int | `16` | 进程级 A 级保底票数（B 不得占用；env `PROXY_CACHE_CHUNK_A_FLOOR`） |
+| `chunked-download-b-max-inflight` | int | `24` | 进程级 B 级总票上限（另受 max-aFloor 约束；env `PROXY_CACHE_CHUNK_B_MAX`） |
+| `chunked-download-global-rate-limit` | bytes/s | `0` | **全局限速**（env `PROXY_CACHE_CHUNK_GLOBAL_RATE_LIMIT`，0=不限速）：只消费实际网络接收 netRecv（含竞速落败/尾竞速/guard/探测/预取/slowdownload），缓存 HIT/本地回放不限速；等待无锁且可被断开/取消立即唤醒 |
+| `chunked-download-global-rate-limit-burst` | bytes | `0` | 限速 token bucket burst（0=1s 量级；env `PROXY_CACHE_CHUNK_GLOBAL_RATE_LIMIT_BURST`） |
 | `url-redirect-speed-aware` | bool | `true` | **候选速度感知开关**（实现见 `proxy/candidatespeed.go`）：开启后候选放行顺序改为「按实测下载速率从高到低」，慢源自动降级；评分输入只来自真实传输（commit 后主路径流式阶段的首窗口速率，读到 256KB 或满 1s 结算），**绝不为测速在探测阶段额外预读**（多读 256KB 会把首字节推后数秒，且对落选候选只能丢弃）。无评分候选按乐观探索与最高分同档轮换（保证能攒到样本、全部有评分后自动收敛为按速率排序）；显式 `false` = 完全恢复旧行为（纯 round-robin、不记录样本、不熔断、无速度日志），它也是乐观探索与熔断的唯一关闭开关。详见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」 |
 | `url-redirect-speed-ttl` | duration | `10m` | 候选速度评分有效期：样本超过该时长未更新即视为无评分（回到冷启动轮换顺序，不惩罚也不优待）；`<=0` = 关闭速度记忆 |
 | `url-redirect-speed-min-samples` | int | `3` | 参与评分排序所需的最小样本数：样本不足按「无评分」处理（保持 round-robin 冷启动顺序，避免一次抖动决定选源）；`0`/`1` = 单个真实样本即可参与评分 |
@@ -271,6 +294,7 @@ HTTP 管理命令（删除已缓存的 Docker 镜像，详见 [docs/命令.md](d
 | `chunked-download-verify-block-size` | bytes | 覆盖该规则的物理校验块大小（`[64KB,100MB]`；`0` = 默认 1MB）；未配置沿用全局 |
 | `chunked-download-tail-race-enabled` | bool | 覆盖该规则的尾部竞速开关；未配置沿用全局 |
 | `chunked-download-tail-race-blocks` | int | 覆盖该规则的尾部竞速块数（`[1,8]`；显式 `0` = 默认 2、不继承全局；未配置/`nil` 才沿用全局） |
+| `chunked-download-multi-source-ab` 等新键 | bool/float/int/bytes/duration | 规则级支持 `multi-source-ab` / `multi-source-shard` / `ab-scheduling` / `first-shard-fastpath` / `race-strategy-a-enabled` / `race-strategy-a-ratio` / `race-sources` / `first-race-gate-bytes` / `first-race-gate-timeout` / `a-slow-reslice-enabled` / `a-slow-ratio` / `a-severe-ratio` / `a-slow-share-normalize` / `avg-samples` / `avg-window` / `slow-forecast` / `max-reslice` / `reslice-min-interval` / `b-shard-enabled` / `b-gate-ratio` / `b-gate-hysteresis` / `b-resume-ttl`（默认值同全局；a-floor/b-max-inflight/global-rate-limit 为进程级无规则级）；未配置沿用全局 |
 | `url-redirect-speed-aware` | bool | 覆盖该规则的候选速度感知开关（`false` = 该规则纯 round-robin）；未配置沿用全局 |
 | `url-redirect-speed-ttl` | duration | 覆盖该规则的候选速度评分有效期；未配置沿用全局 |
 | `url-redirect-speed-min-samples` | int | 覆盖该规则的候选评分最小样本数；未配置沿用全局 |
