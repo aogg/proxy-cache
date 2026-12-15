@@ -203,8 +203,8 @@ HTTP 管理命令（删除已缓存的 Docker 镜像，详见 [docs/命令.md](d
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `admin.enabled` | bool | `false` | 是否启用 HTTP 管理命令。关闭时管理路由一律返回 404（不暴露存在性），代理功能完全不变。 |
-| `admin.token` | string | 空 | 管理令牌（请求头 `Authorization: Bearer <令牌>`）；启用时必填且长度不少于 16 个字符，否则启动失败（Validate 校验）。支持环境变量 `PROXY_CACHE_ADMIN_TOKEN` 覆盖（环境变量优先；空值/纯空白按未设置处理，不覆盖配置文件令牌）。建议只通过环境变量注入，不写入配置文件。启动日志绝不输出令牌内容。 |
+| `admin.enabled` | bool | `false` | 是否启用 HTTP 管理命令。关闭时管理路由一律返回与普通不存在路径一致的通用 404（不提示配置项、不暴露存在性），代理功能完全不变。 |
+| `admin.token` | string | 空 | 管理令牌（请求头 `Authorization: Bearer <令牌>`）；启用时必填且字符数不少于 16（按 Unicode 字符计数，不是字节数），否则启动失败（Validate 校验）。支持环境变量 `PROXY_CACHE_ADMIN_TOKEN` 覆盖（环境变量优先；空值/纯空白按未设置处理，不覆盖配置文件令牌）。建议只通过环境变量注入，不写入配置文件。启动日志绝不输出令牌内容。 |
 | `admin.allowed-cidrs` | string[] | 空数组 | 可选来源 IP 白名单（CIDR 写法，如 `["127.0.0.1/32", "172.16.0.0/12"]`）；为空表示不限制来源 IP（仍需令牌）；非空时只允许 TCP 对端地址落在任一 CIDR 内，否则返回 403。不信任 `X-Forwarded-For` 等可伪造请求头；放在反向代理后面时请把反向代理 IP 加入白名单或在反向代理层限制来源。任意项不是合法 CIDR 时启动失败（无论是否启用都会校验）。 |
 
 > **安全提示**：默认监听 `0.0.0.0:8080` 可能被映射到公网或反向代理，因此管理命令默认关闭、启用必须配置足够强度的令牌；令牌请妥善保管，建议仅内网使用或经 HTTPS 反向代理访问，不要在公网明文传输令牌（详见 [docs/命令.md](docs/命令.md)「安全说明」）。
@@ -1003,7 +1003,7 @@ curl -I -H "Host: registry-proxy-cache.linkease.net:5480" \
 
 ### 开启方式
 
-管理命令默认关闭（`admin.enabled: false` 时管理路由一律 404）。在配置文件顶层新增：
+管理命令默认关闭（`admin.enabled: false` 时管理路由一律返回通用 404，不提示配置项）。在配置文件顶层新增：
 
 ```yaml
 admin:
@@ -1012,7 +1012,7 @@ admin:
   allowed-cidrs: []          # 可选来源 IP 白名单，如 ["127.0.0.1/32", "172.16.0.0/12"]
 ```
 
-启用时令牌不能为空且长度必须不少于 16 个字符（否则启动失败）；`allowed-cidrs` 非法 CIDR 同样启动失败。也可按需在配置文件中直接写 `token`（不推荐），环境变量 `PROXY_CACHE_ADMIN_TOKEN` 优先。
+启用时令牌不能为空且字符数必须不少于 16（按 Unicode 字符计数，否则启动失败）；`allowed-cidrs` 非法 CIDR 同样启动失败。也可按需在配置文件中直接写 `token`（不推荐），环境变量 `PROXY_CACHE_ADMIN_TOKEN` 优先。
 
 ### 路由与命令
 
@@ -1023,9 +1023,9 @@ admin:
 | 查询 / 预览 | `GET /_proxy-cache/admin/v1/docker-cache?...` | 只扫描与统计、返回匹配明细（`dry_run` 恒 `true`），不删除 |
 | 删除 | `DELETE /_proxy-cache/admin/v1/docker-cache?...` | 删除匹配的正式缓存条目、`.part-*` 半截与 `.partmeta-*` 半截元数据（幂等）；可加 `dry_run=true` 只预览不删除 |
 
-筛选参数（查询与删除共用）：`image`（镜像仓库名，完整精确匹配，可重复，单次去重上限 50）、`host`（入站 Host，大小写不敏感精确匹配，可单独配合 `image`/`digest`）、`digest`（`sha256:<64位十六进制>`，可重复，上限 50）、`scope=docker`（清理/统计全部 Docker 路径目标缓存，不能与 `image`/`host`/`digest` 混用）、`limit`（仅 GET 明细上限，默认 200、上限 1000）、`dry_run`（仅 DELETE 有意义）。至少提供 `image`/`digest`/`scope=docker` 之一；**不支持按 tag 删除**（`repo:tag` 或 `tag` 参数返回 400 并说明原因）；旧缓存条目（升级前无目标归属字段）无法判断归属，跳过并计入 `skipped.legacy_untagged_entries` / `legacy_untagged_parts`。
+筛选参数（查询与删除共用）：`image`（镜像仓库名，完整精确匹配，可重复，单次去重上限 50）、`host`（入站 Host，大小写不敏感精确匹配，可单独配合 `image`/`digest`）、`digest`（`sha256:<64位十六进制>`，可重复，上限 50）、`scope=docker`（清理/统计全部 Docker 路径目标缓存，不能与 `image`/`host`/`digest` 混用）、`limit`（仅 GET 明细上限，默认 200、上限 1000）、`dry_run`（仅 DELETE 有意义；按参数是否存在判断，仅接受严格 `true` / `false`，空值、重复传参、其他值 400，避免裸参数/空值被当成 `false` 真实删除）。至少提供 `image`/`digest`/`scope=docker` 之一；**不支持按 tag 删除**（`repo:tag` 或 `tag` 参数返回 400 并说明原因）；旧缓存条目（升级前无目标归属字段）无法判断归属时跳过并计入 `skipped.legacy_untagged_entries` / `legacy_untagged_parts`（同一缓存键任一产物命中筛选时按 key 级原子删除该 key 全部产物，同 key 的 legacy 产物也一并删除并计入 `matched` / `deleted`，仅未命中 key 的 legacy 计入 skipped）。
 
-返回 JSON 主要字段：`ok`、`dry_run`、`filters`、`scanned`（`dirs`/`files`）、`matched`（`entries`/`part_files`/`partmeta_files`/`bytes`）、`deleted`（仅 DELETE）、`skipped`（`legacy_untagged_entries`/`legacy_untagged_parts`/`failed`）、`items`（仅 GET 或 DELETE `dry_run=true`）、`errors`（仅失败时）、`duration_ms`。状态码：200 成功（含 0 匹配与幂等重复删除）、400 参数非法、401 未带/错误令牌（`WWW-Authenticate: Bearer`）、403 来源 IP 不在白名单、404 未启用或未知子路径、405 方法不是 GET/DELETE（`Allow: GET, DELETE`）、500 有单项删除失败（`ok:false` 且 `errors` 列明细，可直接重试）。
+返回 JSON 主要字段：`ok`、`dry_run`、`filters`、`scanned`（`dirs`/`files`）、`matched`（`entries`/`part_files`/`partmeta_files`/`bytes`）、`deleted`（仅 DELETE）、`skipped`（`legacy_untagged_entries`/`legacy_untagged_parts`/`failed`）、`items`（仅 GET 或 DELETE `dry_run=true`）、`errors`（仅失败时）、`duration_ms`。状态码：200 成功（含 0 匹配与幂等重复删除、所有扫描与删除无失败）、400 参数非法、401 未带/错误令牌（`WWW-Authenticate: Bearer`）、403 来源 IP 不在白名单、404 未启用或未知子路径（统一通用 404，不提示配置项）、405 方法不是 GET/DELETE（`Allow: GET, DELETE`）、500 扫描或删除有失败（含获取缓存实例/扫描目录失败与单 key 删除失败；`ok:false`，`errors` 与 `skipped.failed` 列明细对应，可直接重试）。
 
 ### curl 示例
 
@@ -1053,8 +1053,8 @@ curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
 
 - **只删本代理本地缓存**：不向上游镜像仓库发请求，不删除上游镜像/tag；不影响 web（完整 URL）缓存；不删缓存目录与 `.tmp-*` 写入中临时文件。
 - **安全**：默认关闭；启用必须令牌（常量时间比较、日志不记录令牌、响应不回显）；可选来源 IP 白名单按 TCP 对端判断（不信任 `X-Forwarded-For`）；建议内网使用或经 HTTPS 反向代理访问；管理命令不受代理 ACL / 域名规则影响。
-- **并发与删除行为**：三条写缓存链路（客户端主路径 / 后台预取 / 半截续传）都接入「写令牌 + 删除代际」——删除不打断正在进行的下载/响应，但旧下载完成时发现代际已变化会放弃落盘（不会把刚删的内容写回来）；删除后半截写侧同样跳过写入并清理；已经开始的 HIT 回放继续读完旧文件（Linux unlink 语义），新请求按 MISS 回源；删除后可重新 pull 重新缓存；重复删除幂等，单 key 失败不影响其他 key，失败项汇总 `errors` 返回 500 可原样重试。
-- **旧缓存限制**：升级前写入的条目/半截没有目标归属字段（目标类型 / 入站 Host / 目标路径），无法从缓存键反推归属，按镜像/Host/digest/scope=docker 删除时一律跳过并计入 `skipped.legacy_untagged_*`；它们继续按 TTL 过期 / 后台清理处理（TTL=0 永不过期的旧条目不会自动过期，需要手工清目录）；建议升级后重新拉取一次需要的镜像让新条目带上目标字段。
+- **并发与删除行为**：三条写缓存链路（客户端主路径 / 后台预取 / 半截续传）都接入「写令牌 + 删除代际」——删除不打断正在进行的下载/响应，但旧下载完成时发现代际已变化会放弃落盘（不会把刚删的内容写回来）；续传/预取遇 stale 按「未缓存但成功」处理（续传正常收尾不重下，预取记录未缓存且不置成功落盘并清理临时文件，客户端 stale 立即释放落盘临时文件）；删除后半截写侧同样跳过写入并清理；已经开始的 HIT 回放继续读完旧文件（Linux unlink 语义），新请求按 MISS 回源；删除后可重新 pull 重新缓存；重复删除幂等，单 key 失败不影响其他 key，失败项汇总 `errors` 返回 500 可原样重试。
+- **旧缓存限制**：升级前写入的条目/半截没有目标归属字段（目标类型 / 入站 Host / 目标路径），无法从缓存键反推归属，未命中筛选的 key 跳过并计入 `skipped.legacy_untagged_*`（同一 key 任一产物命中筛选时按 key 级原子删除其全部产物，同 key legacy 一并删除并计入 `matched` / `deleted`）；它们继续按 TTL 过期 / 后台清理处理（TTL=0 永不过期的旧条目不会自动过期，需要手工清目录）；建议升级后重新拉取一次需要的镜像让新条目带上目标字段。
 - **扫描范围与内存安全**：扫描 `config.ActiveCacheDirs()` 中全部启用的缓存目录（全局 + 规则独立目录），复用 `cache.Manager` 同一缓存实例（共享半截锁与写状态）；扫描只读文件头、元信息（上限 1MB）与半截元数据（上限 64KB），半截大小只 `stat`，不读响应体。
 
 ## http-proxy 说明
@@ -1224,7 +1224,7 @@ grep 'msg(消息)=活跃下载进度' proxy-cache.log | grep 'image(镜像)=foxh
 | --- | --- |
 | `GET /` | 返回用法说明文本（含 Docker Registry 加速用法提示） |
 | `GET /healthz` | 健康检查，返回 `{"status":"ok"}` |
-| `/_proxy-cache/admin/v1/...`（管理命令路由） | 在代理流程之前单独分流：`admin.enabled=false` 一律 404；启用时按子路径 / 来源 IP 白名单 / Bearer 令牌 / 方法校验后处理 `docker-cache`（详见「[删除已缓存的 Docker 镜像（管理命令）](#删除已缓存的-docker-镜像管理命令)」与 [docs/命令.md](docs/命令.md)）；不触发回源、不写缓存、不参与域名规则 |
+| `/_proxy-cache/admin/v1/...`（管理命令路由） | 在代理流程之前单独分流：`admin.enabled=false` 一律返回通用 404（不提示配置项/存在性）；启用时按子路径 / 来源 IP 白名单 / Bearer 令牌 / 方法校验后处理 `docker-cache`（详见「[删除已缓存的 Docker 镜像（管理命令）](#删除已缓存的-docker-镜像管理命令)」与 [docs/命令.md](docs/命令.md)）；不触发回源、不写缓存、不参与域名规则 |
 | HEAD（完整 URL 或路径目标） | 与 GET 一致走候选竞速管线：先查缓存，命中回放响应头（无 body，`X-Cache: HIT`）；未命中按候选竞速回源（方法保持 HEAD，成功判据按 status 语义），**不写缓存**；未配置 url-redirect 时直连回源（`X-Cache: MISS` 或不可读缓存时 `BYPASS`） |
 | POST / PUT 等其他方法（完整 URL 目标） | 直接透传到原始 URL（不走缓存、不走 url-redirect 轮询），`X-Cache: BYPASS`（现状不变） |
 | POST / PUT 等其他方法（路径目标） | 400：路径目标仅支持 GET/HEAD（JSON 错误体） |

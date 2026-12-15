@@ -287,6 +287,15 @@ func (e *Entry) SHA256() (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// AttachOpenFile 绑定已打开的正文文件句柄作为读取来源（BodyStream 需已设置偏移与
+// 长度）：用于半截文件路径已被删除、但已打开的句柄仍可读的场景（读取走该句柄，
+// 不按路径重开）。不接管句柄所有权，调用方负责在读取结束后关闭。
+func (e *Entry) AttachOpenFile(f *os.File) {
+	if e != nil {
+		e.file = f
+	}
+}
+
 // ReleaseBody 释放条目的响应体（毒内容 / 拒绝入库 / 不再需要回放时调用）：
 // 内存 body 清空；临时落盘文件直接删除（非临时来源如半截/正式缓存文件不动，归其拥有者管理）。
 func (e *Entry) ReleaseBody() {

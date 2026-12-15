@@ -623,9 +623,11 @@ func (s *Server) appendPartChunk(disk *cache.Cache, key string, f *os.File, expe
 		ticket = tickets[0]
 	}
 	if !disk.PartWriteAllowed(ticket) {
-		s.log.Debug("blob 半截追加因缓存删除失效，已跳过落盘",
+		// 返回 ErrWriteStale 让调用方识别「缓存累积失效」：停止半截/哈希累积但继续
+		// 正常完成响应，绝不把本次响应当失败中断。
+		s.log.Debug("blob 半截追加因缓存删除失效，已停止半截累积",
 			"key", key, "bytes", len(p), "reason", "deleted_generation_stale")
-		return nil
+		return cache.ErrWriteStale
 	}
 	st, err := f.Stat()
 	if err != nil {
@@ -1578,11 +1580,15 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 			entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: n}
 			// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 			// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方）
-			if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file)); !cached {
+			finRes := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file))
+			if !finRes.Cached() && !finRes.Stale() {
 				// 半截整体回放被拒入库（防毒缓存守卫 / 写盘失败）：前缀字节已发给客户端
 				//（docker 将因摘要不符重试；守卫拒绝时毒半截已随 finalize 丢弃，重试走
 				// 干净全量回源自愈），hub 条目按 failed 收场——绝不广播 done
 				ferr := fmt.Errorf("blob 半截整体回放未写入缓存（digest %s，摘要校验/守卫拒绝或写盘失败）", digest)
+				if finRes.Error() != nil {
+					ferr = fmt.Errorf("%w: %v", ferr, finRes.Error())
+				}
 				s.log.Warn("blob 半截已完整但内容未写缓存（防毒缓存守卫拒绝或写盘失败；毒半截已丢弃，docker 重试全量回源）",
 					labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "digest", digest, "bytes", n)...)
 				ent.finishFailed(ferr)
@@ -1595,7 +1601,14 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 				respStatus = http.StatusPartialContent
 				sentBytes = blobRangeLast(spec, n) - clientStart + 1
 			}
-			s.log.Info("blob 半截续传完成（半截已完整，整体回放写缓存）",
+			doneMsg := "blob 半截续传完成（半截已完整，整体回放写缓存）"
+			retEntry := entry
+			if finRes.Stale() {
+				// 缓存写入因删除失效：未缓存但成功，正常成功收尾（不记失败、不重下）
+				doneMsg = "blob 半截续传完成（半截已完整；缓存写入因删除失效，未写缓存，响应按成功收尾）"
+				retEntry = nil
+			}
+			s.log.Info(doneMsg,
 				labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "bytes", n,
 					"cost", time.Since(start).Round(time.Millisecond).String())...)
 			s.log.Info("代理请求完成",
@@ -1609,7 +1622,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 					"bytes", sentBytes,
 					"cost", time.Since(start).Round(time.Millisecond).String(),
 				)...)
-			return entry, true, nil
+			return retEntry, true, nil
 		}
 		// 旧时序路径（区间请求且总长未知，未 commit）：读回半截写缓存并回放
 		//（区间请求按区间切片回 206）
@@ -1795,10 +1808,13 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// written 追加游标 = 半截文件当前字节数（appendPartChunk 以此做一致性校验）：
 	// 它是「已确认输出」的长度（半截文件即完整 blob 的前缀），进度日志/对账/收尾都按它算。
 	written := n
+	// partCaching=false 表示缓存写入因删除失效：停止半截/哈希累积，但 written 仍作为
+	// 响应流偏移继续推进，广播与写客户端继续正常完成本次响应。
+	partCaching := true
 	// 失败/中断收尾若已追加密钥新前缀：刷新半截校验元数据（进度不回退；成功写缓存或
 	// 丢弃半截时文件已不存在，本 defer 自动跳过；已校验前缀哈希状态随追加滚动更新）
 	defer func() {
-		if written <= vp.size {
+		if !partCaching || written <= vp.size {
 			return
 		}
 		src := ""
@@ -1850,15 +1866,27 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	}
 
 	// 首块先行（探测阶段已缓冲的剩余区间首块）：与客户端流式路径同一节拍，逐块
-	//「追加半截 → 广播增量 → 写客户端」（半截文件即累积结果，不再另存内存副本）
+	//「追加半截 → 广播增量 → 写客户端」（半截文件即累积结果，不再另存内存副本）。
 	writeRemainChunk := func(p []byte) error {
 		off := written // 该块在完整 blob 中的起始偏移（= 追加前的半截长度）
-		if aerr := s.appendPartChunk(disk, key, paf, written, p, writeTicketFromRequest(r)); aerr != nil {
-			return aerr
+		if partCaching {
+			aerr := s.appendPartChunk(disk, key, paf, written, p, writeTicketFromRequest(r))
+			if aerr != nil {
+				if errors.Is(aerr, cache.ErrWriteStale) {
+					partCaching = false
+					s.log.Info("blob 半截续传因缓存删除停止半截累积（继续正常完成响应，不写缓存）",
+						labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "bytes", len(p),
+							"reason", "deleted_generation_stale")...)
+				} else {
+					return aerr
+				}
+			}
 		}
-		_, _ = vp.hash.Write(p)
+		if partCaching {
+			_, _ = vp.hash.Write(p)
+		}
 		written += int64(len(p))
-		if written-lastMetaSize >= 1<<20 || time.Since(lastMetaAt) >= time.Second {
+		if partCaching && (written-lastMetaSize >= 1<<20 || time.Since(lastMetaAt) >= time.Second) {
 			refreshMeta()
 		}
 		prog.addBytes(len(p)) // 活跃下载周期汇总累加（剩余区间增量；半截前缀已计入初始值）
@@ -2019,25 +2047,37 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// 日志 / 预取触发全复用——blob 目标在 finalizeFetchEntry 内写盘成功即删半截）；
 	// 续传执行方写缓存直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 	// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方）。
-	// 写缓存前确认路径仍指向本次写入的稳定 inode（被并发替换则拒绝写缓存，安全失败）。
-	if !samePartInode() {
-		return fail(errors.New("半截文件路径已被并发替换（拒绝按错误路径写缓存）"))
+	// partCaching=false（追加阶段已因删除失效停止半截累积）时跳过 finalize 直接按
+	// stale 成功收尾，绝不读取已失效的半截文件。
+	var finRes fetchFinalizeResult
+	var entry *cache.Entry
+	if partCaching {
+		// 写缓存前确认路径仍指向本次写入的稳定 inode（被并发替换则拒绝写缓存，安全失败）。
+		if !samePartInode() {
+			return fail(errors.New("半截文件路径已被并发替换（拒绝按错误路径写缓存）"))
+		}
+		entry = &cache.Entry{
+			Status:   http.StatusOK,
+			Header:   hdr,
+			StoredAt: time.Now(),
+			Source:   upRes.url,
+		}
+		// 半截文件（前缀 + 逐块追加的剩余区间）就是完整 blob：作为流式 body 来源（不读进
+		// 内存），写缓存时按区间流式复制，摘要复核同样流式（滚动摘要由 finalize 现读现算）
+		entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: written}
+		finRes = s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file))
+	} else {
+		finRes = fetchFinalizeResult{status: fetchFinalizeStale, err: cache.ErrWriteStale}
 	}
-	entry := &cache.Entry{
-		Status:   http.StatusOK,
-		Header:   hdr,
-		StoredAt: time.Now(),
-		Source:   upRes.url,
-	}
-	// 半截文件（前缀 + 逐块追加的剩余区间）就是完整 blob：作为流式 body 来源（不读进
-	// 内存），写缓存时按区间流式复制，摘要复核同样流式（滚动摘要由 finalize 现读现算）
-	entry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: written}
-	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(vp.file)); !cached {
+	if !finRes.Cached() && !finRes.Stale() {
 		// 拼接完成但拒绝入库（防毒缓存守卫 / 写盘失败）：本路响应已 commit（客户端将因
 		// 摘要不符自行重试；守卫拒绝时毒半截已随 finalize 丢弃，下次全量回源从干净状态
 		// 开始），hub 条目按 failed 收场——绝不广播 done（搭车订阅者的增量拼不出可入库
 		// 的完整内容，广播 done 会让并发 MISS 直接 HIT 到不存在/毒性的条目）
 		ferr := fmt.Errorf("blob 拼接内容未写入缓存（digest %s，摘要校验/守卫拒绝或写盘失败）", digest)
+		if finRes.Error() != nil {
+			ferr = fmt.Errorf("%w: %v", ferr, finRes.Error())
+		}
 		s.log.Error("blob 半截续传完成但内容未写缓存（防毒缓存守卫拒绝或写盘失败；守卫拒绝时毒半截已丢弃，下次全量回源）",
 			labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "digest", digest,
 				"bytes", written, "candidate", truncate(upRes.url, 300))...)
@@ -2067,7 +2107,16 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	if prog != nil {
 		prog.finish("完成")
 	}
-	s.log.Info("blob 半截续传完成（半截前缀+剩余区间拼出完整 blob 并已写缓存）", doneArgs...)
+	doneMsg := "blob 半截续传完成（半截前缀+剩余区间拼出完整 blob 并已写缓存）"
+	var retEntry *cache.Entry
+	if finRes.Stale() {
+		// 缓存写入因删除失效：未缓存但成功，正常成功收尾（不记失败、不重下）
+		doneMsg = "blob 半截续传完成（半截前缀+剩余区间拼出完整 blob；缓存写入因删除失效，未写缓存，响应按成功收尾）"
+	} else if finRes.Cached() {
+		// 缓存已写入：SetWithTicket 已把 entry.BodyStream 指向正式缓存文件，返回给等待方回放
+		retEntry = entry
+	}
+	s.log.Info(doneMsg, doneArgs...)
 	s.log.Info("代理请求完成",
 		labels.attrs(dockerLogSourceResume,
 			"method", r.Method,
@@ -2079,7 +2128,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 			"bytes", sentBytes,
 			"cost", time.Since(start).Round(time.Millisecond).String(),
 		)...)
-	return entry, true, nil
+	return retEntry, true, nil
 }
 
 // serveResumeComplete 半截已完整的收尾（续传扫描发现上游对 bytes=<n>- 回 416）：416
@@ -2112,12 +2161,34 @@ func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key
 	// 续传执行方写缓存：直接调 finalizeFetchEntry 并标注 source=resume（不经注入的
 	// finalize 回调——该回调按客户端主路径标注 source=client，此处写者实为续传执行方；
 	// blob 落盘成功即删半截见 finalizeFetchEntry 钩子）
-	if cached := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(partFile)); !cached {
+	finRes := s.finalizeFetchEntry(r, key, target, entry, eff, disk, dockerLogSourceResume, partTokenForFile(partFile))
+	serveEntry := entry
+	staleMiss := finRes.Stale()
+	if staleMiss {
+		// 缓存写入因删除失效（未缓存但成功）：不降级重下，直接用已打开的半截句柄
+		// （删除后路径可能已不存在，但句柄仍可读）正常回放完整内容。
+		serveEntry = &cache.Entry{
+			Status:   entry.Status,
+			Header:   entry.Header,
+			StoredAt: entry.StoredAt,
+			Source:   entry.Source,
+		}
+		serveEntry.BodyStream = &cache.BodyStream{Path: disk.PartPath(key), Offset: 0, Size: partSize}
+		if partFile != nil {
+			serveEntry.AttachOpenFile(partFile)
+		} else if f, oerr := os.Open(disk.PartPath(key)); oerr == nil {
+			serveEntry.AttachOpenFile(f)
+			defer f.Close()
+		}
+	} else if !finRes.Cached() {
 		// 半截整体回放被拒入库（防毒缓存守卫 / 写盘失败）：客户端尚未收到任何字节
 		//（commit 在写缓存之后），此刻降级既有全量回源仍能给出正确内容；守卫拒绝时
 		// 毒半截已随 finalize 丢弃（logSource=resume），降级路径失败时其 partial sink
 		// 从零保留新前缀，绝不复用毒半截
 		ferr := fmt.Errorf("blob 半截整体回放未写入缓存（digest %s，摘要校验/守卫拒绝或写盘失败）", digest)
+		if finRes.Error() != nil {
+			ferr = fmt.Errorf("%w: %v", ferr, finRes.Error())
+		}
 		s.log.Warn("blob 半截已完整但内容未写缓存（防毒缓存守卫拒绝或写盘失败），丢弃半截降级全量回源",
 			labels.attrs(dockerLogSourceResume, "rule", eff.Rule, "digest", digest, "bytes", partSize)...)
 		ent.finishFailed(ferr)
@@ -2142,25 +2213,35 @@ func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key
 	if len(cr) > 0 {
 		doneArgs = append(doneArgs, "range_start", cr[0].start, "sent", sentBytes)
 	}
-	s.log.Info("blob 半截续传完成（半截已完整，整体回放写缓存）", doneArgs...)
+	doneMsg := "blob 半截续传完成（半截已完整，整体回放写缓存）"
+	if staleMiss {
+		doneMsg = "blob 半截续传完成（半截已完整；缓存写入因删除失效，未写缓存，按成功回放）"
+	}
+	s.log.Info(doneMsg, doneArgs...)
 	s.log.Info("代理请求完成",
 		labels.attrs(dockerLogSourceResume,
 			"method", r.Method,
 			"target", truncate(r.URL.Path, 300),
 			"status", respStatus,
 			"cache", resumeCacheStatus,
-			"upstream", entry.Source,
+			"upstream", serveEntry.Source,
 			"rule", eff.Rule,
 			"bytes", sentBytes,
 			"cost", time.Since(start).Round(time.Millisecond).String(),
 		)...)
 	if len(cr) > 0 {
-		// 区间请求：缓存条目已就绪，直接本地切片回 206（绝不发上游）
-		s.serveEntryBlobRange(w, r, entry, cr[0], resumeCacheStatus, eff, start)
-		return entry, true, nil
+		// 区间请求：切片直接回 206（绝不发上游）
+		s.serveEntryBlobRange(w, r, serveEntry, cr[0], resumeCacheStatus, eff, start)
+		if staleMiss {
+			return nil, true, nil
+		}
+		return serveEntry, true, nil
 	}
-	s.serveEntry(w, r, entry, resumeCacheStatus, eff, start)
-	return entry, true, nil
+	s.serveEntry(w, r, serveEntry, resumeCacheStatus, eff, start)
+	if staleMiss {
+		return nil, true, nil
+	}
+	return serveEntry, true, nil
 }
 
 // committedOnlyWriter 包装「响应头已提前 commit」的 ResponseWriter：隐藏后续 fetch

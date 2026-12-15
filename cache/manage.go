@@ -110,6 +110,8 @@ func (t *WriteTicket) validLocked() bool {
 // PartWriteAllowed 判断半截文件写侧是否可以继续保存（删除代际检查）：
 // ticket 为 nil 时保持旧行为（兼容未接入写令牌的调用方/测试）返回 true；
 // 非 nil 时必须属于本 Cache 且代际未变才允许写入。
+// 注意：本函数不接收 key，无法校验 ticket 是否属于当前半截的 key——调用方必须保证
+// 传入的 ticket 与当前 key 同 key（BeginWrite 时使用的 key），跨 key 令牌不得混用。
 func (c *Cache) PartWriteAllowed(ticket *WriteTicket) bool {
 	if ticket == nil {
 		return true
@@ -368,39 +370,41 @@ func (c *Cache) setEntryWithTicket(key string, e *Entry, ticket *WriteTicket) er
 }
 
 // SetWithTicket 带写令牌的原子写入（语义同 Set）：ticket==nil 时退回 Set；ticket 非 nil
-// 时先校验代际再写临时文件，提交时再次在 stateMu 内校验并在锁内 rename；代际已变化
-// （下载期间该 key 被删除）则删除临时文件并返回 ErrWriteStale，不覆盖删除结果。
+// 时必须与当前写入同 key 且属于本 Cache（ticket.key != key 或 ticket.c != c 返回
+// ErrWriteStale，防止错配令牌绕过目标 key 的删除代际保护）；随后先校验代际再写临时
+// 文件，提交时再次在 stateMu 内校验并在锁内 rename；代际已变化（下载期间该 key 被删除）
+// 则删除临时文件并返回 ErrWriteStale，不覆盖删除结果。
 func (c *Cache) SetWithTicket(key string, ticket *WriteTicket, e *Entry) error {
 	if ticket == nil {
 		return c.Set(key, e)
 	}
-	if ticket.c != c {
+	if ticket.c != c || ticket.key != key {
 		return ErrWriteStale
 	}
 	return c.setEntryWithTicket(key, e, ticket)
 }
 
 // DeleteKey 原子删除单个缓存键对应的全部缓存产物，顺序严格按「并发安全约定」执行：
-//  1. 持 stateMu：若该 key 有在途写状态则删除代际 gen++，并删除正式条目文件（rename 级
-//     操作，很快）；随后释放 stateMu（不与 PartLock 嵌套，避免死锁）；
-//  2. 持 PartLock(key)：删除 .part-<key> 与 .partmeta-<key>（与半截写侧共用同一把锁，
-//     避免 TOCTOU 与并发删写）；
-//  3. 返回实际删除结果；不存在的文件视为成功（幂等），其他 IO 错误汇入 Err。
+//  1. 在 stateMu 外统计正式条目正文大小（允许轻微竞态，仅影响返回字节数）；
+//  2. 持 stateMu：若该 key 有在途写状态则删除代际 gen++，并删除正式条目文件（rename 级
+//     操作，很快）；随后立即释放 stateMu（临界区只保留 gen++ 与 os.Remove，不阻塞同缓存
+//     实例其他 key 的写令牌/删除；也不与 PartLock 嵌套，避免死锁）；
+//  3. 先无锁 os.Stat 探测 .part-<key> / .partmeta-<key> 是否存在，两者都不存在则跳过
+//     PartLock（避免给无半截的 key 在 partLocks 表永久留下 Mutex）；存在才持
+//     PartLock(key)，锁内复查后删除（与半截写侧共用同一把锁，避免 TOCTOU 与并发删写）；
+//  4. 返回实际删除结果；不存在的文件视为成功（幂等），其他 IO 错误汇入 Err。
 //
 // 删除不主动关闭已打开的文件句柄：Linux 下正在读取旧条目的请求可继续读完，新请求按未命中。
 func (c *Cache) DeleteKey(key string) DeleteOutcome {
 	var out DeleteOutcome
 	var errs []error
 
-	// //////////////////  推进删除代际并删除正式条目  start  ////////////////////////////////////////////////
-	c.stateMu.Lock()
-	if st, ok := c.writeStates[key]; ok {
-		st.gen++
-	}
+	// //////////////////  状态锁外统计正式条目字节数  start  ////////////////////////////////////////////////
 	entryPath := c.path(key)
 	var entryBody int64
 	if st, serr := os.Stat(entryPath); serr == nil {
-		// 计算正文大小用于返回字节统计（只读文件头与元信息，不读响应体）
+		// 计算正文大小用于返回字节统计（只读文件头与元信息，不读响应体；stat 与删除之间
+		// 允许轻微竞态，字节统计仅作释放空间观测，不影响删除正确性）
 		if f, oerr := os.Open(entryPath); oerr == nil {
 			if _, bodyOff, merr := readEntryMeta(f); merr == nil && st.Size() >= bodyOff {
 				entryBody = st.Size() - bodyOff
@@ -408,38 +412,61 @@ func (c *Cache) DeleteKey(key string) DeleteOutcome {
 			_ = f.Close()
 		}
 	}
-	if rerr := os.Remove(entryPath); rerr == nil {
+	// //////////////////  状态锁外统计正式条目字节数  end  //////////////////////////////////////////////////
+
+	// //////////////////  临界区：推进删除代际并删除正式条目  start  //////////////////////////////////////////
+	c.stateMu.Lock()
+	if st, ok := c.writeStates[key]; ok {
+		st.gen++
+	}
+	rerr := os.Remove(entryPath)
+	c.stateMu.Unlock()
+	if rerr == nil {
 		out.EntryDeleted = true
 		out.Bytes += entryBody
 	} else if !errors.Is(rerr, fs.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("删除缓存条目 %s 失败: %w", entryPath, rerr))
 	}
-	c.stateMu.Unlock()
-	// //////////////////  推进删除代际并删除正式条目  end  //////////////////////////////////////////////////
+	// //////////////////  临界区：推进删除代际并删除正式条目  end  ////////////////////////////////////////////
 
 	// //////////////////  持半截锁删除半截与半截元数据  start  ////////////////////////////////////////////////
-	mu := c.PartLock(key)
-	mu.Lock()
 	partPath := c.PartPath(key)
-	var partSize int64
-	if st, serr := os.Stat(partPath); serr == nil {
-		partSize = st.Size()
-	}
-	if rerr := os.Remove(partPath); rerr == nil {
-		out.PartDeleted = true
-		out.Bytes += partSize
-	} else if !errors.Is(rerr, fs.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("删除半截文件 %s 失败: %w", partPath, rerr))
-	}
 	metaPath := c.PartMetaPath(key)
-	if rerr := os.Remove(metaPath); rerr == nil {
-		out.PartMetaDeleted = true
-	} else if !errors.Is(rerr, fs.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("删除半截元数据 %s 失败: %w", metaPath, rerr))
+	// 先无锁探测：两者都不存在（确定 ErrNotExist）时不取 PartLock，避免无半截 key 在
+	// partLocks 表里永久留下 Mutex（锁表无界增长）；其他 stat 异常按「可能存在」处理，
+	// 交由锁内删除路径暴露真实错误。
+	partExists := pathPresent(partPath)
+	metaExists := pathPresent(metaPath)
+	if partExists || metaExists {
+		mu := c.PartLock(key)
+		mu.Lock()
+		// 锁内复查后删除（与半截写侧共用同一把锁，锁内结果才是权威）
+		var partSize int64
+		if st, serr := os.Stat(partPath); serr == nil {
+			partSize = st.Size()
+		}
+		if rerr := os.Remove(partPath); rerr == nil {
+			out.PartDeleted = true
+			out.Bytes += partSize
+		} else if !errors.Is(rerr, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("删除半截文件 %s 失败: %w", partPath, rerr))
+		}
+		if rerr := os.Remove(metaPath); rerr == nil {
+			out.PartMetaDeleted = true
+		} else if !errors.Is(rerr, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("删除半截元数据 %s 失败: %w", metaPath, rerr))
+		}
+		mu.Unlock()
 	}
-	mu.Unlock()
 	// //////////////////  持半截锁删除半截与半截元数据  end  //////////////////////////////////////////////////
 
 	out.Err = errors.Join(errs...)
 	return out
+}
+
+// pathPresent 判断路径是否存在或无法确认（stat 成功或返回非 ErrNotExist 错误都视为
+// 「可能存在」，用于避免为确定不存在的半截文件创建锁表条目，同时不吞掉权限等异常）。
+func pathPresent(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil || !errors.Is(err, fs.ErrNotExist)
 }

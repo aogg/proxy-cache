@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"net/http"
+	"strings"
 
 	"proxy-cache/cache"
 )
@@ -78,14 +79,21 @@ func (i dockerLogInfo) withTarget(r *http.Request, target string) dockerLogInfo 
 
 // partTargetFields 返回写入 PartMeta 的目标归属字段：优先使用显式记录的目标元信息；
 // 缺失时按 image/digest 兜底重建 blob 路径目标（兼容直接调用 savePartialPart 的旧调用方）。
+// 路径目标必须有入站 Host 才算可归属：无 Host 时保持目标字段全空（按 legacy 处理），
+// 绝不生成「带 path 类型但无 Host」的半截（按 host 匹配不到且不算 legacy）。
 func (i dockerLogInfo) partTargetFields() (kind, host, target string) {
-	if i.targetKind != "" || i.targetHost != "" || i.target != "" {
-		return i.targetKind, i.targetHost, i.target
+	kind, host, target = i.targetKind, i.targetHost, i.target
+	if kind == "" && host == "" && target == "" {
+		if i.image != "" && i.digest != "" {
+			kind, target = cache.TargetKindPath, "v2/"+i.image+"/blobs/"+i.digest
+		} else {
+			return "", "", ""
+		}
 	}
-	if i.image != "" && i.digest != "" {
-		return cache.TargetKindPath, i.targetHost, "v2/" + i.image + "/blobs/" + i.digest
+	if kind == cache.TargetKindPath && strings.TrimSpace(host) == "" {
+		return "", "", ""
 	}
-	return "", "", ""
+	return kind, host, target
 }
 
 // parseDockerLogInfo 解析路径目标的 docker 日志统一标签（纯字符串 split，供日志点

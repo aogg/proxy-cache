@@ -512,14 +512,22 @@ func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source st
 		}
 	}
 	// 目标归属字段：路径目标记录入站 Host 与去查询串路径；完整 URL 目标记录脱敏地址。
-	targetKind, targetHost, targetID := targetMetadata(nil, target)
-	if isPathTarget(target) {
+	// 目标类型判定与 ExtractTarget 的 fullURL 语义一致（含查询串含 :// 的路径目标仍
+	// 归为 path，不误标 url）。
+	targetKind, _, targetID := targetMetadata(nil, target)
+	var targetHost string
+	if targetKind == cache.TargetKindPath {
 		targetHost = strings.ToLower(strings.TrimSpace(extra.host))
 		if targetHost == "" {
 			// 旧调用方未传 Host 时沿用旧元数据里的 Host（避免覆盖丢失归属）
 			if oldMeta, rerr := disk.ReadPartMeta(key); rerr == nil {
 				targetHost = oldMeta.Host
 			}
+		}
+		if targetHost == "" {
+			// 无 Host 的路径目标无法归属：保持目标字段全空（按 legacy 处理），
+			// 不生成「带 path 类型但无 Host」的半截元数据
+			targetKind, targetID = "", ""
 		}
 	}
 	meta := cache.PartMeta{

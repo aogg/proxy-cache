@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -896,7 +897,8 @@ type AdminConfig struct {
 	// Enabled 是否启用 HTTP 管理命令（默认 false）：关闭时管理路由一律返回 404，
 	// 不暴露存在性，代理功能完全不变。
 	Enabled bool `yaml:"enabled"`
-	// Token 管理令牌（Authorization: Bearer <token>）；启用时必填且长度不少于 16 个字符。
+	// Token 管理令牌（Authorization: Bearer <token>）；启用时必填且字符数（Unicode 字符，
+	// 非字节数）不少于 16。
 	// 支持环境变量 PROXY_CACHE_ADMIN_TOKEN 覆盖（环境变量优先于配置文件）。
 	Token string `yaml:"token"`
 	// AllowedCIDRs 可选来源 IP 白名单（CIDR 字符串数组，如 127.0.0.1/32、172.16.0.0/12）；
@@ -1660,7 +1662,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 	// HTTP 管理命令配置（admin.*）：CIDR 格式始终校验（即使未启用，防止配置隐患）；
-	// 启用时必须配置长度至少 16 的令牌（避免弱口令），绝不静默放行。
+	// 启用时必须配置字符数至少 16 的令牌（按 Unicode 字符计数，避免弱口令），绝不静默放行。
 	c.Admin.Token = strings.TrimSpace(c.Admin.Token)
 	for i, cidr := range c.Admin.AllowedCIDRs {
 		cidr = strings.TrimSpace(cidr)
@@ -1676,8 +1678,8 @@ func (c *Config) Validate() error {
 		if c.Admin.Token == "" {
 			return fmt.Errorf("admin.enabled 为 true 时必须配置 admin.token（或环境变量 PROXY_CACHE_ADMIN_TOKEN），令牌不能为空")
 		}
-		if len(c.Admin.Token) < 16 {
-			return fmt.Errorf("admin.token 长度必须不少于 16 个字符（当前 %d），请配置更安全的令牌（推荐用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入）", len(c.Admin.Token))
+		if n := utf8.RuneCountInString(c.Admin.Token); n < 16 {
+			return fmt.Errorf("admin.token 长度必须不少于 16 个字符（当前 %d），请配置更安全的令牌（推荐用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入）", n)
 		}
 	}
 	// //////////////////  全局取值校验  end  ////////////////////////////////////////////////

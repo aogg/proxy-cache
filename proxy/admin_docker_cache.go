@@ -86,11 +86,14 @@ type adminDeleted struct {
 
 // adminSkipped 跳过与失败统计。
 type adminSkipped struct {
-	// LegacyUntaggedEntries 没有目标字段（升级前旧缓存）的正式条目数（无法判断归属，跳过）。
+	// LegacyUntaggedEntries 没有目标字段（升级前旧缓存）且所属缓存键未命中筛选的正式
+	// 条目数（无法判断归属，跳过；同 key 其它产物命中筛选时该 key 整体删除，不计入此处）。
 	LegacyUntaggedEntries int `json:"legacy_untagged_entries"`
-	// LegacyUntaggedParts 无法归属的旧半截文件/元数据数（无目标字段或无元数据，跳过）。
+	// LegacyUntaggedParts 无法归属且所属缓存键未命中筛选的旧半截数（无目标字段或无
+	// 元数据，跳过；同 key 其它产物命中筛选时该 key 整体删除，不计入此处）。
 	LegacyUntaggedParts int `json:"legacy_untagged_parts"`
-	// Failed 删除失败项数（与 errors 数组对应）。
+	// Failed 失败项数（与 errors 数组条数一一对应：包含获取缓存实例/扫描目录失败与
+	// 单 key 删除失败）。
 	Failed int `json:"failed"`
 }
 
@@ -134,7 +137,8 @@ type adminItemError struct {
 
 // adminDockerCacheResponse 管理命令成功响应 JSON 结构（GET 与 DELETE 共用）。
 type adminDockerCacheResponse struct {
-	// OK 所有目标操作是否成功（查询恒 true；删除有单项失败为 false）。
+	// OK 所有扫描与删除操作是否全部成功（任一失败——含 GET 查询扫描失败或 DELETE
+	// 单 key 删除失败——为 false，响应状态码 500）。
 	OK bool `json:"ok"`
 	// DryRun GET 恒 true；DELETE 由 dry_run 参数决定（默认 false）。
 	DryRun bool `json:"dry_run"`
@@ -238,14 +242,26 @@ func parseAdminDockerQuery(r *http.Request) (adminDockerFilter, int, bool, error
 		}
 		limit = n
 	}
-	// dry_run：DELETE 可选预演（true 只查询不删除）；GET 恒为 true
+	// dry_run：DELETE 可选预演（true 只查询不删除）；GET 恒为 true。
+	// 按参数「是否存在」判断（空值也算传了参数），仅接受严格 true / false（容忍大小写
+	// 与首尾空白）；空值、重复传参、其他值一律 400，避免裸参数/空值被静默当成 false 真实删除。
 	dryRun := false
-	if raw := strings.TrimSpace(q.Get("dry_run")); raw != "" {
-		b, perr := strconv.ParseBool(raw)
-		if perr != nil {
-			return filter, 0, false, errors.New("dry_run 仅支持 true / false，收到 " + strconv.Quote(raw))
+	if dryVals, hasDryRun := q["dry_run"]; hasDryRun {
+		if len(dryVals) != 1 {
+			return filter, 0, false, errors.New("dry_run 参数只能传递一次（仅支持 true / false）")
 		}
-		dryRun = b
+		raw := strings.TrimSpace(dryVals[0])
+		if raw == "" {
+			return filter, 0, false, errors.New("dry_run 参数不能为空，仅支持 true / false")
+		}
+		switch strings.ToLower(raw) {
+		case "true":
+			dryRun = true
+		case "false":
+			dryRun = false
+		default:
+			return filter, 0, false, errors.New("dry_run 仅支持 true / false，收到 " + strconv.Quote(dryVals[0]))
+		}
 	}
 	if r.Method == http.MethodGet {
 		dryRun = true
@@ -383,6 +399,13 @@ type adminDeleteTarget struct {
 	key string
 }
 
+// adminPartIsLegacy 判断半截文件是否属于无法归属的 legacy（无元数据 / 元数据读取失败 /
+// 元数据目标字段全空）。
+func adminPartIsLegacy(p cache.PartInfo) bool {
+	return !p.HasMeta || p.MetaErr != nil ||
+		(p.Meta.TargetKind == "" && p.Meta.Host == "" && p.Meta.Target == "")
+}
+
 // handleAdminDockerCache 处理 GET / DELETE /_proxy-cache/admin/v1/docker-cache：
 // 解析校验参数 -> 逐目录扫描（只读元信息）统计与收集待删 key -> DELETE 执行原子删除 ->
 // 输出 JSON 与汇总日志（不记录令牌）。
@@ -413,6 +436,12 @@ func (s *Server) handleAdminDockerCache(w http.ResponseWriter, r *http.Request) 
 	}
 	var itemErrors []adminItemError
 	var toDelete []adminDeleteTarget
+	// addErr 统一登记失败项并自增 skipped.failed（保证 failed 与 errors 条数一致：
+	// acquire / scan / delete_key 各类失败都计入）。
+	addErr := func(dir, key, step string, cause error) {
+		resp.Skipped.Failed++
+		itemErrors = append(itemErrors, adminItemError{Dir: dir, Key: key, Step: step, Error: cause.Error()})
+	}
 
 	dirsMap := s.cfg.ActiveCacheDirs()
 	dirs := make([]string, 0, len(dirsMap))
@@ -435,49 +464,23 @@ func (s *Server) handleAdminDockerCache(w http.ResponseWriter, r *http.Request) 
 		}
 		if aerr != nil {
 			s.log.Warn("管理命令获取缓存实例失败", "dir", dir, "err", aerr)
-			itemErrors = append(itemErrors, adminItemError{Dir: dir, Step: "acquire", Error: aerr.Error()})
+			addErr(dir, "", "acquire", aerr)
 			continue
 		}
 		resp.Scanned.Dirs++
-		dirKeys := make(map[string]struct{})
 
-		// 正式缓存条目：只读文件头与元信息（不读响应体）
+		// 正式条目与半截文件先收集（只读元信息，不读响应体），再按缓存键聚合做
+		// key 级匹配判定：同一 key 任一产物命中筛选即整 key 原子删除全部产物。
+		var entryInfos []cache.EntryInfo
+		var partInfos []cache.PartInfo
 		if serr := disk.ScanEntries(func(info cache.EntryInfo) bool {
 			resp.Scanned.Files++
-			// 无目标字段的旧条目无法判断归属：计入跳过，绝不猜测/误删
-			if info.TargetKind == "" {
-				resp.Skipped.LegacyUntaggedEntries++
-				return true
-			}
-			if !matchDockerTarget(filter, info.TargetKind, info.Host, info.Target) {
-				return true
-			}
-			resp.Matched.Entries++
-			resp.Matched.Bytes += info.Size
-			dirKeys[info.Key] = struct{}{}
-			if wantItems && len(items) < limit {
-				image, digest := dockerEndpointFields(info.TargetKind, info.Target)
-				items = append(items, adminItem{
-					Key:        info.Key,
-					Kind:       "entry",
-					File:       info.Path,
-					TargetKind: info.TargetKind,
-					Host:       info.Host,
-					Target:     info.Target,
-					Image:      image,
-					Digest:     digest,
-					SizeBytes:  info.Size,
-					StoredAt:   adminTimePtr(info.StoredAt),
-					ExpiresAt:  adminExpiresPtr(info.StoredAt, info.TTL),
-				})
-			}
+			entryInfos = append(entryInfos, info)
 			return true
 		}); serr != nil {
 			s.log.Warn("管理命令扫描缓存条目失败", "dir", dir, "err", serr)
-			itemErrors = append(itemErrors, adminItemError{Dir: dir, Step: "scan_entries", Error: serr.Error()})
+			addErr(dir, "", "scan_entries", serr)
 		}
-
-		// 半截文件与半截元数据：按半截元数据的目标字段归属匹配；旧无目标半截跳过
 		if serr := disk.ScanParts(func(p cache.PartInfo) bool {
 			if p.HasPart {
 				resp.Scanned.Files++
@@ -485,80 +488,136 @@ func (s *Server) handleAdminDockerCache(w http.ResponseWriter, r *http.Request) 
 			if p.HasMeta {
 				resp.Scanned.Files++
 			}
-			// 无元数据 / 元数据损坏 / 无目标字段（旧半截）：无法归属，计入跳过
-			legacy := !p.HasMeta || p.MetaErr != nil ||
-				(p.Meta.TargetKind == "" && p.Meta.Host == "" && p.Meta.Target == "")
-			if legacy {
-				resp.Skipped.LegacyUntaggedParts++
-				return true
-			}
-			m := p.Meta
-			if !matchDockerTarget(filter, m.TargetKind, m.Host, m.Target) {
-				return true
-			}
-			if p.HasPart {
-				resp.Matched.PartFiles++
-				resp.Matched.Bytes += p.PartSize
-			}
-			if p.HasMeta {
-				resp.Matched.PartMetaFiles++
-			}
-			dirKeys[p.Key] = struct{}{}
-			if wantItems && len(items) < limit {
-				image, digest := dockerEndpointFields(m.TargetKind, m.Target)
-				var stored *string
-				if m.UpdatedAt > 0 {
-					stored = adminTimePtr(time.Unix(m.UpdatedAt, 0))
-				}
-				if p.HasPart {
-					items = append(items, adminItem{
-						Key:        p.Key,
-						Kind:       "part",
-						File:       disk.PartPath(p.Key),
-						TargetKind: m.TargetKind,
-						Host:       m.Host,
-						Target:     m.Target,
-						Image:      image,
-						Digest:     digest,
-						SizeBytes:  p.PartSize,
-						StoredAt:   stored,
-						ExpiresAt:  nil,
-					})
-				}
-				if p.HasMeta && len(items) < limit {
-					var metaSize int64
-					if st, serr := os.Stat(disk.PartMetaPath(p.Key)); serr == nil {
-						metaSize = st.Size()
-					}
-					items = append(items, adminItem{
-						Key:        p.Key,
-						Kind:       "partmeta",
-						File:       disk.PartMetaPath(p.Key),
-						TargetKind: m.TargetKind,
-						Host:       m.Host,
-						Target:     m.Target,
-						Image:      image,
-						Digest:     digest,
-						SizeBytes:  metaSize,
-						StoredAt:   stored,
-						ExpiresAt:  nil,
-					})
-				}
-			}
+			partInfos = append(partInfos, p)
 			return true
 		}); serr != nil {
 			s.log.Warn("管理命令扫描半截文件失败", "dir", dir, "err", serr)
-			itemErrors = append(itemErrors, adminItemError{Dir: dir, Step: "scan_parts", Error: serr.Error()})
+			addErr(dir, "", "scan_parts", serr)
+		}
+
+		entryByKey := make(map[string]cache.EntryInfo, len(entryInfos))
+		for _, info := range entryInfos {
+			entryByKey[info.Key] = info
+		}
+		partByKey := make(map[string]cache.PartInfo, len(partInfos))
+		for _, p := range partInfos {
+			partByKey[p.Key] = p
+		}
+		keySet := make(map[string]struct{}, len(entryByKey)+len(partByKey))
+		for key := range entryByKey {
+			keySet[key] = struct{}{}
+		}
+		for key := range partByKey {
+			keySet[key] = struct{}{}
+		}
+		keys := make([]string, 0, len(keySet))
+		for key := range keySet {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+
+		dirKeys := make(map[string]struct{})
+		for _, key := range keys {
+			info, hasEntry := entryByKey[key]
+			part, hasPartInfo := partByKey[key]
+			entryLegacy := hasEntry && info.TargetKind == ""
+			partLegacy := hasPartInfo && adminPartIsLegacy(part)
+			entryMatched := hasEntry && !entryLegacy &&
+				matchDockerTarget(filter, info.TargetKind, info.Host, info.Target)
+			partMatched := hasPartInfo && !partLegacy &&
+				matchDockerTarget(filter, part.Meta.TargetKind, part.Meta.Host, part.Meta.Target)
+			if !entryMatched && !partMatched {
+				// 该 key 未命中筛选：只有未命中 key 的 legacy 产物才计入跳过（不删除）
+				if entryLegacy {
+					resp.Skipped.LegacyUntaggedEntries++
+				}
+				if partLegacy {
+					resp.Skipped.LegacyUntaggedParts++
+				}
+				continue
+			}
+			// key 一旦命中即按 key 级原子删除其全部产物（同 key 的 legacy 产物也一并
+			// 删除并计入 matched/deleted，不再计入 skipped legacy）。
+			if hasEntry {
+				resp.Matched.Entries++
+				resp.Matched.Bytes += info.Size
+				if wantItems && len(items) < limit {
+					image, digest := dockerEndpointFields(info.TargetKind, info.Target)
+					items = append(items, adminItem{
+						Key:        info.Key,
+						Kind:       "entry",
+						File:       info.Path,
+						TargetKind: info.TargetKind,
+						Host:       info.Host,
+						Target:     info.Target,
+						Image:      image,
+						Digest:     digest,
+						SizeBytes:  info.Size,
+						StoredAt:   adminTimePtr(info.StoredAt),
+						ExpiresAt:  adminExpiresPtr(info.StoredAt, info.TTL),
+					})
+				}
+			}
+			if hasPartInfo {
+				m := part.Meta
+				image, digest := dockerEndpointFields(m.TargetKind, m.Target)
+				var stored *string
+				if part.HasMeta && m.UpdatedAt > 0 {
+					stored = adminTimePtr(time.Unix(m.UpdatedAt, 0))
+				}
+				if part.HasPart {
+					resp.Matched.PartFiles++
+					resp.Matched.Bytes += part.PartSize
+					if wantItems && len(items) < limit {
+						items = append(items, adminItem{
+							Key:        part.Key,
+							Kind:       "part",
+							File:       disk.PartPath(part.Key),
+							TargetKind: m.TargetKind,
+							Host:       m.Host,
+							Target:     m.Target,
+							Image:      image,
+							Digest:     digest,
+							SizeBytes:  part.PartSize,
+							StoredAt:   stored,
+							ExpiresAt:  nil,
+						})
+					}
+				}
+				if part.HasMeta {
+					resp.Matched.PartMetaFiles++
+					if wantItems && len(items) < limit {
+						var metaSize int64
+						if st, serr := os.Stat(disk.PartMetaPath(part.Key)); serr == nil {
+							metaSize = st.Size()
+						}
+						items = append(items, adminItem{
+							Key:        part.Key,
+							Kind:       "partmeta",
+							File:       disk.PartMetaPath(part.Key),
+							TargetKind: m.TargetKind,
+							Host:       m.Host,
+							Target:     m.Target,
+							Image:      image,
+							Digest:     digest,
+							SizeBytes:  metaSize,
+							StoredAt:   stored,
+							ExpiresAt:  nil,
+						})
+					}
+				}
+			}
+			dirKeys[key] = struct{}{}
 		}
 
 		// 收集待删除 key（按 key 字典序稳定执行，单 key 原子删除条目 + 半截 + 半截元数据）
 		if isDelete && !dryRun {
-			keys := make([]string, 0, len(dirKeys))
+			deleteKeys := make([]string, 0, len(dirKeys))
 			for key := range dirKeys {
-				keys = append(keys, key)
+				deleteKeys = append(deleteKeys, key)
 			}
-			sort.Strings(keys)
-			for _, key := range keys {
+			sort.Strings(deleteKeys)
+			for _, key := range deleteKeys {
 				toDelete = append(toDelete, adminDeleteTarget{disk: disk, key: key})
 			}
 		}
@@ -580,16 +639,10 @@ func (s *Server) handleAdminDockerCache(w http.ResponseWriter, r *http.Request) 
 			}
 			resp.Deleted.Bytes += outcome.Bytes
 			if outcome.Err != nil {
-				resp.Skipped.Failed++
 				s.log.Error("管理命令删除缓存文件失败",
 					"dir", dt.disk.Dir(), "key", dt.key, "file", dt.disk.FilePath(dt.key),
 					"step", "delete_key", "err", outcome.Err)
-				itemErrors = append(itemErrors, adminItemError{
-					Dir:   dt.disk.Dir(),
-					Key:   dt.key,
-					Step:  "delete_key",
-					Error: outcome.Err.Error(),
-				})
+				addErr(dt.disk.Dir(), dt.key, "delete_key", outcome.Err)
 			}
 		}
 	}

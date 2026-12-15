@@ -1049,16 +1049,39 @@ func stripTargetQuery(target string) string {
 	return target
 }
 
+// stripURLUserInfoFallback 脱敏兜底：去掉查询串与 fragment，并剥离 userinfo（账号密码），
+// 用于 url.Parse 失败或 scheme/host 为空时的失败回退，避免把凭据写入元信息/返回明细。
+func stripURLUserInfoFallback(target string) string {
+	t := stripTargetQuery(target)
+	if i := strings.IndexByte(t, '#'); i >= 0 {
+		t = t[:i]
+	}
+	// 定位 authority 起点：有 scheme:// 用其后的位置，有 // 前缀用其后位置，否则整串开头。
+	start := 0
+	if i := strings.Index(t, "://"); i >= 0 {
+		start = i + 3
+	} else if strings.HasPrefix(t, "//") {
+		start = 2
+	}
+	// authority 到第一个路径分隔 / 为止；在 authority 内去掉最后一个 @ 之前的部分。
+	end := len(t)
+	if i := strings.IndexByte(t[start:], '/'); i >= 0 {
+		end = start + i
+	}
+	auth := t[start:end]
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		return t[:start] + auth[at+1:] + t[end:]
+	}
+	return t
+}
+
 // sanitizeURLTarget 把完整 URL 目标脱敏为 scheme://host/path 形态：去掉查询串（可能含
-// 签名令牌）、userinfo 与 fragment；解析失败时退回去查询串/去 fragment 的原串。
+// 签名令牌）、userinfo 与 fragment；解析失败时退回去查询串/去 fragment/去 userinfo
+// 的原串（失败回退同样绝不保留账号密码）。
 func sanitizeURLTarget(target string) string {
 	u, err := url.Parse(target)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		t := stripTargetQuery(target)
-		if i := strings.IndexByte(t, '#'); i >= 0 {
-			t = t[:i]
-		}
-		return t
+		return stripURLUserInfoFallback(target)
 	}
 	clean := *u
 	clean.User = nil
@@ -1073,17 +1096,55 @@ func sanitizeURLTarget(target string) string {
 //   - 路径目标（如 docker registry 的 v2/...）：TargetKind=path、Host=入站 Host 小写归一化、
 //     Target=去查询串的路径目标；
 //   - 完整 URL 目标：TargetKind=url、Host 留空、Target=脱敏后的 scheme://host/path。
+//
+// 目标类型判定与 ExtractTarget 的 fullURL 语义一致（isFullURLTarget）：target 带查询串
+// 时即使查询串里含 "://" 也不会被误判为完整 URL 目标；写元信息前剥离查询串。
 func targetMetadata(r *http.Request, target string) (kind, host, tgt string) {
-	if isPathTarget(target) {
-		kind = cache.TargetKindPath
-		if r != nil {
-			host = strings.ToLower(strings.TrimSpace(r.Host))
-		}
-		tgt = stripTargetQuery(target)
-		return kind, host, tgt
+	if isFullURLTarget(target) {
+		return cache.TargetKindURL, "", sanitizeURLTarget(target)
 	}
-	return cache.TargetKindURL, "", sanitizeURLTarget(target)
+	kind = cache.TargetKindPath
+	if r != nil {
+		host = strings.ToLower(strings.TrimSpace(r.Host))
+	}
+	tgt = stripTargetQuery(target)
+	return kind, host, tgt
 }
+
+// fetchFinalizeStatus 写缓存收尾结果状态：区分「未缓存但成功（stale）」与真实失败。
+type fetchFinalizeStatus int
+
+const (
+	// fetchFinalizeNotCached 正常流程但未写入缓存（304 / 未过成功判据 / 防毒守卫拒绝 / 无缓存实例）。
+	fetchFinalizeNotCached fetchFinalizeStatus = iota
+	// fetchFinalizeCached 已成功写入正式缓存。
+	fetchFinalizeCached
+	// fetchFinalizeStale 写入因删除代际失效（ErrWriteStale）：成功语义但未写缓存，调用方
+	// 不得当作失败、不得中断客户端或降级重下。
+	fetchFinalizeStale
+	// fetchFinalizeFailed 真实失败（摘要复核读取失败、写盘失败等）：Err 携带原因。
+	fetchFinalizeFailed
+)
+
+// fetchFinalizeResult 写缓存收尾结果（状态 + 失败原因透传）。
+type fetchFinalizeResult struct {
+	// status 结果状态。
+	status fetchFinalizeStatus
+	// err 失败原因（仅 fetchFinalizeFailed / stale 时非 nil）。
+	err error
+}
+
+// Cached 是否成功写入正式缓存。
+func (r fetchFinalizeResult) Cached() bool { return r.status == fetchFinalizeCached }
+
+// Stale 是否因删除代际失效而未写缓存（未缓存但成功，不是失败）。
+func (r fetchFinalizeResult) Stale() bool { return r.status == fetchFinalizeStale }
+
+// Failed 是否属于真实失败。
+func (r fetchFinalizeResult) Failed() bool { return r.status == fetchFinalizeFailed }
+
+// Error 返回失败原因（可能为 nil）。
+func (r fetchFinalizeResult) Error() error { return r.err }
 
 // finalizeFetchEntry 回源完成后的缓存写入与留痕（仅 GET，条件与日志字段与旧版一致）：
 // 仅缓存满足成功判据的 200 响应（TTL 在写入时固化）；304 与「回源成功但未过判据」
@@ -1093,9 +1154,12 @@ func targetMetadata(r *http.Request, target string) (kind, host, tgt string) {
 // 写盘成功后按条件尝试 docker 镜像 layer 异步预取（manifest 驱动，触发条件与失败降级
 // 语义见 prefetch.go；条件不满足静默返回）。
 //
-// 返回值 cached：true = 已写入正式缓存（各项守卫全过且 disk.Set 成功）。续传执行方
-// （partial_resume.go）以它决定「完成」广播与失败收场——拒绝入库时绝不能向搭车订阅者
-// 广播 done（并发 MISS 会按 done 直接 HIT 到不存在/毒性的条目）。
+// 返回 fetchFinalizeResult：区分 Cached（已写入正式缓存）、Stale（因删除代际失效未写缓存，
+// 属「未缓存但成功」）、NotCached（正常流程未写缓存：304 / 未过判据 / 防毒守卫拒绝 / 无缓存
+// 实例）与 Failed（真实失败，Err 透传原因）。续传/预取链路据此决定「完成」广播与失败收场：
+// Stale 走正常成功收尾（不记失败、不中断客户端、不降级重下），拒绝入库时绝不向搭车订阅者
+// 广播 done（并发 MISS 会按 done 直接 HIT 到不存在/毒性的条目）；Stale 时释放落盘临时响应体
+// （Temp=true：立即清理客户端主路径的 .tmp-spool-*，单飞等待方不会拿到指向临时文件的条目）。
 //
 // blob 摘要强校验（写缓存侧兜底，防毒缓存）：blob 按 digest 寻址、内容不可变，入库前
 // 必须 sha256 全量比对——2026-11-07 现场：2f1083db 的毒半截（前缀混入异常镜像源的
@@ -1107,9 +1171,9 @@ func targetMetadata(r *http.Request, target string) (kind, host, tgt string) {
 // 传校验句柄做同 inode 令牌，删除本次拼接数据源毒半截（否则每次续传都撞同一毒前缀）；
 // client / prefetch 写入者传下载开始前的半截身份快照，仅删除开始前已存在且未被并发
 // 替换/改写的同一份半截，绝不误删下载期间其它源并发保存的新半截。
-func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *cache.Entry, eff config.Options, disk *cache.Cache, logSource string, partToken ...partDeleteToken) bool {
+func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *cache.Entry, eff config.Options, disk *cache.Cache, logSource string, partToken ...partDeleteToken) fetchFinalizeResult {
 	if ent == nil {
-		return false
+		return fetchFinalizeResult{status: fetchFinalizeFailed, err: errors.New("缓存条目为空，无法写入缓存")}
 	}
 	// 半截删除身份令牌（可选）：未传（历史定参调用/测试直调）时 safeRemovePart 会
 	// 在删除时现场抓快照（兼容旧语义）；生产三条写链路都传入显式身份令牌。
@@ -1118,6 +1182,25 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 		partTok = partToken[0]
 	}
 	labels := parseDockerLogInfo(target) // 日志统一标签（/v2/ 目标才有 image/digest/ref）
+	// stale 收尾统一动作：释放条目响应体（客户端主路径的 .tmp-spool-* 临时文件立即清理，
+	// 单飞等待方拿到的条目不再指向临时文件）并按 Info 留痕；恢复「未缓存但成功」结果。
+	staleResult := func() fetchFinalizeResult {
+		// 仅释放落盘临时响应体（客户端主路径 .tmp-spool-*，Temp=true）：删除临时文件并
+		// 清空条目 body，确保单飞等待方不会拿到指向临时文件的条目（按其空 body 自行回源）；
+		// 内存 body / 非临时来源（半截文件等）由调用方与所属逻辑管理。
+		if ent.BodyStream != nil && ent.BodyStream.Temp {
+			ent.ReleaseBody()
+		}
+		s.log.Info("缓存写入因删除失效，已放弃落盘",
+			labels.attrs(logSource, "key", key, "target", truncate(target, 300),
+				"reason", "deleted_generation_stale")...)
+		return fetchFinalizeResult{status: fetchFinalizeStale, err: cache.ErrWriteStale}
+	}
+	// 令牌已失效（下载期间该 key 被删除）时立即以 stale 收尾：不再做摘要复核/写盘，
+	// 避免对已被删除文件（半截 BodyStream）的读取被误判成真实失败。
+	if ticket := writeTicketFromRequest(r); ticket != nil && !ticket.Valid() {
+		return staleResult()
+	}
 	if ent.Status == http.StatusOK && checkSuccess(ent, eff.SuccessCheck, http.MethodGet) {
 		// HTML 页面防毒化（写缓存侧兜底，现场动机同 probePassed：2026-11-07
 		// deepseek-harness:my——dockerpull.cn 对 registry 路径目标回 200 text/html 反爬页，
@@ -1146,7 +1229,7 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 					s.log.Warn("blob 回源内容摘要复核失败（读取临时错误），拒绝写缓存（不写未经验证的内容）",
 						labels.attrs(logSource, "rule", eff.Rule, "digest", dgst,
 							"body_bytes", bodyBytes, "target", truncate(target, 300), "err", verr)...)
-					return false
+					return fetchFinalizeResult{status: fetchFinalizeFailed, err: verr}
 				case mismatch:
 					s.log.Error("blob 回源内容摘要不符，拒绝写缓存（防毒缓存：上游返回了错误内容）",
 						labels.attrs(logSource, "rule", eff.Rule, "digest", dgst,
@@ -1182,7 +1265,7 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 							"body_bytes", bodyBytes, "reason", "non_exclusive_source")...)
 				}
 			}
-			return false
+			return fetchFinalizeResult{status: fetchFinalizeNotCached}
 		}
 		ent.TTL = eff.CacheTTL // TTL 在写入时固化到条目（0 = 永不过期）
 		if disk != nil {
@@ -1192,13 +1275,10 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 			// 带写令牌写入：下载期间该 key 被删除（代际变化）时放弃落盘，绝不回填刚删内容。
 			if serr := disk.SetWithTicket(key, writeTicketFromRequest(r), ent); serr != nil {
 				if errors.Is(serr, cache.ErrWriteStale) {
-					s.log.Info("缓存写入因删除失效，已放弃落盘",
-						labels.attrs(logSource, "key", key, "target", truncate(target, 300),
-							"reason", "deleted_generation_stale")...)
-					return false
+					return staleResult()
 				}
 				s.log.Warn("写入缓存失败", labels.attrs(logSource, "key", key, "target", target, "err", serr)...)
-				return false
+				return fetchFinalizeResult{status: fetchFinalizeFailed, err: serr}
 			}
 			// 写盘成功必须可见：规则名、缓存 key、实际落盘文件路径、body 大小与生效 TTL
 			s.log.Info("写入缓存成功",
@@ -1214,9 +1294,9 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 			//（触发条件在内部逐项判定，不满足静默返回；预取只写缓存，异步执行，
 			// 绝不影响本次客户端响应）
 			s.maybePrefetchImageLayers(r, target, ent, eff, disk)
-			return true
+			return fetchFinalizeResult{status: fetchFinalizeCached}
 		}
-		return false
+		return fetchFinalizeResult{status: fetchFinalizeNotCached}
 	}
 	if ent.Status == http.StatusNotModified {
 		// 回源 304（内容未变更）：条目无实体不可缓存，304 原样透传给客户端，
@@ -1224,13 +1304,13 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 		// 上游对无条件 GET 仍回 304 属异常/缓存副本有效兜底场景）
 		s.log.Info("回源 304 未变更，不写缓存（客户端缓存副本有效）",
 			labels.attrs(logSource, "rule", eff.Rule, "status", ent.Status, "target", truncate(target, 300))...)
-		return false
+		return fetchFinalizeResult{status: fetchFinalizeNotCached}
 	}
 	// 回源成功但不满足缓存判据：同样留痕，说明为什么这次没写缓存文件
 	s.log.Info("回源成功但不写缓存（未过成功判据或非 200）",
 		labels.attrs(logSource, "rule", eff.Rule, "status", ent.Status, "check", eff.SuccessCheck,
 			"body_bytes", ent.BodySize(), "target", truncate(target, 300))...)
-	return false
+	return fetchFinalizeResult{status: fetchFinalizeNotCached}
 }
 
 // handleHead 处理 HEAD 请求（docker registry 用 HEAD 探测 manifest/blob 元信息）：

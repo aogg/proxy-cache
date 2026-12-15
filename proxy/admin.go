@@ -17,6 +17,9 @@ const (
 	adminPrefix = "/_proxy-cache/admin/v1/"
 	// adminDockerCachePath 删除/查询已缓存 Docker 镜像的管理命令路径（GET 查询预览 / DELETE 删除）。
 	adminDockerCachePath = adminPrefix + "docker-cache"
+	// adminNotFoundMessage 管理命令未启用与未知管理子路径共用的通用 404 文案：
+	// 不提示 admin.enabled 等配置项，避免泄露管理命令的存在性。
+	adminNotFoundMessage = "未找到"
 )
 
 // isAdminPath 判断请求路径是否属于管理命令前缀范围（等于前缀或以该前缀开头）。
@@ -34,14 +37,14 @@ type adminErrorResponse struct {
 
 // serveAdmin 管理命令统一入口：启用开关 -> 子路径 -> 来源 IP -> 令牌 -> 方法 -> 业务处理。
 func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
-	// 未启用时一律 404（不暴露管理路由存在性）
+	// 未启用时返回与普通不存在路径一致的通用 404：不提示管理命令/配置项是否存在
 	if s.cfg == nil || !s.cfg.Admin.Enabled {
-		s.writeAdminError(w, http.StatusNotFound, "管理命令未启用（需在配置中设置 admin.enabled: true 并配置 admin.token）")
+		s.writeAdminError(w, http.StatusNotFound, adminNotFoundMessage)
 		return
 	}
-	// 仅支持已知子路径，未知管理子路径返回 404
+	// 仅支持已知子路径，未知管理子路径返回同一通用 404
 	if r.URL.Path != adminDockerCachePath {
-		s.writeAdminError(w, http.StatusNotFound, "未知的管理命令子路径（当前仅支持 "+adminDockerCachePath+"）")
+		s.writeAdminError(w, http.StatusNotFound, adminNotFoundMessage)
 		return
 	}
 	// 来源 IP 白名单（按 TCP 对端地址判断，不信任 X-Forwarded-For 等可伪造请求头）

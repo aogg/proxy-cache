@@ -290,6 +290,16 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 		// 等待客户端在途回源超限：客户端执行方会自行写缓存，预取让路即可
 		s.log.Debug("预取等待同 blob 单飞回源超限，交由客户端既有回源填缓存",
 			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest)...)
+	case errors.Is(err, errPrefetchEntryStale):
+		// 缓存写入因删除失效（未缓存但成功语义）：记录「未缓存（已删除）」，绝不误报写入成功
+		s.log.Info("预取 blob 未写入缓存（缓存键已因删除失效）",
+			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest,
+				"key", blobKey, "target", truncate(blobTarget, 300), "reason", "deleted_generation_stale")...)
+	case errors.Is(err, errPrefetchEntryNotCached):
+		// 内容未写入缓存（未过成功判据 / 防毒守卫拒绝等）：记录未缓存，绝不误报完成落盘
+		s.log.Info("预取 blob 未写入缓存（未过成功判据或被守卫拒绝）",
+			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest,
+				"target", truncate(blobTarget, 300), "err", err)...)
 	case err != nil:
 		// 失败降级：仅留痕，绝不影响客户端主请求（客户端后续请求照走原路径）
 		s.log.Warn("预取 blob 回源失败（不影响客户端，客户端请求照走原路径）",

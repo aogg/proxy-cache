@@ -94,6 +94,12 @@ const prefetchHubDoneLinger = time.Minute
 // 写入临时文件一致——进程崩溃残留由 cache.Clean 后台清理兜底）。
 const prefetchTmpPattern = ".tmp-prefetch-*"
 
+// errPrefetchEntryStale 预取缓存写入因删除代际失效（未写入缓存，不置成功落盘）。
+var errPrefetchEntryStale = errors.New("预取缓存写入因删除失效，未写入缓存")
+
+// errPrefetchEntryNotCached 预取内容未写入缓存（未过成功判据 / 防毒守卫拒绝 / 写盘失败）。
+var errPrefetchEntryNotCached = errors.New("预取内容未写入缓存")
+
 // prefetchStreamState 在途流条目状态：running = 预取流式下载中（可搭车）；
 // done = 完整落盘且缓存已写；failed = 预取失败（已广播并移除）。
 type prefetchStreamState int
@@ -856,8 +862,9 @@ func (s *Server) commitPrefetchHubHeader(w http.ResponseWriter, status int, head
 //  4. 边读上游边写缓存临时文件（.tmp- 前缀，残留由缓存后台清理兜底）并逐块广播增量
 //     给订阅者（逐订阅者独立 copy）；
 //  5. EOF：读回临时文件构造完整 Entry，复用 finalizeFetchEntry 原子写缓存（成功判据 /
-//     TTL 固化 / 日志全复用），hub 置 done 关闭订阅——磁盘前缀 + 增量恰好拼出完整
-//     body，搭车方与最终缓存条目逐字节一致；
+//     TTL 固化 / 日志全复用）；仅 finalize 返回 Cached 才置 done 关闭订阅（磁盘前缀 +
+//     增量恰好拼出完整 body，搭车方与最终缓存条目逐字节一致），Stale（缓存键已被删除）
+//     或未通过守卫/写盘失败置 failed 并立即清理临时文件，绝不误报完成落盘；
 //  6. 任何失败：读上游失败时先把已下载前缀保留为半截文件（blob 半截保留与无感续传，
 //     见 partial_resume.go；仅全局开关开启），广播 failed 给全部订阅者后移除条目并清理
 //     临时文件（订阅方未 commit 的降级走原回源路径、已 commit 的终止本次响应，docker
@@ -1009,7 +1016,26 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		// 预取路径内容 100% 来自单一上游候选（无本地半截/多源合并）
 		SourceExclusive: true,
 	}
-	s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch, partTok)
+	finRes := s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch, partTok)
+	if !finRes.Cached() {
+		// 未写入缓存：不置 done（避免误报完成/误报落盘成功）；finishFailed 立即移除
+		// hub 条目并清理预取临时文件（stale 也及时清理，不等 done linger）。
+		if finRes.Stale() {
+			s.log.Info("预取 blob 未写入缓存（缓存键已因删除失效，不置成功落盘）",
+				dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "digest", digest,
+					"key", key, "bytes", written, "reason", "deleted_generation_stale")...)
+			ent.finishFailed(cache.ErrWriteStale)
+			prog.finish("未缓存")
+			return nil, errPrefetchEntryStale
+		}
+		ferr := finRes.Error()
+		if ferr == nil {
+			ferr = errors.New("内容未通过成功判据或写缓存守卫")
+		}
+		ent.finishFailed(ferr)
+		prog.finish("未缓存")
+		return nil, fmt.Errorf("%w: %v", errPrefetchEntryNotCached, ferr)
+	}
 
 	// 缓存已原子落盘：置 done 并关闭订阅（搭车方收完 channel 缓冲内的最后增量即完整）；
 	// 条目滞留 hub 一小段时间供并发 MISS 兜底检出「done → 直接 HIT」，到期自动移除
