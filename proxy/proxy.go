@@ -27,7 +27,7 @@ import (
 	"proxy-cache/config"
 )
 
-// Version 服务版本号，默认 1.0.0（可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
+// Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
 var Version = "1.0.1"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
@@ -1016,15 +1016,25 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 		}
 		if poisonSkip {
 			// 毒内容绝不入库；任何写者（client / prefetch / resume）摘要不符都必须立即
-			// 删除该 key 的半截 + 元数据（毒半截绝不能再被续传复用）；并对实际产出错误
-			// 内容的候选记「内容不符」立即熔断，避免下一次再优先选中同一坏源。
-			// 落盘临时 body 同样立即释放（767MB 级临时文件不滞留到后台清理）
+			// 删除该 key 的半截 + 元数据（毒半截绝不能再被续传复用）。落盘临时 body 同样
+			// 立即释放（767MB 级临时文件不滞留到后台清理）。
 			ent.ReleaseBody()
 			if _, isBlob := parseDockerBlobTarget(target); isBlob && disk != nil {
 				disk.RemovePart(key)
 			}
 			if contentMismatch {
-				s.noteCandidateContentFailure(ent.Source, eff, actualDigest)
+				dgst, _ := parseDockerBlobTarget(target)
+				// 只有响应体 100% 来自单一候选（无本地半截前缀复用、无多源合并）时，ent.Source
+				// 才唯一代表出错来源，才熔断该候选；否则（续传前缀+上游剩余、多源合并、分片
+				// 多源等）只标记内容可疑/记日志，绝不误熔断可能正确的上游源。
+				if ent.SourceExclusive {
+					s.noteCandidateContentFailure(ent.Source, eff, actualDigest)
+				} else {
+					s.log.Warn("blob 回源内容摘要不符且来源非单一候选（本地半截复用/多源合并），仅标记内容可疑并删除半截，不熔断 ent.Source 归因候选",
+						labels.attrs(logSource, "rule", eff.Rule, "digest", dgst,
+							"candidate", truncate(ent.Source, 300), "actual_digest", actualDigest,
+							"body_bytes", bodyBytes, "reason", "non_exclusive_source")...)
+				}
 			}
 			return false
 		}

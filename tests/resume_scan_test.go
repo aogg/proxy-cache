@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"proxy-cache/config"
-	"proxy-cache/proxy"
 )
 
 // resumeData 续传测试 blob：512KB。
@@ -130,7 +129,7 @@ func TestResumeScanAllFailSafeAbortKeepsPart(t *testing.T) {
 // 半截长度一致 → 证实半截即完整 blob：整体回放写缓存、半截删除、客户端拿全量 200。
 func TestResumeScan416CompleteWritesCache(t *testing.T) {
 	srv, hits := upstreamCustom(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(proxy.PartProbeHeader) == "1" {
+		if isTestPartProbeRequest(r) {
 			// 合规上游：内容校验探测请求的闭区间正常回 206 原文切片
 			start, end := parseTestRange(r.Header.Get("Range"), len(resumeData))
 			body := resumeData[start : end+1]
@@ -191,7 +190,7 @@ func TestResumeScan416UntrustedTotalMatrix(t *testing.T) {
 			srv, hits := upstreamCustom(t, func(w http.ResponseWriter, r *http.Request) {
 				// 合规上游：探测闭区间正常回 206；无 Range 全量 GET 回 200 原文；仅
 				// 续传 Range 探测（起点 >= 半截长度）回题目要求的不可信 416。
-				if r.Header.Get(proxy.PartProbeHeader) == "1" {
+				if isTestPartProbeRequest(r) {
 					start, end := parseTestRange(r.Header.Get("Range"), len(resumeData))
 					body := resumeData[start : end+1]
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(resumeData)))

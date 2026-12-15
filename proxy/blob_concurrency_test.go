@@ -157,7 +157,7 @@ func (u *blobConcUpstream) activeOf() int {
 
 // ServeHTTP 按 Range 头分流 206 / 200（语义见类型注释）。
 func (u *blobConcUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	isProbe := r.Header.Get(PartProbeHeader) == "1"
+	isProbe := isPartProbeRequest(r)
 	u.mu.Lock()
 	if !isProbe {
 		u.hits++

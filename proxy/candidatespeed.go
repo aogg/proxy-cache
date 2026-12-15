@@ -445,8 +445,12 @@ func (st *candidateSpeedStore) recordContentFailure(key string, eff config.Optio
 
 // noteCandidateContentFailure 记录候选返回内容与目标 digest 不符（毒内容）：立即熔断
 // 并留 Error 级日志，避免后续请求再次优先选中该坏源（至少第二次不再撞同一坏源）。
+// url-redirect-speed-aware=false 时 speedOrder 不使用熔断/评分（纯 round-robin），
+// 这里提前返回、不写状态也不输出「已立即熔断」误导日志；direct / part-resume 不是
+// 可熔断候选，同样跳过。
 func (s *Server) noteCandidateContentFailure(candURL string, eff config.Options, actualDigest string) {
-	if s.speed == nil || strings.TrimSpace(candURL) == "" || candURL == "part-resume" {
+	if s.speed == nil || !eff.URLRedirectSpeedAware ||
+		strings.TrimSpace(candURL) == "" || candURL == "part-resume" || candURL == "direct" {
 		return
 	}
 	key := candidateSpeedKey(candURL)

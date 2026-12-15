@@ -886,6 +886,8 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 		BodyStream: &cache.BodyStream{Path: tmp.Name(), Offset: 0, Size: written},
 		StoredAt:   time.Now(),
 		Source:     res.url,
+		// 预取路径内容 100% 来自单一上游候选（无本地半截/多源合并）
+		SourceExclusive: true,
 	}
 	s.finalizeFetchEntry(req, key, target, entry, eff, disk, dockerLogSourcePrefetch)
 

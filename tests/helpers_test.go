@@ -302,13 +302,29 @@ func (u *upstreamRecord) lastRangeHeader() string {
 	return v
 }
 
+// testPartProbeHeader 测试假上游识别半截前缀抽样探测请求的标记头名（仅测试经
+// proxy.PartProbeTestHook 注入；生产探测不附加任何内部标记头，不污染外部上游）。
+const testPartProbeHeader = "X-Proxy-Cache-Part-Probe"
+
+// init 测试二进制注入探测识别头（生产代码中 PartProbeTestHook 恒为 nil）。
+func init() {
+	proxy.PartProbeTestHook = func() map[string]string {
+		return map[string]string{testPartProbeHeader: "1"}
+	}
+}
+
+// isTestPartProbeRequest 测试假上游识别半截前缀抽样探测请求（按测试注入头判断）。
+func isTestPartProbeRequest(r *http.Request) bool {
+	return r.Header.Get(testPartProbeHeader) == "1"
+}
+
 // upstreamRangeCapable 支持 Range 的假上游：带 Range 按 bytes=N- / bytes=N-M 切片回
 // 206 + Content-Range；无 Range 回 200 完整内容。startOut 记录每次 Range 的起始偏移。
 func upstreamRangeCapable(t *testing.T, data []byte) *upstreamRecord {
 	t.Helper()
 	u := &upstreamRecord{hits: &hitsCounter{}}
 	u.srv = newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		isProbe := r.Header.Get(proxy.PartProbeHeader) == "1"
+		isProbe := isTestPartProbeRequest(r)
 		if !isProbe {
 			u.hits.Add(1)
 		}
@@ -343,7 +359,7 @@ func upstreamPacedRange(t *testing.T, data []byte, chunk int, delay time.Duratio
 	t.Helper()
 	u := &upstreamRecord{hits: &hitsCounter{}}
 	u.srv = newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		isProbe := r.Header.Get(proxy.PartProbeHeader) == "1"
+		isProbe := isTestPartProbeRequest(r)
 		if !isProbe {
 			u.hits.Add(1)
 		}
@@ -384,8 +400,8 @@ func upstreamCustom(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *
 	t.Helper()
 	hits := &hitsCounter{}
 	srv := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		// 半截前缀内容校验探测请求不计入既有「业务回源次数」断言（由专门用例覆盖）。
-		if r.Header.Get(proxy.PartProbeHeader) != "1" {
+		// 半截前缀抽样探测请求不计入既有「业务回源次数」断言（由专门用例覆盖）。
+		if !isTestPartProbeRequest(r) {
 			hits.Add(1)
 		}
 		handler(w, r)

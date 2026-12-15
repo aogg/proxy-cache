@@ -82,11 +82,13 @@ type resumeUpstream struct {
 	hold         map[string]chan struct{} // digest -> 首路「首块后阻塞」闸门
 	holdHeaders  map[string]chan struct{} // digest -> 「响应头写出前阻塞」闸门（慢上游候选模拟）
 	bad416       map[string]bool          // digest -> Range 探测回 416 且不带 Content-Range（模拟不合规镜像源，防毒缓存回归用）
+	rangeAbort   map[string]int           // digest -> 续传 Range 206 写出前 N 字节后断连（区间安全降级中途失败回归用）
 	fake416Total map[string]int64         // digest -> Range 探测回 416 且 Content-Range 总长伪造为该值（模拟总长与半截不符）
 	poisonTail   map[string][]byte        // digest -> Range 剩余区间回毒内容（长度与原文尾段一致；模拟同一 digest 内容错误的异常镜像源，防毒缓存回归用）
-	probeRanges  map[string][]string      // digest -> 半截前缀内容校验探测请求收到的 Range 头（带内部探测头）
+	probeRanges  map[string][]string      // digest -> 半截前缀内容校验探测请求收到的 Range 头（测试注入头识别）
 	probeServed  map[string]int           // digest -> 半截前缀内容校验探测请求次数
 	sent         map[string]int64         // digest -> 累计成功写出的字节数（宽限终止断言用：代理关闭上游连接后 handler 写失败退出，写出停在断开点）
+	totalServed  map[string]int           // digest -> 收到的全部 blob 请求数（业务 + 抽样探测，不隐藏探测请求）
 	manifest     []byte                   // manifest 响应 body
 	manifestBr   bool                     // manifest 写一半后断连
 	chunkSize    int                      // 分块大小（默认整段一次写出）
@@ -105,11 +107,13 @@ func newResumeUpstream() *resumeUpstream {
 		hold:         make(map[string]chan struct{}),
 		holdHeaders:  make(map[string]chan struct{}),
 		bad416:       make(map[string]bool),
+		rangeAbort:   make(map[string]int),
 		fake416Total: make(map[string]int64),
 		poisonTail:   make(map[string][]byte),
 		probeRanges:  make(map[string][]string),
 		probeServed:  make(map[string]int),
 		sent:         make(map[string]int64),
+		totalServed:  make(map[string]int),
 	}
 }
 
@@ -148,6 +152,13 @@ func (u *resumeUpstream) setBad416(digest string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.bad416[digest] = true
+}
+
+// setRangeAbort 标记某 digest 的续传 Range 206 响应写出前 n 字节后断连（模拟中途失败）。
+func (u *resumeUpstream) setRangeAbort(digest string, n int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.rangeAbort[digest] = n
 }
 
 // setFake416Total 标记某 digest 的 Range 探测回 416 且 Content-Range 总长伪造为 total。
@@ -223,6 +234,22 @@ func (u *resumeUpstream) rangesOf(digest string) []string {
 	return append([]string(nil), u.ranges[digest]...)
 }
 
+// testPartProbeHeader 测试假上游识别半截前缀抽样探测请求的标记头名：仅测试经
+// PartProbeTestHook 注入（生产探测绝不发任何内部标记头，不污染外部上游）。
+const testPartProbeHeader = "X-Proxy-Cache-Part-Probe"
+
+// init 测试二进制注入探测识别头（生产代码中 PartProbeTestHook 恒为 nil）。
+func init() {
+	PartProbeTestHook = func() map[string]string {
+		return map[string]string{testPartProbeHeader: "1"}
+	}
+}
+
+// isPartProbeRequest 测试假上游识别半截前缀抽样探测请求（按测试注入头判断）。
+func isPartProbeRequest(r *http.Request) bool {
+	return r.Header.Get(testPartProbeHeader) == "1"
+}
+
 // probeRangesOf 返回某 digest 收到的半截内容校验探测 Range 头快照。
 func (u *resumeUpstream) probeRangesOf(digest string) []string {
 	u.mu.Lock()
@@ -235,6 +262,13 @@ func (u *resumeUpstream) probeCalls(digest string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.probeServed[digest]
+}
+
+// totalCalls 返回某 digest 收到的全部 blob 请求次数（业务 + 探测，用于断言真实请求数）。
+func (u *resumeUpstream) totalCalls(digest string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.totalServed[digest]
 }
 
 // addSent 累计某 digest 成功写出的字节数（resumeWriteChunks 返回值；并发安全）。
@@ -288,7 +322,10 @@ func (u *resumeUpstream) serveManifest(w http.ResponseWriter, r *http.Request) {
 // serveBlob 处理 blob 请求（计数、Range 记录与 200/206/416 分流，见类型注释）。
 func (u *resumeUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	digest := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-	isProbe := r.Header.Get(PartProbeHeader) == "1"
+	u.mu.Lock()
+	u.totalServed[digest]++
+	u.mu.Unlock()
+	isProbe := isPartProbeRequest(r)
 	if !isProbe {
 		u.rec.enter(digest)
 		defer u.rec.leave()
@@ -371,6 +408,18 @@ func (u *resumeUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 		}
 		u.mu.Unlock()
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", n, total-1, total))
+		if abortN := u.rangeAbort[digest]; abortN > 0 {
+			// 续传 Range 206 写出前 abortN 字节后断连（区间安全降级中途失败场景）
+			w.Header().Set("Content-Length", strconv.Itoa(len(remain)))
+			w.WriteHeader(http.StatusPartialContent)
+			cut := abortN
+			if cut > len(remain) {
+				cut = len(remain)
+			}
+			_, _ = w.Write(remain[:cut])
+			hubFlush(w)
+			panic(http.ErrAbortHandler)
+		}
 		w.WriteHeader(http.StatusPartialContent)
 		if short > 0 && int64(len(remain)) > short {
 			// 声明完整总长但提前干净 EOF：不设 Content-Length（chunked 正常收尾），

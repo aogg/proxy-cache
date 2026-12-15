@@ -1,14 +1,17 @@
-// partial_provenance.go —— blob 半截文件的来源可信度与内容级校验：
+// partial_provenance.go —— blob 半截文件的来源可信度与高风险毒前缀抽样检测：
 // 半截元数据的自哈希只能证明「文件内容与元数据一致」，不能证明前缀属于目标 digest；
-// 复用前必须额外做内容级校验（向可用上游按少量样本 Range 对账前缀字节），并修掉
-// TOCTOU / meta 发布非原子 / 清理不持锁等问题；绝不能把未经内容校验的毒前缀回放给客户端。
+// 复用前必须额外向可用上游按少量样本 Range 对账前缀字节（这是**高风险毒前缀抽样检测**，
+// 不是内容级证明：采样窗口外的损坏/投毒无法被保证发现，写缓存前仍由 sha256 强校验兜底），
+// 并修掉 TOCTOU / meta 发布非原子 / 清理不持锁等问题；绝不能把未经抽样检测的前缀回放给客户端。
 
 package proxy
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,19 +28,26 @@ import (
 	"proxy-cache/config"
 )
 
-// PartProbeHeader 半截前缀内容校验探测请求的内部标记头（测试假上游据此区分探测请求；
-// 真实上游忽略该头。属于内部请求头，不来自客户端透传白名单）。
-const PartProbeHeader = "X-Proxy-Cache-Part-Probe"
-
-// errResumePartialUnusable 半截文件来源不可信/校验失败/截断后仍不满足区间：
+// errResumePartialUnusable 半截文件来源不可信/抽样检测失败/截断后仍不满足区间：
 // 已丢弃半截，调用方按无半截处理（完整 GET 在执行方内降级全量回源；区间请求走旧版 206 透传）。
-var errResumePartialUnusable = errors.New("本地 blob 半截不可复用（来源不可信或校验失败）")
+var errResumePartialUnusable = errors.New("本地 blob 半截不可复用（来源不可信或抽样检测失败）")
 
-// partSampleWindow 内容级校验单次采样的字节数（前缀首/中/尾各采一段，常量内存）。
-const partSampleWindow = 4 << 10
+// PartProbeTestHook 仅测试注入的探测请求头钩子（生产恒为 nil，绝不给外部上游附加任何
+// 内部标记头）：测试可在 init 中返回识别头（如 X-Proxy-Cache-Part-Probe=1）让假上游
+// 区分探测与业务请求，同时不污染真实上游请求。
+var PartProbeTestHook func() map[string]string
 
-// partMetaMaxProbeRounds 内容校验最多尝试的候选数（避免候选很多时探测请求过多）。
-const partMetaMaxProbeRounds = 8
+// 半截前缀抽样检测参数（高风险毒前缀抽样检测，非内容级证明；总流量与请求数均有界）：
+//   - partSampleWindow 单个采样窗口字节数（4KB）；
+//   - partProbeMaxSamples 单候选最多采样点数/探测请求数（首/尾 + 至多 2 个随机内点，共 <=4 个、
+//     <=16KB；小前缀 <=8KB 单请求全量采样）；
+//   - partProbePhaseTimeout 单候选全部探测请求的合计时限（受候选 probe-timeout 进一步收紧），
+//     避免探测阶段把续传扫描总预算耗尽（预算公式 resumeScanBudgetFor 已计入该额度）。
+const (
+	partSampleWindow      = 4 << 10
+	partProbeMaxSamples   = 4
+	partProbePhaseTimeout = 5 * time.Second
+)
 
 // verifiedPartial 通过本地元数据完整性校验的半截前缀快照：size 为已校验字节数；
 // file 为校验时打开的稳定 inode 句柄（后续回放/追加/对账都用同一句柄，杜绝路径被
@@ -67,8 +77,11 @@ type byteRange struct {
 	end   int64
 }
 
-// prefixSampleRanges 返回前缀内容校验的确定性采样区间（常量内存、总字节 <= 12KB）：
-// 小前缀（<=8KB）直接全量采样一次；否则首/中/尾各 4KB（互不重叠）。
+// prefixSampleRanges 返回前缀高风险毒前缀抽样检测的采样区间（常量内存；最多
+// partProbeMaxSamples 个区间、每区间 <=partSampleWindow 字节、总字节 <=16KB）：
+// 小前缀（<=8KB）直接全量单点采样一次；否则首/尾各 4KB + 内点（按前缀长度最多 2 个，
+// 内点在各自均分槽位内随机偏移，覆盖更均匀且请求数/总字节有上界）。
+// 说明：这是抽样检测而非内容级证明，窗口外的损坏不会被保证发现。
 func prefixSampleRanges(size int64) []byteRange {
 	if size <= 0 {
 		return nil
@@ -77,19 +90,44 @@ func prefixSampleRanges(size int64) []byteRange {
 		return []byteRange{{start: 0, end: size - 1}}
 	}
 	ranges := []byteRange{{start: 0, end: partSampleWindow - 1}}
-	if size > 3*partSampleWindow {
-		mid := size / 2
-		start := mid - partSampleWindow/2
-		if start < partSampleWindow {
-			start = partSampleWindow
-		}
-		end := start + partSampleWindow - 1
-		if end < size-partSampleWindow {
-			ranges = append(ranges, byteRange{start: start, end: end})
-		}
-	}
+	ranges = append(ranges, interiorSampleRanges(size)...)
 	ranges = append(ranges, byteRange{start: size - partSampleWindow, end: size - 1})
 	return ranges
+}
+
+// interiorSampleRanges 返回首/尾窗口之间的内点采样区间（最多 partProbeMaxSamples-2 个）：
+// 内点空间均分为 slots 个槽位，每槽在可移动范围内随机偏移，保证区间不越过首/尾窗口且互不重叠。
+func interiorSampleRanges(size int64) []byteRange {
+	inner := size - 2*partSampleWindow
+	if inner < partSampleWindow {
+		return nil
+	}
+	slots := int(inner / partSampleWindow)
+	if slots > partProbeMaxSamples-2 {
+		slots = partProbeMaxSamples - 2
+	}
+	if slots <= 0 {
+		return nil
+	}
+	slotWidth := inner / int64(slots)
+	maxStart := size - 2*partSampleWindow
+	out := make([]byteRange, 0, slots)
+	for i := 0; i < slots; i++ {
+		start := partSampleWindow + int64(i)*slotWidth
+		if maxJitter := slotWidth - partSampleWindow; maxJitter > 0 {
+			var rb [8]byte
+			if _, rerr := rand.Read(rb[:]); rerr == nil {
+				start += int64(binary.LittleEndian.Uint64(rb[:]) % uint64(maxJitter+1))
+			} else {
+				start += maxJitter / 2
+			}
+		}
+		if start > maxStart {
+			start = maxStart
+		}
+		out = append(out, byteRange{start: start, end: start + partSampleWindow - 1})
+	}
+	return out
 }
 
 // prefixSample 一段待对账的前缀采样字节。
@@ -246,10 +284,10 @@ func prefixesAgree(disk *cache.Cache, key string, existingSize int64, src partia
 }
 
 // verifyPartialPart 校验半截文件本地元数据完整性与内容摘要（调用方须已确保同一 key
-// 无并发写者，如 flight 执行方内）：元数据缺失/版本/键/digest/长度/前缀 sha256 任一
-// 不符即丢弃半截并返回 invalid=true；文件尾超出元数据长度的未入账字节截断到已校验
-// 前缀。成功后返回持有 O_RDWR 稳定句柄的 verifiedPartial（后续回放/追加用同一 inode，
-// 不再按路径重新打开，消除校验与使用之间的 TOCTOU）；内容级可信度校验由调用方再用
+// 无并发写者，如 flight 执行方内）：元数据缺失/旧版本（v1 等）/键/digest/长度/前缀 sha256
+// 任一不符即丢弃半截并返回 invalid=true；文件尾超出元数据长度的未入账字节截断到已校验
+// 前缀。成功后返回持有 O_RDWR 稳定句柄的 verifiedPartial（后续回放/追加/对账用同一 inode，
+// 不再按路径重新打开，消除校验与使用之间的 TOCTOU）；高风险毒前缀抽样检测由调用方再用
 // 上游 Range 样本对账（见 probePrefixSamplesAgainstCandidate）。
 func (s *Server) verifyPartialPart(disk *cache.Cache, key, target string, labels dockerLogInfo, eff config.Options) (vp *verifiedPartial, invalid bool) {
 	mu := disk.PartLock(key)
@@ -333,37 +371,56 @@ func (s *Server) verifyPartialPart(disk *cache.Cache, key, target string, labels
 type prefixProbeVerdict int
 
 const (
-	// prefixProbeFailed 候选不可用于对账（网络失败/非 206/区间头不合规）：无内容结论。
+	// prefixProbeFailed 候选不可用于对账（网络失败/206 响应头或区间不合规/读取失败）：无内容结论。
 	prefixProbeFailed prefixProbeVerdict = iota
 	// prefixProbeMatch 候选返回的样本字节与本地前缀完全一致。
 	prefixProbeMatch
 	// prefixProbeMismatch 候选返回了合规 206 样本但字节与本地前缀不同（内容冲突）。
 	prefixProbeMismatch
+	// prefixProbeRangeRejected 候选对探测 Range 明确回非 206（200 全量 / 416 等）：明确不支持按
+	// 断点 Range 续传，扫描方应按 invalid 语义处理（不可用于续传，也不再保留半截反复探测）。
+	prefixProbeRangeRejected
 )
 
-// probePrefixSamplesAgainstCandidate 向单个候选发起少量小 Range 探测，对账本地半截
-// 前缀采样与上游返回字节（常量内存，流量 <= 12KB；绝不下整包）。只有每个采样都返回
-// 合规 206 + 对应 Content-Range 且字节一致才判 match；任一采样字节不同判 mismatch；
-// 其余（候选不支持 Range/超时/格式异常）判 failed。探测请求带内部标记头供测试假上游识别。
-func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http.Request, cand candidate, eff config.Options, samples []prefixSample, partSize int64) prefixProbeVerdict {
+// probePrefixSamplesAgainstCandidate 向单个候选发起少量小 Range 探测（最多
+// partProbeMaxSamples 个串行请求、每请求 <=partSampleWindow 字节、总流量 <=16KB；
+// 复用候选约定客户端连接与 token 缓存，绝不下整包），对账本地半截前缀采样与上游返回
+// 字节：这是**高风险毒前缀抽样检测**（采样窗口外无法保证发现，写缓存前 sha256 仍是最终
+// 把关）。只有每个采样都返回合规 206 + 对应 Content-Range 且字节一致才判 match；任一
+// 样本字节不同判 mismatch；候选对样本 Range 回非 206 判 rangeRejected；其余（网络失败/
+// 206 头不合规/读取失败）判 failed。每候选探测阶段受 partProbePhaseTimeout（及候选
+// probe-timeout 更小值）约束；返回实际发出的探测请求数（观测/断言用）。
+func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http.Request, cand candidate, eff config.Options, samples []prefixSample, partSize int64) (prefixProbeVerdict, int) {
+	phaseLimit := partProbePhaseTimeout
+	if cand.probeTimeout > 0 && cand.probeTimeout < phaseLimit {
+		phaseLimit = cand.probeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, phaseLimit)
+	defer cancel()
+	var testHeaders map[string]string
+	if PartProbeTestHook != nil {
+		testHeaders = PartProbeTestHook()
+	}
+	requests := 0
 	for _, sm := range samples {
 		if len(sm.data) == 0 {
 			continue
 		}
 		want := int64(len(sm.data))
 		rangeHeader := fmt.Sprintf("bytes=%d-%d", sm.off, sm.off+want-1)
-		up, uerr := s.startUpstream(ctx, r, cand, eff, rangeHeader, nil, nil,
-			map[string]string{PartProbeHeader: "1"})
+		requests++
+		up, uerr := s.startUpstream(probeCtx, r, cand, eff, rangeHeader, nil, nil, testHeaders)
 		if uerr != nil {
-			return prefixProbeFailed
+			return prefixProbeFailed, requests
+		}
+		if up.status != http.StatusPartialContent {
+			up.Close()
+			return prefixProbeRangeRejected, requests
 		}
 		ok := false
 		mismatch := false
 		func() {
 			defer up.Close()
-			if up.status != http.StatusPartialContent {
-				return
-			}
 			st, en, total, pok := parseContentRange(up.header.Get("Content-Range"))
 			// 容忍服务端把闭区间放宽返回（Content-Range 终点 >= 请求终点、起点严格一致，
 			// RFC 允许服务端返回更大区间但起点必须匹配）：只需前 want 字节与本地采样一致。
@@ -400,13 +457,13 @@ func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http
 			}
 		}()
 		if mismatch {
-			return prefixProbeMismatch
+			return prefixProbeMismatch, requests
 		}
 		if !ok {
-			return prefixProbeFailed
+			return prefixProbeFailed, requests
 		}
 	}
-	return prefixProbeMatch
+	return prefixProbeMatch, requests
 }
 
 // updatePartialPartMeta 续传失败/滚动更新时把已校验前缀 + 追加增量写回校验元数据

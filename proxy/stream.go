@@ -771,6 +771,8 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		Header:   res.header,
 		StoredAt: time.Now(),
 		Source:   source,
+		// 仅未发生多源合并/分片多源时才视为单一候选来源（供写缓存摘要不符时的熔断归因）
+		SourceExclusive: slowMerger == nil && !chunkDone,
 	}
 	// 响应体交给条目：小响应走内存，大响应保持落盘（BodyStream），回放与写缓存全程流式
 	accum.Install(entry)

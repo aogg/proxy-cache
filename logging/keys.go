@@ -132,6 +132,7 @@ var logKeyZh = map[string]string{
 
 	// blob 半截与续传
 	"part_bytes":      "半截字节",
+	"probe_requests":  "探测请求数",
 	"verified_bytes":  "已校验半截字节",
 	"truncated_bytes": "截断字节",
 	"isolated_gap":    "隔离时长",

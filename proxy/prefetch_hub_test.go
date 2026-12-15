@@ -132,7 +132,7 @@ func hubFlush(w http.ResponseWriter) {
 // serveBlob 处理 blob 请求（计数、闸门与分块写出，见类型注释）。
 func (u *hubUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	digest := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-	isProbe := r.Header.Get(PartProbeHeader) == "1"
+	isProbe := isPartProbeRequest(r)
 	if !isProbe {
 		u.rec.enter(digest)
 		defer u.rec.leave()

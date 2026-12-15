@@ -133,6 +133,9 @@ type Entry struct {
 	TTL time.Duration
 	// Source 获取该内容时使用的上游（direct 或 url-redirect 候选 URL），仅用于观测。
 	Source string
+	// SourceExclusive 响应体是否 100% 来自单一候选 Source（无本地半截前缀复用、无多源合并）。
+	// 仅用于写缓存失败时的内容归因/熔断判断，不持久化、不影响缓存条目格式。
+	SourceExclusive bool
 	// file Open 打开的文件句柄（流式条目专用，Close 释放；BodyStream 恒指向该文件）。
 	// 共享同一 Entry 的多个 goroutine 通过 ReadAt 并发读取是安全的（ReadAt 无共享偏移）。
 	file *os.File
@@ -446,6 +449,26 @@ func (c *Cache) RemovePart(key string) {
 	mu.Lock()
 	defer mu.Unlock()
 	c.RemovePartLocked(key)
+}
+
+// RemovePartIfSameFile 仅在当前路径仍指向 fh 同一 inode 时才删除半截文件与元数据：
+// 持 PartLock 内 os.Stat 路径 + fh.Stat 后 os.SameFile 核对，避免并发请求/预取已将
+// 路径替换为新的正确半截时按路径误删新文件。fh 为 nil、路径已不存在或已被替换均返回
+// false 且不删除任何文件。返回 true 表示已执行删除（part + meta 一并清理）。
+func (c *Cache) RemovePartIfSameFile(key string, fh *os.File) bool {
+	if fh == nil {
+		return false
+	}
+	mu := c.PartLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+	pst, perr := os.Stat(c.PartPath(key))
+	fst, ferr := fh.Stat()
+	if perr != nil || ferr != nil || !os.SameFile(pst, fst) {
+		return false
+	}
+	c.RemovePartLocked(key)
+	return true
 }
 
 // RemovePartLocked 与 RemovePart 同语义，但要求调用方已持有 PartLock(key)（避免

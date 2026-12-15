@@ -325,8 +325,8 @@ func (s *Server) startUpstream(parent context.Context, r *http.Request, cand can
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	// 内部附加请求头（例如半截前缀内容校验探测标记）：在透传白名单之后设置，避免被
-	// 白名单过滤；只影响本次上游请求，鉴权 token dance 复用克隆头同样保留。
+	// 可选附加请求头（仅测试通过 PartProbeTestHook 注入识别标记；生产恒无附加头，
+	// 绝不把内部探测标记暴露给外部上游——避免 WAF/镜像站按特征拒绝）。
 	for _, hs := range extraHeaders {
 		for k, v := range hs {
 			req.Header.Set(k, v)

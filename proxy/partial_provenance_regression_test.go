@@ -234,6 +234,8 @@ func TestBlobDigestMismatchDeletesPartForAllWritersAndBreaksSource(t *testing.T)
 			Body:     poison,
 			StoredAt: time.Now(),
 			Source:   fmt.Sprintf("https://bad%d.example/v2/x/blobs/%s?token=secret", i, digest),
+			// 单源完整内容（无本地半截/多源合并）才允许内容不符时熔断该候选
+			SourceExclusive: true,
 		}
 		if fx.s.finalizeFetchEntry(r, key, target, ent, eff, fx.disk, src) {
 			t.Fatalf("writer=%s 摘要不符不应写缓存", src)

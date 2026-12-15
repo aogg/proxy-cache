@@ -87,9 +87,9 @@ func candidateScanBudgetFor(target string, n int, eff config.Options) time.Durat
 	return blobCandidateScanBudget(n, eff)
 }
 
-// blobCandidateScanBudget docker blob 目标的扫描总预算（candidateScanBudgetFor 的 blob
-// 分支；续传扫描 scanResumeCandidate 只服务 blob，同样复用本函数）。
-func blobCandidateScanBudget(n int, eff config.Options) time.Duration {
+// maxCandidateProbeTimeout 估算候选级探测预算最大值（显式 0=不限制按 blob 缺省估算，
+// 避免预算被算成无穷大；候选列表为空按 blob 缺省）。供 blob 扫描预算与续传探测额度复用。
+func maxCandidateProbeTimeout(eff config.Options) time.Duration {
 	maxProbe := time.Duration(0)
 	for _, item := range eff.URLRedirect {
 		d := eff.CandidateProbeTimeoutFor(item, true)
@@ -105,6 +105,15 @@ func blobCandidateScanBudget(n int, eff config.Options) time.Duration {
 		// 防御：候选列表为空（理论上不会走到扫描）时按 blob 缺省估算
 		maxProbe = config.DefaultBlobURLRedirectProbeTimeout
 	}
+	return maxProbe
+}
+
+// blobCandidateScanBudget docker blob 目标的扫描总预算（candidateScanBudgetFor 的 blob
+// 分支；续传扫描 scanResumeCandidate 只服务 blob，同样复用本函数，并在
+// resumeScanBudgetFor 里叠加逐候选前缀抽样探测的额度——每候选最多 partProbeMaxSamples
+// 个串行探测请求，探测阶段另受 partProbePhaseTimeout 约束，避免慢多候选的探测把预算耗尽）。
+func blobCandidateScanBudget(n int, eff config.Options) time.Duration {
+	maxProbe := maxCandidateProbeTimeout(eff)
 	worstRound := time.Duration(max0(n-1))*eff.URLRedirectHedgeDelay + maxProbe + blobScanSlack
 	if worstRound < candidateScanBudgetBlob {
 		return candidateScanBudgetBlob

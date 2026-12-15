@@ -33,34 +33,38 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 		}
 	}
 	tests := []struct {
-		name   string
-		target string
-		n      int
-		eff    func() config.Options
-		want   time.Duration
+		name       string
+		target     string
+		n          int
+		eff        func() config.Options
+		want       time.Duration
+		wantResume time.Duration
 	}{
 		{
-			name:   "非blob目标固定20s",
-			target: manifestTarget,
-			n:      7,
-			eff:    baseEff,
-			want:   candidateScanBudget,
+			name:       "非blob目标固定20s",
+			target:     manifestTarget,
+			n:          7,
+			eff:        baseEff,
+			want:       candidateScanBudget,
+			wantResume: 97 * time.Second,
 		},
 		{
 			// 5 候选：单轮最坏 = 4×2s + 30s + 20s = 58s < 60s 下限 → 取 60s
-			name:   "blob5候选_按60s下限",
-			target: blobTarget,
-			n:      5,
-			eff:    baseEff,
-			want:   candidateScanBudgetBlob,
+			name:       "blob5候选_按60s下限",
+			target:     blobTarget,
+			n:          5,
+			eff:        baseEff,
+			want:       candidateScanBudgetBlob,
+			wantResume: 85 * time.Second,
 		},
 		{
 			// 10 候选：单轮最坏 = 9×2s + 30s + 20s = 68s > 60s → 动态放大到 68s
-			name:   "blob10候选_动态放大到68s",
-			target: blobTarget,
-			n:      10,
-			eff:    baseEff,
-			want:   68 * time.Second,
+			name:       "blob10候选_动态放大到68s",
+			target:     blobTarget,
+			n:          10,
+			eff:        baseEff,
+			want:       68 * time.Second,
+			wantResume: 118 * time.Second,
 		},
 		{
 			// 全局显式 0 = 不限制：估算按 blob 缺省 30s，否则预算无穷大（永不放弃）
@@ -73,7 +77,8 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 				o.URLRedirectProbeTimeoutExplicit = true
 				return o
 			},
-			want: candidateScanBudgetBlob,
+			want:       candidateScanBudgetBlob,
+			wantResume: 85 * time.Second,
 		},
 		{
 			// 候选级显式 90s：单轮最坏 = 4×2s + 90s + 20s = 118s
@@ -88,7 +93,8 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 				}}
 				return o
 			},
-			want: 118 * time.Second,
+			want:       118 * time.Second,
+			wantResume: 143 * time.Second,
 		},
 		{
 			// 候选列表为空（理论不会走到扫描）：maxProbe 按 blob 缺省 30s 估算
@@ -101,7 +107,8 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 				o.URLRedirect = nil
 				return o
 			},
-			want: candidateScanBudgetBlob,
+			want:       candidateScanBudgetBlob,
+			wantResume: 70 * time.Second,
 		},
 		{
 			// 非 blob 目标即便候选级探测预算很大，也维持 20s 快速失败节奏
@@ -116,7 +123,8 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 				}}
 				return o
 			},
-			want: candidateScanBudget,
+			want:       candidateScanBudget,
+			wantResume: 178 * time.Second,
 		},
 	}
 	for _, tt := range tests {
@@ -125,9 +133,9 @@ func TestCandidateScanBudgetFor(t *testing.T) {
 			if got := candidateScanBudgetFor(tt.target, tt.n, o); got != tt.want {
 				t.Errorf("candidateScanBudgetFor(%q, %d) = %s, want %s", tt.target, tt.n, got, tt.want)
 			}
-			// 续传扫描只服务 blob：预算恒等于 blobCandidateScanBudget（与本函数的 blob 分支同源）
-			if got, want := resumeScanBudgetFor(tt.n, o), blobCandidateScanBudget(tt.n, o); got != want {
-				t.Errorf("resumeScanBudgetFor(%d) = %s, want %s（应与 blob 扫描预算同源）", tt.n, got, want)
+			// 续传扫描只服务 blob：在 blob 扫描预算之上叠加逐候选前缀抽样探测额度
+			if got, want := resumeScanBudgetFor(tt.n, o), tt.wantResume; got != want {
+				t.Errorf("resumeScanBudgetFor(%d) = %s, want %s（blob 基础 %s + n×探测额度）", tt.n, got, want, blobCandidateScanBudget(tt.n, o))
 			}
 		})
 	}
