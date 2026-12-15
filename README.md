@@ -153,6 +153,13 @@ docker run -d --name proxy-cache \
 | `chunked-download-max-inflight` | int | `40` | **进程级在飞分片总数上限**（手工记录：最大并发分片数不能高于 40）：全部 lane + 竞速备源的总票数；`0` = 只记账不限制（回滚阶梯的一级）；负数报错。进程级全局配置（无规则级），env `PROXY_CACHE_CHUNK_MAX_INFLIGHT` 优先；拿不到票就少开一路，绝不阻塞合并游标 |
 | `chunked-download-shard-race` | bool | `false` | 首分片竞速（竞速策略A 最小版）：主源之外再起 1 个备源并行拉同一区间，两路各读到片内 5%（至少 64KB）先到者保留、另一路立即取消；备源胜出前还要过 guard 对账 |
 | `chunked-download-range-probe` | bool | `true` | Range 探测：不再只信 `Accept-Ranges`，胜者未声明时允许调度器用一条 Range 请求实测——返回 206+合法 Content-Range 才用该源，返回 200 则剔除该源/退回单流（实测 1panel 不声明但支持 Range） |
+| `chunked-download-work-stealing` | bool | `false` | **work-stealing 新调度模式总开关**（默认关闭 = 完全保持既有行为；开启后作为真分片下载的新调度器，复用既有源池/206 严格校验/跨源 guard/40 在飞账本/慢分片看门狗/断开即停/整文件 sha256+长度强校验等全部红线）：块队列 + worker 本地预取窗口 + 空闲 worker 从慢/忙 worker 窃取 + 后台校验线程池 + 尾部竞速 + 运行内稀疏块位图。实现：`proxy/chunkws.go` / `proxy/chunkverify.go` / `proxy/chunktailrace.go` |
+| `chunked-download-block-size` | bytes | `512KB` | work-stealing 块大小（参考 down 0.1.4 默认 512KB）；允许 `[64KB, 100MB]`，可调大适配生产 34MB/8 路链路；`0` = 默认。仅 `work-stealing=true` 生效 |
+| `chunked-download-verify-enabled` | bool | `true` | work-stealing 后台校验线程池开关（仅总开关开启时生效）；`false` = 不做后台块校验，最终仍由整文件 sha256+长度强校验兜底。块级哈希校验仅在注入可信 `BlockDigestProvider` 时执行，否则只做长度/偏移/结构/副本检查（**不伪造块级哈希校验**） |
+| `chunked-download-verify-threads` | int | `2` | 后台校验线程数，允许 `[1, 4]`（参考 down_verify 1~4 线程）；`0` = 默认 2 |
+| `chunked-download-verify-block-size` | bytes | `1MB` | 物理校验块大小（参考 down_verify 默认 1MiB），允许 `[64KB, 100MB]`；`0` = 默认。下载块按该大小切分校验单元（长度/偏移/自定义 VerifyFunc/可信摘要逐单元执行） |
+| `chunked-download-tail-race-enabled` | bool | `true` | 尾部竞速开关（仅 work-stealing 开启时生效）：末尾 `tail-race-blocks` 块由最多 3 个源并发拉取，每条副本走严格 Range 校验 + 跨源 guard + 块校验 + 账本计票；先通过校验者胜出，落败路立即取消且不写缓存，重复流量计入 netRecv/layer_net_redundant；落败副本若完成且摘要与胜者不一致判源坏 |
+| `chunked-download-tail-race-blocks` | int | `2` | 尾部竞速参与的末尾块数，允许 `[1, 8]`；`0` = 默认 2 |
 | `url-redirect-speed-aware` | bool | `true` | **候选速度感知开关**（实现见 `proxy/candidatespeed.go`）：开启后候选放行顺序改为「按实测下载速率从高到低」，慢源自动降级；评分输入只来自真实传输（commit 后主路径流式阶段的首窗口速率，读到 256KB 或满 1s 结算），**绝不为测速在探测阶段额外预读**（多读 256KB 会把首字节推后数秒，且对落选候选只能丢弃）。无评分候选按乐观探索与最高分同档轮换（保证能攒到样本、全部有评分后自动收敛为按速率排序）；显式 `false` = 完全恢复旧行为（纯 round-robin、不记录样本、不熔断、无速度日志），它也是乐观探索与熔断的唯一关闭开关。详见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」 |
 | `url-redirect-speed-ttl` | duration | `10m` | 候选速度评分有效期：样本超过该时长未更新即视为无评分（回到冷启动轮换顺序，不惩罚也不优待）；`<=0` = 关闭速度记忆 |
 | `url-redirect-speed-min-samples` | int | `3` | 参与评分排序所需的最小样本数：样本不足按「无评分」处理（保持 round-robin 冷启动顺序，避免一次抖动决定选源）；`0`/`1` = 单个真实样本即可参与评分 |
@@ -257,6 +264,13 @@ HTTP 管理命令（删除已缓存的 Docker 镜像，详见 [docs/命令.md](d
 | `chunked-download-slow-tier-max-lanes` | int | 覆盖该规则的慢层总在飞上限（`[0,8]`；`0` = 沿用默认 2）；未配置沿用全局 |
 | `chunked-download-shard-race` | bool | 覆盖该规则的首分片竞速开关；未配置沿用全局 |
 | `chunked-download-range-probe` | bool | 覆盖该规则的 Range 探测开关；未配置沿用全局 |
+| `chunked-download-work-stealing` | bool | 覆盖该规则的 work-stealing 新调度模式开关（默认关闭）；未配置沿用全局 |
+| `chunked-download-block-size` | bytes | 覆盖该规则的 work-stealing 块大小（`[64KB,100MB]`；`0` = 默认 512KB）；未配置沿用全局 |
+| `chunked-download-verify-enabled` | bool | 覆盖该规则的后台校验线程池开关；未配置沿用全局 |
+| `chunked-download-verify-threads` | int | 覆盖该规则的校验线程数（`[1,4]`；`0` = 默认 2）；未配置沿用全局 |
+| `chunked-download-verify-block-size` | bytes | 覆盖该规则的物理校验块大小（`[64KB,100MB]`；`0` = 默认 1MB）；未配置沿用全局 |
+| `chunked-download-tail-race-enabled` | bool | 覆盖该规则的尾部竞速开关；未配置沿用全局 |
+| `chunked-download-tail-race-blocks` | int | 覆盖该规则的尾部竞速块数（`[1,8]`；`0` = 默认 2）；未配置沿用全局 |
 | `url-redirect-speed-aware` | bool | 覆盖该规则的候选速度感知开关（`false` = 该规则纯 round-robin）；未配置沿用全局 |
 | `url-redirect-speed-ttl` | duration | 覆盖该规则的候选速度评分有效期；未配置沿用全局 |
 | `url-redirect-speed-min-samples` | int | 覆盖该规则的候选评分最小样本数；未配置沿用全局 |
@@ -670,6 +684,41 @@ commit 后的读循环里按 `slow-download-window`（默认 `10s`）滑动窗�
 - **头阻塞**：当前片的上游极慢时，游标停在该片、后面各片最多各存 1MB——这是有序输出的固有代价。收敛手段：更小的分片、多源分配、速度记忆选快源、首片竞速（可选）、以及「增益不足即不再加路」的自适应；
 - **多源放大请求数**：multi 模式会向上游开更多 Range 连接，外加**每源一次 64KB 的源池预探测**（一次性、短超时、只取 64KB），`per-source` 默认 1、源数被 `max-sources`（默认 3）与 50% 吞吐门槛收敛、`max-concurrency` 受「源数 × per-source」收窄，且源失败会被剔除；对镜像站限流敏感时可把 `sources` 保持 `winner` 或把 `per-source`/上限调低；
 - **一键关闭 / 回滚**：`chunked-download-enabled: false`（全局或规则级）即刻恢复旧行为；`sources: winner` 可单独关掉多源分片（回到同一 URL 内分片，并发上限自动钳到 8）；非法区间值（并发 `[2,40]`、分片大小 `[3MB,100MB]`、per-source `[1,4]`、`max-sources [1,8]`）会在启动时直接报错。
+
+### work-stealing 新调度模式（`chunked-download-work-stealing`，默认关闭）
+
+> 配置键：`chunked-download-work-stealing` / `chunked-download-block-size` /
+> `chunked-download-verify-enabled` / `chunked-download-verify-threads` /
+> `chunked-download-verify-block-size` / `chunked-download-tail-race-enabled` /
+> `chunked-download-tail-race-blocks`（全局与 `domain-rules` 规则级都可配、规则覆盖全局）。
+> 参考 Rust 库 `down` 0.1.4（512KB 分片、多源 Range、ChunkLi 队列）与 `down` 0.2.x +
+> `down_verify`（物理块校验线程池、work-stealing 任务窃取、尾部竞速、稀疏位图）提炼落地。
+> **默认关闭**：`false` 时完全走既有分片调度，行为与旧版一致。
+
+**如何开启**（全局或某条规则内）：
+
+```yaml
+chunked-download-work-stealing: true
+# 可选调参（以下为默认值；写 0 也回落到默认）
+chunked-download-block-size: 512KB
+chunked-download-verify-enabled: true
+chunked-download-verify-threads: 2
+chunked-download-verify-block-size: 1MB
+chunked-download-tail-race-enabled: true
+chunked-download-tail-race-blocks: 2
+```
+
+**算法要点与落地边界**：
+
+- **分块**：按 `chunked-download-block-size`（默认 512KB，范围 `[64KB, 100MB]`）把剩余区间切成首尾相接、互不重叠、正好铺满的块任务；不再套用旧分片的 3MB 下限，调大块大小可适配生产 34MB/8 路链路；
+- **work-stealing 队列**：每 worker 本地预取窗口（2 块）只保存未领取任务引用、**不分配缓冲**；worker 领取时先本地、再从「慢/忙」victim 的本地队列窃取（优先慢 worker、本地队列更长/更久无进展、取 victim 中起始偏移最小的块以避免有序输出头阻塞）、最后全局队列；所有队列操作在同一把锁下原子移出，**绝不重复领取**；worker 退出时本地未领取块交还全局队列；合并游标仍按绝对偏移严格有序输出，未领取块内存有界，客户端断开/终止立即取消；
+- **后台校验线程池**：默认 1~4 线程（默认 2），下载完成的块异步校验（按 `verify-block-size` 切分校验单元）；**校验通过才允许按序交付**；校验失败标记坏源（`reason=verify_failed`）、清空该块缓冲/已收偏移并**只把该块整块重排队**给备用源重下（绝不重下整文件）；
+  - **诚实边界（重要）**：`down_verify` 需要可信的「每块期望哈希表」；proxy-cache 通常只有 docker blob 的**整文件 sha256**，没有每块哈希。本实现**绝不伪造块级哈希校验**：提供可插拔 `VerifyFunc`（Server.SetChunkVerifyFunc）与 `BlockDigestProvider`（Server.SetChunkDigestProvider，按偏移+长度返回可信 sha256）接口——有可信块摘要时做块级哈希校验，否则校验池只做**长度/偏移/结构/副本一致性检查**（校验通过的整块 sha256 记录用于竞速副本一致性对账），最终仍以现有**整文件 sha256 + 长度强校验**（写缓存前）兜底；
+- **尾部竞速**：末尾 `tail-race-blocks` 块由最多 3 个源并发拉取同一块；每条副本走严格 `validateChunkRange`（206 + Content-Range 起点/终点/总长完全一致）、HTML 判据、非胜者源跨源 64KB guard 对账、块校验与进程级 40 在飞账本计票；先通过校验者胜出，**落败路立即 cancel/关闭连接且不写缓存**，重复流量计入 `netRecv`/`layer_net_redundant`；落败副本若也完成且摘要与胜者不一致判该源坏（副本一致性红线）；全部副本失败则尾块重新排队（最多 2 次后回落普通拉取）；
+- **稀疏续传（运行内）**：按块位图记录已校验通过的块，允许乱序完成、按块失败清除/重下；**与现有 `.part`/`PartMeta` 不兼容**（现有格式是前缀续传 + 来源/长度/摘要来源校验，强写块位图会毒化现有续传与缓存），因此本期**只在运行内维护稀疏块状态，不持久化块位图/块摘要到 `.part`**；中断后仍按既有 `.part` 前缀续传语义从已存前缀继续；
+- **复用红线**：候选/源池、并发预探测与按吞吐收敛/慢源分层、206 + Content-Range 严格校验、跨源 guard、进程级 40 在飞账本、慢分片看门狗、客户端断开即停、半截续传、写缓存前 sha256+长度强校验全部走既有路径，无绕过校验的路径；
+- **故障切换**：建连/读失败/超时/206 非法/HTML/guard 不一致按既有源能力与数据通路分类封禁/退避；校验失败新增 `verify_failed`（立即封禁 + 计窗口失败，只重下该块）；块重排后从 `received` 续拉（校验失败/尾部竞速失败整块从起点重下）；
+- **日志**：开始日志带 `work_stealing` / `block_size` / `verify_threads` / `verify_block_size` / `tail_race` / `tail_race_blocks`；完成日志带 `sparse_blocks` / `sparse_done` / `verify_failed` / `tail_races` / `ws_steals`；另有「work-stealing 后台校验通过/块校验失败」「尾部竞速开始/胜出/全部源失败」「work-stealing 空闲 worker 窃取未领取块」等日志。
 
 ## 单飞（singleflight）与等待上限
 

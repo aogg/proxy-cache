@@ -288,6 +288,25 @@ var logKeyZh = map[string]string{
 	"attempt_elapsed": "本次尝试时长",
 	"attempt_bytes":   "本次尝试字节",
 	"slow_hits":       "判慢次数",
+	// work-stealing 新调度模式（chunkws.go / chunkverify.go / chunktailrace.go）
+	"work_stealing":     "工作窃取开关",
+	"block":             "块序号",
+	"block_start":       "块起点",
+	"block_end":         "块终点",
+	"block_size":        "块大小",
+	"worker":            "工作协程",
+	"verify_threads":    "校验线程数",
+	"verify_block_size": "校验块大小",
+	"verify_failed":     "校验失败次数",
+	"sparse_blocks":     "稀疏块数",
+	"sparse_done":       "稀疏已完成块数",
+	"tail_race":         "尾部竞速开关",
+	"tail_race_blocks":  "尾部竞速块数",
+	"tail_race_sources": "尾部竞速源数",
+	"tail_races":        "尾部竞速次数",
+	"ws_steals":         "工作窃取次数",
+	"first_ban":         "是否首次封禁",
+	"expected":          "期望值",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。

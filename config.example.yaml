@@ -481,6 +481,49 @@ fallback-direct: true
 #     proc_net_recv/proc_net_eff/proc_net_redundant 是进程级口径（含其它并发下载）。
 # 关闭方式：全局 chunked-download-enabled: false，或在需要的规则内写同名键 false
 #（只关个别规则）。关闭后全部路径恢复「单流 / 既有慢速升级与多源补充」旧行为。
+#
+# work-stealing 新调度模式（chunked-download-work-stealing，全局与规则级都可配，默认关闭）：
+#   参考 Rust 库 down 0.1.4 / down 0.2.x 与 down_verify 提炼落地，开启后作为真分片下载的
+#   新调度模式（复用既有源池/206+Content-Range 严格校验/跨源 64KB guard/进程级 40 在飞
+#   账本/慢分片看门狗/客户端断开即停/整文件 sha256+长度强校验等红线，绝不绕过校验）：
+#   * 块大小可配（chunked-download-block-size，默认 512KB，允许 [64KB,100MB]，可调大适配
+#     生产 34MB/8 路链路）；切成首尾相接、铺满剩余区间的块任务；
+#   * 每 worker 本地预取窗口（2 块，不分配缓冲）+ 空闲 worker 从慢/忙 worker 窃取未领取块；
+#     所有队列操作同锁原子移出，绝不重复领取；未领取块不分配缓冲（有界内存）；
+#     worker 退出时本地未领取块交还全局队列；合并游标仍按绝对偏移严格有序输出；
+#   * 后台校验线程池（chunked-download-verify-enabled 默认 true、-verify-threads 默认 2
+#     范围 [1,4]、-verify-block-size 默认 1MB 范围 [64KB,100MB]）：下载完成的块异步校验，
+#     校验通过才允许按序交付；校验失败标记坏源（reason=verify_failed）并只把该块整块
+#     重排队给备用源重下（不重下整文件）；
+#     诚实边界：down_verify 需要可信的每块期望哈希表，而 proxy-cache 通常只有 docker blob
+#     的整文件 sha256，没有每块哈希——绝不伪造块级哈希校验。块级校验通过可插拔接口
+#     VerifyFunc / BlockDigestProvider 实现：有可信块摘要（如稀疏续传元数据/调用方注入）
+#     时做块级哈希校验，否则校验池只做长度/偏移/结构/副本一致性检查（校验单元按
+#     verify-block-size 切分），最终仍以写缓存前整文件 sha256+长度强校验兜底；
+#   * 尾部竞速（chunked-download-tail-race-enabled 默认 true（仅总开关开启时生效）、
+#     -tail-race-blocks 默认 2 范围 [1,8]）：末尾 N 块由多源并发拉取（最多 3 源），每条
+#     副本走严格 Range 校验+跨源 guard+块校验+进程级账本计票；先通过校验者胜出，落败路
+#     立即取消且不写缓存，重复流量计入 netRecv/layer_net_redundant；落败副本若完成且摘要
+#     与胜者不一致判源坏；
+#   * 稀疏续传（运行内）：按块位图记录已校验通过块（允许乱序完成、按块失败清除/重下）；
+#     与现有 .part/PartMeta（前缀续传 + 源/长度/摘要来源校验）格式不兼容，为避免毒化现有
+#     续传与缓存，本期**只做运行内稀疏块状态，不持久化块位图到 .part**；中断后仍按既有
+#     .part 前缀续传语义从已存前缀继续（边界见 README）；
+#   * 源元数据探测/吞吐选源/慢源剔除/故障切换/回退胜者单流全部复用既有 chunkprobe.go /
+#     chunksource.go / chunkslow.go / chunkfetch.go 路径（校验失败新增 verify_failed 分类）。
+# 观测：开始日志带 work_stealing/block_size/verify_threads/verify_block_size/tail_race/
+#   tail_race_blocks；完成日志带 sparse_blocks/sparse_done/verify_failed/tail_races/
+#   ws_steals；块校验失败/尾部竞速/窃取有独立 Info/Warn/Debug 日志。
+# 注意：chunked-download-verify-enabled / tail-race-enabled 在直接构造 Options 的代码里需
+#   显式赋值（配置文件 ResolveOptions 会补默认 true）；总开关默认 false，关闭时行为与旧版
+#   完全一致。
+#chunked-download-work-stealing: false
+#chunked-download-block-size: 512KB
+#chunked-download-verify-enabled: true
+#chunked-download-verify-threads: 2
+#chunked-download-verify-block-size: 1MB
+#chunked-download-tail-race-enabled: true
+#chunked-download-tail-race-blocks: 2
 #chunked-download-enabled: true
 #chunked-download-concurrency: 4
 #chunked-download-max-concurrency: 16
@@ -756,6 +799,13 @@ domain-rules:
     # chunked-download-slow-tier-max-lanes: 2  # 该规则慢层总在飞上限（[0,8]；0 = 沿用默认 2）
     # chunked-download-shard-race: true       # 该规则是否启用首片竞速
     # chunked-download-range-probe: true      # 该规则是否启用 Range 探测
+    # chunked-download-work-stealing: false   # 该规则是否启用 work-stealing 新调度（未配置沿用全局；默认 false）
+    # chunked-download-block-size: 512KB      # 该规则 work-stealing 块大小（[64KB,100MB]；0 = 默认 512KB）
+    # chunked-download-verify-enabled: true   # 该规则后台校验线程池开关（仅 work-stealing 生效）
+    # chunked-download-verify-threads: 2      # 该规则校验线程数（[1,4]；0 = 默认 2）
+    # chunked-download-verify-block-size: 1MB # 该规则物理校验块大小（[64KB,100MB]；0 = 默认 1MB）
+    # chunked-download-tail-race-enabled: true # 该规则尾部竞速开关（仅 work-stealing 生效）
+    # chunked-download-tail-race-blocks: 2    # 该规则尾部竞速块数（[1,8]；0 = 默认 2）
     # url-redirect:                          # 该规则专用候选列表（设为 [] 表示该规则直连回源）
     #   - template: https://gh-proxy.com/$1
     #   - template: $1                        # 原始 URL 也参与候选（$1 = 原始目标 URL，配合候选级 http-proxy 可走代理回源）

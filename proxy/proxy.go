@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.1.0"
+var Version = "1.2.0"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{
@@ -148,6 +148,12 @@ type Server struct {
 	// 同样收敛为 Server 字段而非包级可变全局，避免测试间竞态/污染；读写须经
 	// partRenameHook / SetPartRenameForTest（持 partHookMu）。
 	partRename func(oldpath, newpath string) error
+	// chunkVerifyMu 保护 work-stealing 块级校验钩子（可插拔 VerifyFunc / 可信块摘要）。
+	chunkVerifyMu sync.RWMutex
+	// chunkVerifyFunc 可插拔块校验函数（nil = 仅做长度/偏移/结构/副本检查）。
+	chunkVerifyFunc VerifyFunc
+	// chunkDigestProvider 可选可信块摘要提供者（nil = 无每块可信摘要，不伪造块级哈希）。
+	chunkDigestProvider BlockDigestProvider
 }
 
 // SetPartProbeHeadersForTest 仅测试用：为本 Server 注入半截前缀抽样探测的附加请求头

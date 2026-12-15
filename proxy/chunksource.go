@@ -59,6 +59,9 @@ const (
 	// chunkSlowSourceLimit 次）：该源已派出的分片一律从 received 续拉给其它源。它不计自适应
 	// 窗口失败（慢 ≠ 网络退化），也绝不触发并发回退。
 	chunkSourceReasonSlowSource = "slow_source"
+	// chunkSourceReasonVerifyFailed work-stealing 后台校验（或尾部竞速副本校验）失败：
+	// 该源数据块未通过校验，立即判坏源；仅把该块整块重新排队给备用源（绝不重下整文件）。
+	chunkSourceReasonVerifyFailed = "verify_failed"
 )
 
 // chunkSourceFailure 一次源失败对「源池」与「自适应窗口」的影响分类。
@@ -95,6 +98,9 @@ var (
 	chunkFailureContent = chunkSourceFailure{reason: chunkSourceReasonGuardMismatch, immediate: true, window: true}
 	// chunkFailureRead 已开始收数后的读中途失败 / 超时 / 提前 EOF：软失败 + 计窗口。
 	chunkFailureRead = chunkSourceFailure{reason: chunkSourceReasonReadFailure, window: true}
+	// chunkFailureVerify 块校验失败（VerifyFunc/可信块摘要/副本一致性）：立即剔除该源 +
+	// 计窗口失败（数据面确已损坏，只重下该块，不重下整文件）。
+	chunkFailureVerify = chunkSourceFailure{reason: chunkSourceReasonVerifyFailed, immediate: true, window: true}
 )
 
 // chunkSourceTier 源的层级（P0-4 快/慢源分层）：
@@ -687,6 +693,11 @@ func (run *chunkDownloadRun) requeueTask(task *chunkTask) {
 func (run *chunkDownloadRun) requeueTaskLocked(task *chunkTask) {
 	if run.aborted || task == nil || task.abandoned || task.state == chunkTaskDone {
 		return
+	}
+	// work-stealing：若该块正躺在某个 worker 的本地预取窗口里（尚未领取），先从本地队列
+	// 移除，避免「本地 + 全局」两份条目造成重复领取（锁序 run.mu -> ws.mu）。
+	if run.ws != nil {
+		run.ws.removeLocal(task)
 	}
 	// 已经在该队列里就不重复入队（源剔除与重试路径可能重复调用）
 	for _, t := range run.requeued {

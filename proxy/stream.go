@@ -279,6 +279,9 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				"first_shard", eff.ChunkedDownloadFirstShardSize,
 				"race", eff.ChunkedDownloadShardRace,
 				"range_probe", chunkGate.rangeProbe,
+				"work_stealing", eff.ChunkedDownloadWorkStealing,
+				"block_size", eff.ChunkedDownloadBlockSize,
+				"tail_race", eff.ChunkedDownloadTailRaceEnabled,
 				"min_size", eff.ChunkedDownloadMinSize,
 				"candidates", len(candidates))...)
 	} else if chunkGate.reason != chunkReasonDisabled {
@@ -543,6 +546,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 					"race", run.shardRace,
 					"range_probe", run.rangeProbe,
 					"adaptive", eff.ChunkedDownloadAdaptive,
+					"work_stealing", run.wsMode,
+					"block_size", run.wsBlockSize,
+					"verify_threads", run.verifyThreads,
+					"verify_block_size", run.verifyBlockSize,
+					"tail_race", run.tailRace,
+					"tail_race_blocks", run.tailRaceBlocks,
 					"bytes", total)...)
 			chunkRunRef = run
 			cerr := run.merge(writeOut, func() bool { return clientErr != nil },

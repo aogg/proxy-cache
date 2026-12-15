@@ -93,6 +93,9 @@ const (
 	chunkTaskDone
 	// chunkTaskFailed 该片无法交付（重试耗尽 / 被终止 / 已作废），游标走到这里即失败。
 	chunkTaskFailed
+	// chunkTaskVerifying work-stealing 模式：该块已读完，正在后台校验线程池校验
+	// （校验通过才解锁按序交付；校验失败整块重下）。
+	chunkTaskVerifying
 )
 
 // chunkTask 一片分片：闭区间 [start,end]，与相邻片首尾相接、互不重叠。
@@ -140,6 +143,22 @@ type chunkTask struct {
 	// owned 当前有 lane 持有/正在拉取该片（run.mu 保护）：合并游标需要该片时据此判断
 	// 「是有人在拉」还是「必须补一路/让后片 lane 让路」。领取置 true，重新排队置 false。
 	owned bool
+	// verifying / verified work-stealing 后台校验状态（run.mu 保护）：只有 verified=true
+	// 的块才允许被合并游标按序交付；校验失败清空缓冲并整块重下。
+	verifying bool
+	verified  bool
+	// verifySrc 提交后台校验的源（校验失败时据此标记坏源；run.mu 保护）。
+	verifySrc *chunkSource
+	// wsWorker 领取/处理该块的 work-stealing worker id（0 = 未启用/未知）。
+	wsWorker int
+	// tailRacing 该块正在尾部竞速（避免重复进入竞速流程）；tailRaceTries 竞速全失败次数
+	// （达到上限后回落普通 lane 拉取，避免尾块在坏源上无限竞速）。
+	tailRacing    bool
+	tailRaceTries int
+	// fallbackStream 该任务已进入「回退胜者单流」语义（终点延到 planEnd 或追加的单流尾片）：
+	// work-stealing 后台校验不拦它（否则整段剩余内容都要攒齐才能校验，破坏有界内存），
+	// 仍按既有单流读一块交付一块语义，最终整文件 sha256+长度强校验兜底。
+	fallbackStream bool
 }
 
 // length 该片的字节数（闭区间）。
@@ -305,6 +324,35 @@ type chunkDownloadRun struct {
 	// clientGone 客户端断开判定（merge 启动时设置，只有合并循环 goroutine 读它）：
 	// 让 takeBlock 在「等待上游数据」期间也能及时停止，而不是等数据到了才发现要写失败。
 	clientGone func() bool
+
+	// ---- work-stealing 新调度模式（默认关闭；chunked-download-work-stealing=true） ----
+	// wsMode 是否启用 work-stealing 调度（默认 false = 完全走既有调度）。
+	wsMode bool
+	// ws work-stealing 队列（本地窗口 + 窃取）；nil = 未启用。
+	ws *wsScheduler
+	// wsBlockSize 本次 work-stealing 块大小（默认 512KB）。
+	wsBlockSize int64
+	// wsWindow 每 worker 本地预取窗口。
+	wsWindow int
+	// wsSparse 运行内稀疏块状态（已校验通过的块位图/摘要；不持久化到 .part）。
+	wsSparse *wsSparseState
+	// wsVerify 是否启用后台校验线程池；verifyThreads 线程数（1~4）；verifyBlockSize 物理校验块大小。
+	wsVerify        bool
+	verifyThreads   int
+	verifyBlockSize int64
+	// verifier 运行期校验配置快照（不可变，worker 并发只读）。
+	verifier wsVerifier
+	// verifyPool 后台校验线程池（merge 启动/退出）。
+	verifyPool    *wsVerifyPool
+	verifyStopped bool
+	// wsVerifyFailed 后台校验失败次数（观测）。
+	wsVerifyFailed int
+	// tailRace 尾部竞速开关；tailRaceBlocks 参与的末尾块数；tailRaceCancels 客户端断开/终止
+	// 时取消竞速上下文；wsTailRaces 竞速次数（观测）。
+	tailRace        bool
+	tailRaceBlocks  int
+	tailRaceCancels map[*chunkTask]func()
+	wsTailRaces     int
 }
 
 // newChunkDownloadRun 创建一次分片下载运行态：
@@ -395,7 +443,27 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 			adaptiveOn = false
 		}
 	}
-	ranges := planChunkTasks(planStart, planEnd, firstSize, regularSize)
+	wsMode := eff.ChunkedDownloadWorkStealing
+	wsBlockSize := eff.ChunkedDownloadBlockSize
+	if wsBlockSize <= 0 {
+		wsBlockSize = config.DefaultChunkedDownloadBlockSize
+	}
+	if wsBlockSize < config.ChunkedDownloadBlockSizeMin {
+		wsBlockSize = config.ChunkedDownloadBlockSizeMin
+	}
+	if wsBlockSize > config.ChunkedDownloadBlockSizeMax {
+		wsBlockSize = config.ChunkedDownloadBlockSizeMax
+	}
+	var ranges []chunkRange
+	if wsMode {
+		// work-stealing 新调度模式：按 block-size 均匀切块（默认 512KB；可调大适配生产
+		// 34MB/8 路链路），不再受旧分片 [3MB,100MB] 下限约束；区间完整性红线不变。
+		ranges = planWorkStealingBlocks(planStart, planEnd, wsBlockSize)
+		firstSize = wsBlockSize
+		regularSize = wsBlockSize
+	} else {
+		ranges = planChunkTasks(planStart, planEnd, firstSize, regularSize)
+	}
 	tasks := make([]*chunkTask, 0, len(ranges))
 	for i, rg := range ranges {
 		tasks = append(tasks, &chunkTask{index: i, start: rg.start, end: rg.end, state: chunkTaskPending})
@@ -426,6 +494,55 @@ func newChunkDownloadRun(s *Server, r *http.Request, cand candidate, candidates 
 	run.cond = sync.NewCond(&run.mu)
 	if len(tasks) > 0 && winner != nil {
 		run.winnerTask = tasks[0]
+	}
+	if wsMode {
+		run.wsMode = true
+		run.wsBlockSize = wsBlockSize
+		run.wsWindow = chunkWSPrefetchWindow
+		run.ws = newWSScheduler(run.wsWindow)
+		run.wsSparse = newWSSparseState(len(tasks))
+		run.wsVerify = eff.ChunkedDownloadVerifyEnabled
+		verifyThreads := eff.ChunkedDownloadVerifyThreads
+		if verifyThreads <= 0 {
+			verifyThreads = config.DefaultChunkedDownloadVerifyThreads
+		}
+		if verifyThreads < config.ChunkedDownloadVerifyThreadsMin {
+			verifyThreads = config.ChunkedDownloadVerifyThreadsMin
+		}
+		if verifyThreads > config.ChunkedDownloadVerifyThreadsMax {
+			verifyThreads = config.ChunkedDownloadVerifyThreadsMax
+		}
+		verifyBlockSize := eff.ChunkedDownloadVerifyBlockSize
+		if verifyBlockSize <= 0 {
+			verifyBlockSize = config.DefaultChunkedDownloadVerifyBlockSize
+		}
+		if verifyBlockSize < config.ChunkedDownloadVerifyBlockSizeMin {
+			verifyBlockSize = config.ChunkedDownloadVerifyBlockSizeMin
+		}
+		if verifyBlockSize > config.ChunkedDownloadVerifyBlockSizeMax {
+			verifyBlockSize = config.ChunkedDownloadVerifyBlockSizeMax
+		}
+		run.verifyThreads = verifyThreads
+		run.verifyBlockSize = verifyBlockSize
+		verifyFn, digestProvider := s.chunkVerifySnapshot()
+		run.verifier = wsVerifier{
+			fn:            verifyFn,
+			digests:       digestProvider,
+			unitSize:      verifyBlockSize,
+			verifyEnabled: run.wsVerify,
+		}
+		run.tailRace = eff.ChunkedDownloadTailRaceEnabled
+		tailBlocks := eff.ChunkedDownloadTailRaceBlocks
+		if tailBlocks <= 0 {
+			tailBlocks = config.DefaultChunkedDownloadTailRaceBlocks
+		}
+		if tailBlocks < config.ChunkedDownloadTailRaceBlocksMin {
+			tailBlocks = config.ChunkedDownloadTailRaceBlocksMin
+		}
+		if tailBlocks > config.ChunkedDownloadTailRaceBlocksMax {
+			tailBlocks = config.ChunkedDownloadTailRaceBlocksMax
+		}
+		run.tailRaceBlocks = tailBlocks
 	}
 	if adaptiveOn {
 		run.adaptive = newChunkAdaptive(laneCount, maxLanes, chunkAdaptiveWindow)
@@ -611,6 +728,18 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 			return nil, fmt.Errorf("分片计划未覆盖偏移 %d（内部错误：分片区间应铺满 [%d,%d]）",
 				run.next, run.planStart, run.planEnd)
 		}
+		if task.state == chunkTaskFailed {
+			return nil, fmt.Errorf("分片 [%d-%d] 无法交付（游标 %d）: %v", task.start, task.end, run.next, task.err)
+		}
+		// work-stealing 后台校验闸门：块必须整块校验通过（verified=true）才允许按序交付，
+		// 校验失败的块已清空缓冲并重排队——这里绝不让未校验/校验中的字节流出去。
+		if run.wsMode && run.wsVerify && !task.verified && !task.fallbackStream {
+			if task.state == chunkTaskPending {
+				run.ensureLanesLocked()
+			}
+			run.cond.Wait()
+			continue
+		}
 		if task.bufBytes > 0 {
 			head := task.buf[0]
 			task.buf = task.buf[1:]
@@ -629,6 +758,8 @@ func (run *chunkDownloadRun) takeBlock() ([]byte, error) {
 		case chunkTaskPending:
 			// 尚未分配给 lane：立即补一路（绝不让计划里的字节没人拉）
 			run.ensureLanesLocked()
+		case chunkTaskVerifying:
+			// 后台校验中：等待校验结果广播（通过后解锁交付 / 失败后重排队）
 		}
 		run.cond.Wait()
 	}
@@ -710,6 +841,10 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 	if run.aborted || run.completedLocked() {
 		return
 	}
+	if run.wsMode {
+		run.ensureLanesWSLocked()
+		return
+	}
 	// 只有 merge 主循环启动后（clientGone 已设置）才 spawn lane：没有消费者时开 lane 只会
 	// 空转甚至泄漏 goroutine（单元测试直接构造 run 而不跑 merge，也必须保持零网络行为）。
 	if run.clientGone == nil {
@@ -782,9 +917,9 @@ func (run *chunkDownloadRun) ensureLanesLocked() {
 				chunkQuota.releaseQuota(quotaKindA)
 			}
 			defer release()
-			run.lane(task, src, useWinner)
+			run.lane(task, src, useWinner, 0)
 			release()
-			run.laneExit(src)
+			run.laneExit(src, 0)
 		}(task, src, useWinner)
 	}
 }
@@ -883,6 +1018,9 @@ func (run *chunkDownloadRun) logSlowRejectLocked(task *chunkTask, reason string)
 
 // hasTaskLocked 是否还有可领取的任务（重新排队的优先；已作废的片不再算任务）。
 func (run *chunkDownloadRun) hasTaskLocked() bool {
+	if run.ws != nil && run.ws.pendingLocalCount() > 0 {
+		return true
+	}
 	for _, t := range run.requeued {
 		if !t.abandoned && t.state != chunkTaskDone {
 			return true
@@ -961,7 +1099,15 @@ func (run *chunkDownloadRun) cursorNeedsLaneLocked() bool {
 		return false
 	}
 	t := run.taskAtLocked(run.next)
-	return t != nil && !t.abandoned && !t.owned && t.state == chunkTaskPending
+	if t == nil || t.abandoned {
+		return false
+	}
+	// work-stealing：块在某个 worker 本地队列里（尚未领取但已被预取）也视为有人负责，
+	// 空闲 worker 会按窃取策略把它取走——不把它当成「没人拉」反复让路/补路。
+	if run.ws != nil && run.ws.queued(t) {
+		return false
+	}
+	return !t.owned && t.state == chunkTaskPending
 }
 
 // shouldYieldForCursor 本 lane 是否该让路：游标所在的片没人拉，而本 lane 拉的是更靠后的片。
@@ -978,11 +1124,14 @@ func (run *chunkDownloadRun) shouldYieldForCursor(task *chunkTask) bool {
 }
 
 // laneExit lane 收尾：活跃数减一后按需补路（别的 lane 可能已经退出，尾片需要有人拉）。
-func (run *chunkDownloadRun) laneExit(src *chunkSource) {
+func (run *chunkDownloadRun) laneExit(src *chunkSource, workerID int) {
 	run.mu.Lock()
 	run.active--
 	if src != nil && src.active > 0 {
 		src.active--
+	}
+	if run.wsMode && workerID > 0 {
+		run.wsWorkerExitLocked(workerID)
 	}
 	run.ensureLanesLocked()
 	run.mu.Unlock()
@@ -1006,6 +1155,14 @@ func (run *chunkDownloadRun) liveLanes() int {
 func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, progress func(now time.Time, live int)) error {
 	// 客户端断开判定：合并循环（含 takeBlock 的等待）与写失败判定共用同一个来源
 	run.clientGone = clientGone
+	// work-stealing 后台校验线程池（默认 1~4 线程，默认 2）：校验通过才解锁交付，
+	// 校验失败标记坏源并只重下该块；退出时统一停止等待，不泄漏 goroutine。
+	// 必须在源池预探测之前启动：预探测 goroutine 可能在探测结束/失败时调用 ensureLanes，
+	// 若校验池尚未就绪会与提交路径产生竞态。
+	if run.wsMode && run.wsVerify {
+		run.startWSVerifyPool()
+		defer run.stopWSVerifyPool()
+	}
 	// 源池预探测（chunkprobe.go）：commit 之后异步并行跑一次「每源 64KB Range」，探测
 	// 失败的源直接剔除不进源池——自适应窗口看到的从一开始就是干净的好源集合。它绝不
 	// 阻塞首片出数（0 号片仍接管胜者既有连接），退出时等 goroutine 收手（内部先 cancel）。
@@ -1198,6 +1355,13 @@ func (run *chunkDownloadRun) logCompletion() {
 	layerRecv, layerEff := run.netRecvTotal, run.netEffTotal
 	lanes := run.desired
 	tasks := len(run.tasks)
+	sparseDone := run.wsSparse.doneCount()
+	wsSteals := 0
+	if run.ws != nil {
+		_, wsSteals, _ = run.ws.stats()
+	}
+	verifyFailed := run.wsVerifyFailed
+	tailRaces := run.wsTailRaces
 	run.mu.Unlock()
 	q := chunkQuota.snapshot()
 	netRecv, netEff := ChunkNetStats()
@@ -1216,6 +1380,11 @@ func (run *chunkDownloadRun) logCompletion() {
 			"preemptions", q.preemptions,
 			"proc_net_recv", netRecv, "proc_net_eff", netEff,
 			"proc_net_redundant", netRedundantClamped(netRecv, netEff),
+			"work_stealing", run.wsMode, "block_size", run.wsBlockSize,
+			"verify_threads", run.verifyThreads, "verify_block_size", run.verifyBlockSize,
+			"sparse_blocks", tasks, "sparse_done", sparseDone,
+			"verify_failed", verifyFailed, "tail_races", tailRaces,
+			"ws_steals", wsSteals,
 			"bytes", run.cursorProbe())...)
 }
 
@@ -1265,15 +1434,26 @@ func (run *chunkDownloadRun) abortAll(reason string) {
 			closes = append(closes, t.res)
 			t.res = nil
 		}
-		if t.state == chunkTaskPending || t.state == chunkTaskRunning {
+		if t.state == chunkTaskPending || t.state == chunkTaskRunning || t.state == chunkTaskVerifying {
 			t.state = chunkTaskFailed
 			if t.err == nil {
 				t.err = errChunkAborted
 			}
 		}
 	}
+	// 取消全部尾部竞速上下文（落败/在途副本连接立即关闭，绝不继续读上游）
+	var cancels []func()
+	for k, cancel := range run.tailRaceCancels {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+		delete(run.tailRaceCancels, k)
+	}
 	run.cond.Broadcast()
 	run.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, res := range closes {
 		res.Close() // 幂等：关闭上游连接、停看门狗、取消超时预算链
 	}
@@ -1288,13 +1468,23 @@ func (run *chunkDownloadRun) abortAll(reason string) {
 func (run *chunkDownloadRun) closeAll(reason string) {
 	run.mu.Lock()
 	var closes []*probeResult
+	var cancels []func()
 	for _, t := range run.tasks {
 		if t.res != nil {
 			closes = append(closes, t.res)
 			t.res = nil
 		}
 	}
+	for k, cancel := range run.tailRaceCancels {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+		delete(run.tailRaceCancels, k)
+	}
 	run.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, res := range closes {
 		res.Close()
 	}

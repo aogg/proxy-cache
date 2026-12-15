@@ -264,6 +264,43 @@ const (
 	DefaultChunkedDownloadMaxInflight = 40
 )
 
+// 真分片下载 work-stealing 新调度模式（chunked-download-work-stealing-*，实现见 proxy 包
+// chunkws.go / chunkverify.go / chunktailrace.go）的缺省值。
+//
+// 总开关默认关闭：关闭时完全走既有分片调度（与旧行为逐字节一致）；开启后才启用
+// work-stealing 块队列、后台校验池、尾部竞速与内存稀疏块位图。可调块大小以适配生产
+// 34MB/8 路链路（默认 512KB 参考 down 0.1.4，校验物理块默认 1MiB 参考 down_verify）。
+const (
+	// DefaultChunkedDownloadWorkStealing work-stealing 调度总开关缺省值：false（默认关闭）。
+	DefaultChunkedDownloadWorkStealing = false
+	// DefaultChunkedDownloadBlockSize work-stealing 块大小缺省值：512KB（down 0.1.4 同款）。
+	DefaultChunkedDownloadBlockSize = int64(512 << 10)
+	// ChunkedDownloadBlockSizeMin / Max work-stealing 块大小取值范围 [64KB, 100MB]。
+	ChunkedDownloadBlockSizeMin = int64(64 << 10)
+	ChunkedDownloadBlockSizeMax = int64(100 << 20)
+	// DefaultChunkedDownloadVerifyEnabled work-stealing 后台校验开关缺省值：true（仅在
+	// work-stealing 开启时生效；关闭后由整文件 sha256+长度兜底）。
+	DefaultChunkedDownloadVerifyEnabled = true
+	// DefaultChunkedDownloadVerifyThreads 后台校验线程池缺省线程数：2（范围 [1,4]）。
+	DefaultChunkedDownloadVerifyThreads = 2
+	// ChunkedDownloadVerifyThreadsMin / Max 后台校验线程数取值范围 [1, 4]。
+	ChunkedDownloadVerifyThreadsMin = 1
+	ChunkedDownloadVerifyThreadsMax = 4
+	// DefaultChunkedDownloadVerifyBlockSize 物理校验块大小缺省值：1MiB（down_verify 同款）。
+	DefaultChunkedDownloadVerifyBlockSize = int64(1 << 20)
+	// ChunkedDownloadVerifyBlockSizeMin / Max 物理校验块大小取值范围 [64KB, 100MB]。
+	ChunkedDownloadVerifyBlockSizeMin = int64(64 << 10)
+	ChunkedDownloadVerifyBlockSizeMax = int64(100 << 20)
+	// DefaultChunkedDownloadTailRaceEnabled 尾部竞速开关缺省值：true（仅在 work-stealing
+	// 开启时生效；关闭可退回普通尾块拉取，不产生重复流量）。
+	DefaultChunkedDownloadTailRaceEnabled = true
+	// DefaultChunkedDownloadTailRaceBlocks 尾部竞速参与块数（末尾 N 块）缺省值：2。
+	DefaultChunkedDownloadTailRaceBlocks = 2
+	// ChunkedDownloadTailRaceBlocksMin / Max 尾部竞速块数取值范围 [1, 8]。
+	ChunkedDownloadTailRaceBlocksMin = 1
+	ChunkedDownloadTailRaceBlocksMax = 8
+)
+
 // AutoChunkShardSize 返回自动档的常规分片大小（显式配置 0 时使用）：
 // 对象 <1GB 用 4MB，<4GB 用 8MB，<16GB 用 16MB，≥16GB 用 32MB；结果始终钳制在
 // [ChunkedShardMinSize, ChunkedShardMaxSize] 内（手工记录：最少 3MB、最大 100MB）。
@@ -802,6 +839,29 @@ type DomainRule struct {
 	// chunked-download-slow-tier-max-lanes）。nil / 0（未配置或显式 0）沿用全局默认 2；
 	// 非 0 取值范围 [0, 8]。
 	ChunkedDownloadSlowTierMaxLanes *int `yaml:"chunked-download-slow-tier-max-lanes"`
+	// ChunkedDownloadWorkStealing 该规则是否启用 work-stealing 新调度模式（语义同全局
+	// chunked-download-work-stealing）。nil（未配置）沿用全局；全局默认 false。
+	ChunkedDownloadWorkStealing *bool `yaml:"chunked-download-work-stealing"`
+	// ChunkedDownloadBlockSize 该规则的 work-stealing 块大小（语义同全局
+	// chunked-download-block-size）。nil / 0 = 默认 512KB；非 0 必须在 [64KB, 100MB]。
+	ChunkedDownloadBlockSize *Bytes `yaml:"chunked-download-block-size"`
+	// ChunkedDownloadVerifyEnabled 该规则是否启用后台校验池（语义同全局
+	// chunked-download-verify-enabled）。nil（未配置）沿用全局（默认 true，仅在
+	// work-stealing 开启时生效）。
+	ChunkedDownloadVerifyEnabled *bool `yaml:"chunked-download-verify-enabled"`
+	// ChunkedDownloadVerifyThreads 该规则的后台校验线程数（语义同全局
+	// chunked-download-verify-threads）。nil / 0 = 默认 2；非 0 范围 [1, 4]。
+	ChunkedDownloadVerifyThreads *int `yaml:"chunked-download-verify-threads"`
+	// ChunkedDownloadVerifyBlockSize 该规则的物理校验块大小（语义同全局
+	// chunked-download-verify-block-size）。nil / 0 = 默认 1MB；非 0 范围 [64KB, 100MB]。
+	ChunkedDownloadVerifyBlockSize *Bytes `yaml:"chunked-download-verify-block-size"`
+	// ChunkedDownloadTailRaceEnabled 该规则是否启用尾部竞速（语义同全局
+	// chunked-download-tail-race-enabled）。nil（未配置）沿用全局（默认 true，仅在
+	// work-stealing 开启时生效）。
+	ChunkedDownloadTailRaceEnabled *bool `yaml:"chunked-download-tail-race-enabled"`
+	// ChunkedDownloadTailRaceBlocks 该规则尾部竞速参与的末尾块数（语义同全局
+	// chunked-download-tail-race-blocks）。nil / 0 = 默认 2；非 0 范围 [1, 8]。
+	ChunkedDownloadTailRaceBlocks *int `yaml:"chunked-download-tail-race-blocks"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
 	URLRedirectSpeedAware *bool `yaml:"url-redirect-speed-aware"`
@@ -1124,6 +1184,37 @@ type Config struct {
 	// 不限制（回滚阶梯的一级）；负数为配置错误。进程级全局配置，无规则级覆盖；
 	// 可用 env PROXY_CACHE_CHUNK_MAX_INFLIGHT 覆盖（env > 本配置 > 默认）。
 	ChunkedDownloadMaxInflight *int `yaml:"chunked-download-max-inflight"`
+	// ChunkedDownloadWorkStealing work-stealing 新调度模式总开关（实现见 proxy 包
+	// chunkws.go / chunkverify.go / chunktailrace.go）：默认 false（关闭，完全保持既有
+	// 分片调度行为）。开启后在真分片下载（chunked-download-enabled=true）基础上启用
+	// 「块任务队列 + worker 本地窗口 + 空闲 worker 窃取 + 后台校验线程池 + 尾部竞速 +
+	// 内存稀疏块位图」；复用既有源池/206 严格校验/跨源 guard/40 在飞账本/慢分片看门狗/
+	// 断开即停/整文件 sha256+长度强校验等红线。nil（未配置）= 关闭。
+	ChunkedDownloadWorkStealing *bool `yaml:"chunked-download-work-stealing"`
+	// ChunkedDownloadBlockSize work-stealing 模式块大小（字节）：默认 512KB
+	//（DefaultChunkedDownloadBlockSize，参考 down 0.1.4）；0 = 默认；非 0 必须在
+	// [64KB, 100MB]（可调大适配生产 34MB/8 路链路）。仅在 work-stealing 开启时生效。
+	ChunkedDownloadBlockSize *Bytes `yaml:"chunked-download-block-size"`
+	// ChunkedDownloadVerifyEnabled work-stealing 后台校验线程池开关：默认 true
+	//（DefaultChunkedDownloadVerifyEnabled；仅在 work-stealing 开启时生效）。显式 false
+	// = 不做后台块级校验，仍由写缓存前整文件 sha256+长度强校验兜底。
+	ChunkedDownloadVerifyEnabled *bool `yaml:"chunked-download-verify-enabled"`
+	// ChunkedDownloadVerifyThreads 后台校验线程池线程数：默认 2
+	//（DefaultChunkedDownloadVerifyThreads），允许 [1, 4]（参考 down_verify 1~4 线程）；
+	// 0 = 默认。仅在 work-stealing 开启时生效。
+	ChunkedDownloadVerifyThreads *int `yaml:"chunked-download-verify-threads"`
+	// ChunkedDownloadVerifyBlockSize 物理校验块大小（字节）：默认 1MB
+	//（DefaultChunkedDownloadVerifyBlockSize，参考 down_verify）；0 = 默认；非 0 必须在
+	// [64KB, 100MB]。用于把下载块切成不超过该大小的校验单元（结构/偏移/自定义 VerifyFunc
+	// /可信块摘要校验均按单元执行）。
+	ChunkedDownloadVerifyBlockSize *Bytes `yaml:"chunked-download-verify-block-size"`
+	// ChunkedDownloadTailRaceEnabled 尾部竞速开关：默认 true（仅在 work-stealing 开启时
+	// 生效）；末尾 N 块由多个源并发拉取，先通过校验者胜出，落败路立即取消且不写缓存，
+	// 重复流量计入 netRecv/账本。显式 false = 关闭（回落普通尾块拉取）。
+	ChunkedDownloadTailRaceEnabled *bool `yaml:"chunked-download-tail-race-enabled"`
+	// ChunkedDownloadTailRaceBlocks 尾部竞速参与的末尾块数：默认 2，允许 [1, 8]；
+	// 0 = 默认。仅在 work-stealing 开启时生效。
+	ChunkedDownloadTailRaceBlocks *int `yaml:"chunked-download-tail-race-blocks"`
 	// DockerPrefetchEnabled docker 镜像 layer 异步预取开关（manifest 驱动，实现见 proxy
 	// 包 prefetch.go）：识别出「路径目标 GET /v2/<name>/manifests/<ref> 回源成功（HTTP 200
 	// 已写入缓存）且响应为单平台 image manifest」后，异步预取该镜像其余 layer blob 写入
@@ -1352,6 +1443,20 @@ type Options struct {
 	ChunkedDownloadShardRace bool
 	// ChunkedDownloadRangeProbe 是否启用 Range 探测（默认 true）。
 	ChunkedDownloadRangeProbe bool
+	// ChunkedDownloadWorkStealing 是否启用 work-stealing 新调度模式（默认 false）。
+	ChunkedDownloadWorkStealing bool
+	// ChunkedDownloadBlockSize work-stealing 块大小（默认 512KB；[64KB,100MB]）。
+	ChunkedDownloadBlockSize int64
+	// ChunkedDownloadVerifyEnabled work-stealing 后台校验池开关（默认 true）。
+	ChunkedDownloadVerifyEnabled bool
+	// ChunkedDownloadVerifyThreads 后台校验线程数（默认 2；[1,4]）。
+	ChunkedDownloadVerifyThreads int
+	// ChunkedDownloadVerifyBlockSize 物理校验块大小（默认 1MB；[64KB,100MB]）。
+	ChunkedDownloadVerifyBlockSize int64
+	// ChunkedDownloadTailRaceEnabled 尾部竞速开关（默认 true，仅 work-stealing 生效）。
+	ChunkedDownloadTailRaceEnabled bool
+	// ChunkedDownloadTailRaceBlocks 尾部竞速参与的末尾块数（默认 2；[1,8]）。
+	ChunkedDownloadTailRaceBlocks int
 }
 
 // ChunkedSourcesMulti 本次请求是否启用多源分片（sources=multi）。
@@ -1624,6 +1729,12 @@ func (c *Config) Validate() error {
 		c.ChunkedDownloadSlowTierMaxLanes, c.ChunkedDownloadMaxInflight); err != nil {
 		return err
 	}
+	// work-stealing 新调度模式配置（默认关闭）：块大小/校验块大小/校验线程数/尾部竞速块数校验。
+	if err := validateChunkedWorkStealing("", c.ChunkedDownloadBlockSize,
+		c.ChunkedDownloadVerifyThreads, c.ChunkedDownloadVerifyBlockSize,
+		c.ChunkedDownloadTailRaceBlocks); err != nil {
+		return err
+	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
 	// docker-prefetch-enabled: false 而非并发数，两者语义分离避免歧义）
 	if c.DockerPrefetchConcurrency != nil && *c.DockerPrefetchConcurrency <= 0 {
@@ -1818,6 +1929,12 @@ func (c *Config) Validate() error {
 		// 规则级快/慢分层：与全局同款校验（max-inflight 是进程级，规则级不存在）
 		if err := validateChunkedTier(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
 			r.ChunkedDownloadFastPerSource, r.ChunkedDownloadSlowTierMaxLanes, nil); err != nil {
+			return err
+		}
+		// 规则级 work-stealing 新调度模式配置：与全局同款校验
+		if err := validateChunkedWorkStealing(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
+			r.ChunkedDownloadBlockSize, r.ChunkedDownloadVerifyThreads,
+			r.ChunkedDownloadVerifyBlockSize, r.ChunkedDownloadTailRaceBlocks); err != nil {
 			return err
 		}
 	}
@@ -2045,6 +2162,79 @@ func validateChunkedTier(where string, fastPerSource, slowTierMaxLanes, maxInfli
 			key("chunked-download-max-inflight"), DefaultChunkedDownloadMaxInflight, *maxInflight)
 	}
 	return nil
+}
+
+// validateChunkedWorkStealing 校验 work-stealing 新调度模式配置（全局与规则级共用）：
+//   - 块大小（chunked-download-block-size）：nil / 0 = 默认 512KB；非 0 必须在
+//     [64KB, 100MB]；负数非法；
+//   - 物理校验块大小（chunked-download-verify-block-size）：nil / 0 = 默认 1MB；
+//     非 0 必须在 [64KB, 100MB]；
+//   - 校验线程数（chunked-download-verify-threads）：nil / 0 = 默认 2；非 0 必须在 [1, 4]；
+//   - 尾部竞速块数（chunked-download-tail-race-blocks）：nil / 0 = 默认 2；非 0 必须在 [1, 8]。
+//
+// 总开关 chunked-download-work-stealing 为 bool，默认 false，无需取值范围校验。
+func validateChunkedWorkStealing(where string, blockSize *Bytes, verifyThreads *int,
+	verifyBlockSize *Bytes, tailRaceBlocks *int) error {
+	key := func(k string) string {
+		if where != "" {
+			return where + " " + k
+		}
+		return k
+	}
+	validateSize := func(k string, v *Bytes, min, max int64, fallback int64) error {
+		if v == nil {
+			return nil
+		}
+		n := v.Int64()
+		if n < 0 {
+			return fmt.Errorf("%s 不能为负数（0 = 沿用默认 %d），当前为 %s", key(k), fallback, *v)
+		}
+		if n == 0 {
+			return nil
+		}
+		if n < min || n > max {
+			return fmt.Errorf("%s 的取值范围是 [%s, %s]（0 = 沿用默认 %s），当前为 %s",
+				key(k), humanBytesCfg(min), humanBytesCfg(max), humanBytesCfg(fallback), *v)
+		}
+		return nil
+	}
+	if err := validateSize("chunked-download-block-size", blockSize,
+		ChunkedDownloadBlockSizeMin, ChunkedDownloadBlockSizeMax, DefaultChunkedDownloadBlockSize); err != nil {
+		return err
+	}
+	if err := validateSize("chunked-download-verify-block-size", verifyBlockSize,
+		ChunkedDownloadVerifyBlockSizeMin, ChunkedDownloadVerifyBlockSizeMax, DefaultChunkedDownloadVerifyBlockSize); err != nil {
+		return err
+	}
+	if verifyThreads != nil && *verifyThreads != 0 &&
+		(*verifyThreads < ChunkedDownloadVerifyThreadsMin || *verifyThreads > ChunkedDownloadVerifyThreadsMax) {
+		return fmt.Errorf("%s 的取值范围是 [%d, %d]（0 = 沿用默认 %d），当前为 %d",
+			key("chunked-download-verify-threads"), ChunkedDownloadVerifyThreadsMin,
+			ChunkedDownloadVerifyThreadsMax, DefaultChunkedDownloadVerifyThreads, *verifyThreads)
+	}
+	if tailRaceBlocks != nil && *tailRaceBlocks != 0 &&
+		(*tailRaceBlocks < ChunkedDownloadTailRaceBlocksMin || *tailRaceBlocks > ChunkedDownloadTailRaceBlocksMax) {
+		return fmt.Errorf("%s 的取值范围是 [%d, %d]（0 = 沿用默认 %d），当前为 %d",
+			key("chunked-download-tail-race-blocks"), ChunkedDownloadTailRaceBlocksMin,
+			ChunkedDownloadTailRaceBlocksMax, DefaultChunkedDownloadTailRaceBlocks, *tailRaceBlocks)
+	}
+	return nil
+}
+
+// humanBytesCfg 配置校验错误里的字节数可读格式（避免在 config 包引入 proxy 依赖）。
+func humanBytesCfg(n int64) string {
+	if n <= 0 {
+		return fmt.Sprintf("%d", n)
+	}
+	const k = int64(1024)
+	switch {
+	case n >= 1<<20 && n%(1<<20) == 0:
+		return fmt.Sprintf("%dMB", n>>20)
+	case n >= 1<<10 && n%(1<<10) == 0:
+		return fmt.Sprintf("%dKB", n>>10)
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
 }
 
 // autoHint 校验错误里的「0 的含义」提示（分片大小 0 = 自动档；首片 0 = 默认 3MB）。
@@ -2464,6 +2654,95 @@ func (c *Config) GlobalChunkedDownloadRangeProbe() bool {
 		return DefaultChunkedDownloadRangeProbe
 	}
 	return *c.ChunkedDownloadRangeProbe
+}
+
+// normalizeChunkWSBlockSize 归一化 work-stealing 块大小/校验块大小：nil/0 = default；
+// 越界钳制到 [min, max]（Validate 已在启动时拒绝越界，这里兜底直接构造的测试 Options）。
+func normalizeChunkWSBlockSize(v *Bytes, def, min, max int64) int64 {
+	if v == nil || v.Int64() == 0 {
+		return def
+	}
+	n := v.Int64()
+	if n < min {
+		return min
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+// GlobalChunkedDownloadWorkStealing 返回 work-stealing 新调度模式开关生效值：
+// nil（未配置）= false（DefaultChunkedDownloadWorkStealing，默认关闭）。
+func (c *Config) GlobalChunkedDownloadWorkStealing() bool {
+	if c.ChunkedDownloadWorkStealing == nil {
+		return DefaultChunkedDownloadWorkStealing
+	}
+	return *c.ChunkedDownloadWorkStealing
+}
+
+// GlobalChunkedDownloadBlockSize 返回 work-stealing 块大小生效值：
+// nil / 0 = 512KB（DefaultChunkedDownloadBlockSize）；非 0 钳制到 [64KB, 100MB]。
+func (c *Config) GlobalChunkedDownloadBlockSize() int64 {
+	return normalizeChunkWSBlockSize(c.ChunkedDownloadBlockSize,
+		DefaultChunkedDownloadBlockSize, ChunkedDownloadBlockSizeMin, ChunkedDownloadBlockSizeMax)
+}
+
+// GlobalChunkedDownloadVerifyEnabled 返回后台校验池开关生效值：
+// nil（未配置）= true（DefaultChunkedDownloadVerifyEnabled；仅在 work-stealing 开启时生效）。
+func (c *Config) GlobalChunkedDownloadVerifyEnabled() bool {
+	if c.ChunkedDownloadVerifyEnabled == nil {
+		return DefaultChunkedDownloadVerifyEnabled
+	}
+	return *c.ChunkedDownloadVerifyEnabled
+}
+
+// GlobalChunkedDownloadVerifyThreads 返回后台校验线程数生效值：
+// nil / 0 = 2（DefaultChunkedDownloadVerifyThreads）；非 0 钳制到 [1, 4]。
+func (c *Config) GlobalChunkedDownloadVerifyThreads() int {
+	if c.ChunkedDownloadVerifyThreads == nil || *c.ChunkedDownloadVerifyThreads <= 0 {
+		return DefaultChunkedDownloadVerifyThreads
+	}
+	v := *c.ChunkedDownloadVerifyThreads
+	if v < ChunkedDownloadVerifyThreadsMin {
+		return ChunkedDownloadVerifyThreadsMin
+	}
+	if v > ChunkedDownloadVerifyThreadsMax {
+		return ChunkedDownloadVerifyThreadsMax
+	}
+	return v
+}
+
+// GlobalChunkedDownloadVerifyBlockSize 返回物理校验块大小生效值：
+// nil / 0 = 1MB（DefaultChunkedDownloadVerifyBlockSize）；非 0 钳制到 [64KB, 100MB]。
+func (c *Config) GlobalChunkedDownloadVerifyBlockSize() int64 {
+	return normalizeChunkWSBlockSize(c.ChunkedDownloadVerifyBlockSize,
+		DefaultChunkedDownloadVerifyBlockSize, ChunkedDownloadVerifyBlockSizeMin, ChunkedDownloadVerifyBlockSizeMax)
+}
+
+// GlobalChunkedDownloadTailRaceEnabled 返回尾部竞速开关生效值：
+// nil（未配置）= true（DefaultChunkedDownloadTailRaceEnabled；仅在 work-stealing 开启时生效）。
+func (c *Config) GlobalChunkedDownloadTailRaceEnabled() bool {
+	if c.ChunkedDownloadTailRaceEnabled == nil {
+		return DefaultChunkedDownloadTailRaceEnabled
+	}
+	return *c.ChunkedDownloadTailRaceEnabled
+}
+
+// GlobalChunkedDownloadTailRaceBlocks 返回尾部竞速参与块数生效值：
+// nil / 0 = 2（DefaultChunkedDownloadTailRaceBlocks）；非 0 钳制到 [1, 8]。
+func (c *Config) GlobalChunkedDownloadTailRaceBlocks() int {
+	if c.ChunkedDownloadTailRaceBlocks == nil || *c.ChunkedDownloadTailRaceBlocks <= 0 {
+		return DefaultChunkedDownloadTailRaceBlocks
+	}
+	v := *c.ChunkedDownloadTailRaceBlocks
+	if v < ChunkedDownloadTailRaceBlocksMin {
+		return ChunkedDownloadTailRaceBlocksMin
+	}
+	if v > ChunkedDownloadTailRaceBlocksMax {
+		return ChunkedDownloadTailRaceBlocksMax
+	}
+	return v
 }
 
 // GlobalDockerPrefetchEnabled 返回 docker 镜像 layer 异步预取开关生效值：
@@ -2892,6 +3171,14 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		ChunkedDownloadMaxInflight:      c.GlobalChunkedDownloadMaxInflight(),
 		ChunkedDownloadShardRace:        c.GlobalChunkedDownloadShardRace(),
 		ChunkedDownloadRangeProbe:       c.GlobalChunkedDownloadRangeProbe(),
+		// work-stealing 新调度模式（默认关闭；规则级覆盖在下方）
+		ChunkedDownloadWorkStealing:    c.GlobalChunkedDownloadWorkStealing(),
+		ChunkedDownloadBlockSize:       c.GlobalChunkedDownloadBlockSize(),
+		ChunkedDownloadVerifyEnabled:   c.GlobalChunkedDownloadVerifyEnabled(),
+		ChunkedDownloadVerifyThreads:   c.GlobalChunkedDownloadVerifyThreads(),
+		ChunkedDownloadVerifyBlockSize: c.GlobalChunkedDownloadVerifyBlockSize(),
+		ChunkedDownloadTailRaceEnabled: c.GlobalChunkedDownloadTailRaceEnabled(),
+		ChunkedDownloadTailRaceBlocks:  c.GlobalChunkedDownloadTailRaceBlocks(),
 
 		// 全局是否显式配置过探测预算：false 时 docker blob 目标可套用更大的 blob 缺省
 		//（见 Options.CandidateProbeTimeoutFor）
@@ -3080,6 +3367,43 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		}
 		if r.ChunkedDownloadRangeProbe != nil {
 			o.ChunkedDownloadRangeProbe = *r.ChunkedDownloadRangeProbe
+		}
+		if r.ChunkedDownloadWorkStealing != nil {
+			o.ChunkedDownloadWorkStealing = *r.ChunkedDownloadWorkStealing
+		}
+		if r.ChunkedDownloadBlockSize != nil {
+			o.ChunkedDownloadBlockSize = normalizeChunkWSBlockSize(r.ChunkedDownloadBlockSize,
+				DefaultChunkedDownloadBlockSize, ChunkedDownloadBlockSizeMin, ChunkedDownloadBlockSizeMax)
+		}
+		if r.ChunkedDownloadVerifyEnabled != nil {
+			o.ChunkedDownloadVerifyEnabled = *r.ChunkedDownloadVerifyEnabled
+		}
+		if r.ChunkedDownloadVerifyThreads != nil && *r.ChunkedDownloadVerifyThreads > 0 {
+			v := *r.ChunkedDownloadVerifyThreads
+			if v < ChunkedDownloadVerifyThreadsMin {
+				v = ChunkedDownloadVerifyThreadsMin
+			}
+			if v > ChunkedDownloadVerifyThreadsMax {
+				v = ChunkedDownloadVerifyThreadsMax
+			}
+			o.ChunkedDownloadVerifyThreads = v
+		}
+		if r.ChunkedDownloadVerifyBlockSize != nil {
+			o.ChunkedDownloadVerifyBlockSize = normalizeChunkWSBlockSize(r.ChunkedDownloadVerifyBlockSize,
+				DefaultChunkedDownloadVerifyBlockSize, ChunkedDownloadVerifyBlockSizeMin, ChunkedDownloadVerifyBlockSizeMax)
+		}
+		if r.ChunkedDownloadTailRaceEnabled != nil {
+			o.ChunkedDownloadTailRaceEnabled = *r.ChunkedDownloadTailRaceEnabled
+		}
+		if r.ChunkedDownloadTailRaceBlocks != nil && *r.ChunkedDownloadTailRaceBlocks > 0 {
+			v := *r.ChunkedDownloadTailRaceBlocks
+			if v < ChunkedDownloadTailRaceBlocksMin {
+				v = ChunkedDownloadTailRaceBlocksMin
+			}
+			if v > ChunkedDownloadTailRaceBlocksMax {
+				v = ChunkedDownloadTailRaceBlocksMax
+			}
+			o.ChunkedDownloadTailRaceBlocks = v
 		}
 		o.ChunkedDownloadConcurrency, o.ChunkedDownloadMaxConcurrency = resolveChunkedLanes(
 			chunkedLaneOverride(r.ChunkedDownloadConcurrency, c.ChunkedDownloadConcurrency),

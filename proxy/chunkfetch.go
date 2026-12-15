@@ -553,11 +553,14 @@ func (run *chunkDownloadRun) takeWinnerStream(task *chunkTask) *chunkStream {
 // 续领会绕过公式拿到 0 号片/游标片，fastSaturated/slowOK 也不再复检。因此续领统一走
 // continuationTaskLocked：慢源每片都按同一个 slowAdmitLocked 复检，拒绝即退出，由
 // laneExit 重新按公式派路。
-func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner bool) {
+func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner bool, workerID int) {
 	for {
 		run.fetchTask(task, src, useWinner)
 		useWinner = false
 		run.mu.Lock()
+		if run.wsMode && workerID > 0 {
+			run.ws.markSlow(workerID, false)
+		}
 		if run.aborted || run.completedLocked() || src == nil || src.removed {
 			run.mu.Unlock()
 			return
@@ -574,7 +577,7 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 			run.mu.Unlock()
 			return
 		}
-		next := run.continuationTaskLocked(src)
+		next := run.continuationTaskForWorkerLocked(src, workerID)
 		if next == nil {
 			run.mu.Unlock()
 			return
@@ -584,6 +587,29 @@ func (run *chunkDownloadRun) lane(task *chunkTask, src *chunkSource, useWinner b
 		task.state = chunkTaskRunning
 		run.mu.Unlock()
 	}
+}
+
+// continuationTaskForWorkerLocked 续领（run.mu 下调用）：非 work-stealing 走既有
+// continuationTaskLocked；work-stealing 走带 worker 本地窗口/窃取的领取路径。
+func (run *chunkDownloadRun) continuationTaskForWorkerLocked(src *chunkSource, workerID int) *chunkTask {
+	if !run.wsMode || run.ws == nil {
+		return run.continuationTaskLocked(src)
+	}
+	task := run.ws.peekLocal(workerID)
+	if task == nil {
+		task = run.nextTaskLocked()
+	}
+	if task == nil {
+		return nil
+	}
+	// 慢层源仍逐片复检准入公式（与既有行为一致），绝不因续领绕过慢层限制。
+	if src != nil && src.tier == chunkSourceTierSlow {
+		if admit, reason := run.slowAdmitLocked(task); !admit {
+			run.logSlowRejectLocked(task, reason)
+			return nil
+		}
+	}
+	return run.wsClaimTaskLocked(workerID, src)
 }
 
 // continuationTaskLocked lane 领完一片后的**续领**（run.mu 下调用）：快层 lane 按队列顺序
@@ -626,6 +652,13 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		if run.taskSourcePruned(task) {
 			run.requeueTask(task)
 			return
+		}
+		// 尾部竞速（chunked-download-tail-race-enabled，仅 work-stealing 模式）：末尾少量
+		// 未完成块由多源并发竞速，先通过校验者胜出，落败路立即取消且不写缓存。
+		if attempt == 0 && run.wsMode && run.shouldTailRace(task) {
+			if run.tailRaceTask(task, src) {
+				return
+			}
 		}
 		// 首分片竞速（chunked-download-shard-race）：先由 chunkrace.go 决定保留哪一路；
 		// handled=true 表示本任务已被竞速流程处理（完成/失败/重新排队）。
@@ -778,6 +811,9 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			if errors.As(readErr, &slowErr) && slowErr != nil {
 				obs = &slowErr.obs
 			}
+			if run.wsMode && run.ws != nil && task.wsWorker > 0 {
+				run.ws.markSlow(task.wsWorker, true)
+			}
 			run.handleSlowShard(task, src, obs)
 			return
 		}
@@ -790,8 +826,34 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 	}
 }
 
-// finishTask 该片已完整读入缓冲：标记完成并把该源连续失败计数清零。
+// finishTask 该片已完整读入缓冲：
+//   - 既有分片模式：标记完成并把该源连续失败计数清零；
+//   - work-stealing + 后台校验：提交校验线程池（校验通过才解锁交付，失败整块重下且
+//     不在此处清零源失败计数）；
+//   - work-stealing 无后台校验：直接标记完成并记录稀疏块位图（最终仍走整文件 sha256）。
 func (run *chunkDownloadRun) finishTask(task *chunkTask, src *chunkSource) {
+	if run.wsMode {
+		if run.wsVerify {
+			handled, fallback := run.submitWSTaskVerify(task, src)
+			if handled || !fallback {
+				return
+			}
+			// fallback=true：回退胜者单流（整段剩余内容按既有单流语义读一块交付一块），
+			// 不攒整块做后台校验，最终仍由整文件 sha256+长度强校验兜底。
+		}
+		done := run.markTaskDone(task)
+		if !done {
+			return
+		}
+		run.mu.Lock()
+		run.noteSourceDeliveredLocked(src)
+		if run.wsSparse != nil && !task.fallbackStream {
+			var digest BlockDigest
+			run.wsSparse.markDone(task.index, digest)
+		}
+		run.mu.Unlock()
+		return
+	}
 	done := run.markTaskDone(task)
 	if !done {
 		return
@@ -1067,8 +1129,13 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 		// 全局聚合速率的采样源（慢分片看门狗）：这里累加的是「真的从上游收到的字节」，
 		// 与「写给客户端的字节」（自适应窗口口径）是两个维度，不能混用。
 		run.recvTotal += int64(len(p))
-		if task.received >= task.length() {
+		if task.received >= task.length() && (!(run.wsMode && run.wsVerify) || task.fallbackStream) {
+			// work-stealing 开启后台校验时：读满只代表「下载完成」，必须等后台校验通过
+			// 置 verified 后才由 finishTask/handleWSVerifyResult 标记 Done。
 			task.state = chunkTaskDone
+		}
+		if run.ws != nil && task.wsWorker > 0 {
+			run.ws.noteProgress(task.wsWorker, int64(len(p)))
 		}
 	}
 	run.mu.Unlock()
@@ -1086,7 +1153,17 @@ func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStrea
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	lastTouch := time.Now()
-	for !run.aborted && !task.abandoned && !run.taskSourcePrunedLocked(task) && task.bufBytes >= chunkBufferLimit {
+	// 背压上限：默认 chunkBufferLimit（1MB）；work-stealing 开启后台校验时，整块必须收满
+	// 才能校验（校验前合并游标不能消费），因此块大于 1MB 时上限放宽到该块长度（内存上界
+	// = 在飞 lane 数 × block-size，仍是与对象体积无关的有界内存）。
+	limit := int64(chunkBufferLimit)
+	if run.wsMode && !task.fallbackStream {
+		if l := task.length(); l > limit {
+			limit = l
+		}
+	}
+	for !run.aborted && !task.abandoned && !run.taskSourcePrunedLocked(task) &&
+		task.bufBytes >= int(limit) && task.received < task.length() {
 		// 缓冲满且游标所在的片没人拉：立刻让路（否则后片占着 lane 与前片缓冲互相等死）
 		if task.start > run.next && run.cursorNeedsLaneLocked() {
 			return false, time.Since(begin)
@@ -1271,6 +1348,13 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 	winner := run.winnerTask
 	winnerAlive := winner != nil && !winner.abandoned && winner.res != nil
 	var closes []*probeResult
+	var raceCancels []func()
+	for k, cancel := range run.tailRaceCancels {
+		if cancel != nil {
+			raceCancels = append(raceCancels, cancel)
+		}
+		delete(run.tailRaceCancels, k)
+	}
 	for _, t := range run.tasks {
 		if t == winner && winnerAlive {
 			continue
@@ -1294,8 +1378,9 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 		// 它读一块、合并循环写一块，语义与单源读循环完全一致
 		winner.end = run.planEnd
 		winner.state = chunkTaskRunning
+		winner.fallbackStream = true
 	} else {
-		tail := &chunkTask{index: len(run.tasks), start: cursor, end: run.planEnd, state: chunkTaskPending, fallbackTail: true}
+		tail := &chunkTask{index: len(run.tasks), start: cursor, end: run.planEnd, state: chunkTaskPending, fallbackTail: true, fallbackStream: true}
 		run.tasks = append(run.tasks, tail)
 		if run.assign < tail.index {
 			run.assign = tail.index
@@ -1303,6 +1388,9 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 	}
 	run.cond.Broadcast()
 	run.mu.Unlock()
+	for _, cancel := range raceCancels {
+		cancel()
+	}
 	for _, res := range closes {
 		res.Close() // 作废片的上游连接立即关闭，绝不再读
 	}
