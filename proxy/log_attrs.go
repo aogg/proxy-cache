@@ -53,6 +53,8 @@ type dockerLogInfo struct {
 	digest string
 	// ref manifest 的 tag 或 digest 引用（仅 manifest 目标非空）。
 	ref string
+	// sourceHost 半截元数据记录的脱敏来源主机（scheme://host[:port]，不参与日志输出）。
+	sourceHost string
 }
 
 // parseDockerLogInfo 解析路径目标的 docker 日志统一标签（纯字符串 split，供日志点

@@ -19,6 +19,7 @@
 package tests
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"runtime"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"proxy-cache/config"
+	"proxy-cache/proxy"
 )
 
 // resumeData 续传测试 blob：512KB。
@@ -106,22 +108,17 @@ func TestResumeScanAllFailSafeAbortKeepsPart(t *testing.T) {
 	if n := hits.Load(); n != 1 {
 		t.Errorf("上游应恰被尝试 1 次（单候选），实际 %d", n)
 	}
-	// 已 commit 的立即响应：客户端收到回放的半截前缀后流被安全中断（无降级全量）
-	if got := cw.Bytes(); got != int64(64*1024) {
-		t.Fatalf("安全中断后客户端应只收到半截前缀 %d 字节，实际 %d", int64(64*1024), got)
-	}
-	if !bytesEqual(cw.body(), resumeData[:64*1024]) {
-		t.Fatalf("已发出的前缀字节应是合法内容前缀")
+	// 安全语义（绝不回放未验证前缀）：前缀内容级校验探测失败（上游秒断）→ 未向客户端
+	// 回放过任何前缀字节；降级干净全量回源也失败 → 已 commit 的 200 按截断收场（0 字节）。
+	if got := cw.Bytes(); got != 0 {
+		t.Fatalf("未经内容级校验的半截前缀绝不能回放给客户端（期望 0 字节，实际 %d）", got)
 	}
 	log := env.logText()
-	if n := countLines(log, "候选扫描失败"); n == 0 {
-		t.Errorf("应留痕「blob 半截续传候选扫描失败」，日志无该行:\n%v", logLines(log, "候选扫描失败"))
-	}
-	if !strings.Contains(log, "安全中断") {
-		t.Errorf("已 commit 的响应应按安全中断收场，日志缺「安全中断」")
+	if !strings.Contains(log, "半截不可复用") {
+		t.Errorf("应留痕半截前缀内容级校验失败/不可复用，日志缺少该行")
 	}
 	if size, exists := env.partSize(resumeTarget()); !exists || size != int64(64*1024) {
-		t.Errorf("网络级扫描失败应保留半截 64KB（进度不回退），实际 exists=%v size=%d", exists, size)
+		t.Errorf("网络级探测失败（无内容冲突证据）应保留半截 64KB 供下次再校验，实际 exists=%v size=%d", exists, size)
 	}
 	if _, err := os.Stat(env.entryPath(resumeTarget())); err == nil {
 		t.Errorf("未完成的续传不应写缓存")
@@ -133,6 +130,16 @@ func TestResumeScanAllFailSafeAbortKeepsPart(t *testing.T) {
 // 半截长度一致 → 证实半截即完整 blob：整体回放写缓存、半截删除、客户端拿全量 200。
 func TestResumeScan416CompleteWritesCache(t *testing.T) {
 	srv, hits := upstreamCustom(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(proxy.PartProbeHeader) == "1" {
+			// 合规上游：内容校验探测请求的闭区间正常回 206 原文切片
+			start, end := parseTestRange(r.Header.Get("Range"), len(resumeData))
+			body := resumeData[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(resumeData)))
+			w.Header().Set("Content-Length", itoa(len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body)
+			return
+		}
 		w.Header().Set("Content-Range", "bytes */"+itoa(len(resumeData)))
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 	})
@@ -182,6 +189,23 @@ func TestResumeScan416UntrustedTotalMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, hits := upstreamCustom(t, func(w http.ResponseWriter, r *http.Request) {
+				// 合规上游：探测闭区间正常回 206；无 Range 全量 GET 回 200 原文；仅
+				// 续传 Range 探测（起点 >= 半截长度）回题目要求的不可信 416。
+				if r.Header.Get(proxy.PartProbeHeader) == "1" {
+					start, end := parseTestRange(r.Header.Get("Range"), len(resumeData))
+					body := resumeData[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(resumeData)))
+					w.Header().Set("Content-Length", itoa(len(body)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(body)
+					return
+				}
+				if r.Header.Get("Range") == "" {
+					w.Header().Set("Content-Length", itoa(len(resumeData)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(resumeData)
+					return
+				}
 				if tc.contentRange != "" {
 					w.Header().Set("Content-Range", tc.contentRange)
 				}
@@ -196,15 +220,16 @@ func TestResumeScan416UntrustedTotalMatrix(t *testing.T) {
 			cw := &countingWriter{ResponseWriter: httpRecorder()}
 			env.getWithWriter(resumeBlobPath(), nil, cw)
 
-			if n := hits.Load(); n != 1 {
-				t.Errorf("上游应恰被请求 1 次，实际 %d", n)
+			if n := hits.Load(); n != 2 {
+				t.Errorf("上游业务回源应 2 次（不可信 416 续传探测 + 本请求内干净全量回源），实际 %d", n)
 			}
-			// 已 commit 的立即响应安全中断在半截前缀处
-			if got := cw.Bytes(); got != int64(len(part)) {
-				t.Fatalf("客户端应只收到半截前缀 %d 字节（安全中断），实际 %d", len(part), got)
+			// 不可信 416 丢弃半截后本请求内干净全量回源：客户端拿到完整正确原文
+			// （绝不回放半截前缀/把半截固化为缓存）。
+			if got := cw.Bytes(); got != int64(len(resumeData)) {
+				t.Fatalf("客户端应收到干净全量回源的完整原文 %d 字节，实际 %d", len(resumeData), got)
 			}
-			if !bytesEqual(cw.body(), part) {
-				t.Fatalf("已发出的前缀字节应是合法内容前缀")
+			if !bytesEqual(cw.body(), resumeData) {
+				t.Fatalf("客户端收到的应是完整正确原文（绝不把半截拼接/固化）")
 			}
 			log := env.logText()
 			if n := countLines(log, "发现半截已完整"); n != 0 {
@@ -217,11 +242,10 @@ func TestResumeScan416UntrustedTotalMatrix(t *testing.T) {
 				t.Errorf("不可信 reason 应留痕「Content-Range 总长 %s 缺失或 ≠ 半截长度」，日志:\n%v", tc.wantTotalLine, logLines(log, "416"))
 			}
 			if _, exists := env.partSize(resumeTarget()); exists {
-				t.Errorf("不可信 416 应丢弃半截（对续传已无价值，重试走干净全量回源）")
+				t.Errorf("不可信 416 应丢弃半截（对续传已无价值，本次改走干净全量回源）")
 			}
-			if _, err := os.Stat(env.entryPath(resumeTarget())); err == nil {
-				t.Errorf("毒缓存防线：不可信 416 绝不能触发写缓存")
-			}
+			// 毒缓存防线：缓存里绝不能是半截；本次干净全量回源写入的应是完整原文
+			assertEntryBody(t, env, resumeTarget(), resumeData)
 			assertGoroutinesSettle(t, baseline, 3, 5*time.Second)
 		})
 	}

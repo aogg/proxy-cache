@@ -84,6 +84,8 @@ type resumeUpstream struct {
 	bad416       map[string]bool          // digest -> Range 探测回 416 且不带 Content-Range（模拟不合规镜像源，防毒缓存回归用）
 	fake416Total map[string]int64         // digest -> Range 探测回 416 且 Content-Range 总长伪造为该值（模拟总长与半截不符）
 	poisonTail   map[string][]byte        // digest -> Range 剩余区间回毒内容（长度与原文尾段一致；模拟同一 digest 内容错误的异常镜像源，防毒缓存回归用）
+	probeRanges  map[string][]string      // digest -> 半截前缀内容校验探测请求收到的 Range 头（带内部探测头）
+	probeServed  map[string]int           // digest -> 半截前缀内容校验探测请求次数
 	sent         map[string]int64         // digest -> 累计成功写出的字节数（宽限终止断言用：代理关闭上游连接后 handler 写失败退出，写出停在断开点）
 	manifest     []byte                   // manifest 响应 body
 	manifestBr   bool                     // manifest 写一半后断连
@@ -105,6 +107,8 @@ func newResumeUpstream() *resumeUpstream {
 		bad416:       make(map[string]bool),
 		fake416Total: make(map[string]int64),
 		poisonTail:   make(map[string][]byte),
+		probeRanges:  make(map[string][]string),
+		probeServed:  make(map[string]int),
 		sent:         make(map[string]int64),
 	}
 }
@@ -219,6 +223,20 @@ func (u *resumeUpstream) rangesOf(digest string) []string {
 	return append([]string(nil), u.ranges[digest]...)
 }
 
+// probeRangesOf 返回某 digest 收到的半截内容校验探测 Range 头快照。
+func (u *resumeUpstream) probeRangesOf(digest string) []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.probeRanges[digest]...)
+}
+
+// probeCalls 返回某 digest 的半截内容校验探测请求次数。
+func (u *resumeUpstream) probeCalls(digest string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.probeServed[digest]
+}
+
 // addSent 累计某 digest 成功写出的字节数（resumeWriteChunks 返回值；并发安全）。
 func (u *resumeUpstream) addSent(digest string, n int) {
 	u.mu.Lock()
@@ -270,8 +288,11 @@ func (u *resumeUpstream) serveManifest(w http.ResponseWriter, r *http.Request) {
 // serveBlob 处理 blob 请求（计数、Range 记录与 200/206/416 分流，见类型注释）。
 func (u *resumeUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	digest := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-	u.rec.enter(digest)
-	defer u.rec.leave()
+	isProbe := r.Header.Get(PartProbeHeader) == "1"
+	if !isProbe {
+		u.rec.enter(digest)
+		defer u.rec.leave()
+	}
 	nth := u.rec.calls(digest) // enter 已计数：1 = 本次为该 digest 的首路请求
 
 	u.mu.Lock()
@@ -280,7 +301,14 @@ func (u *resumeUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	hold, chunk, delay := u.hold[digest], u.chunkSize, u.delay
 	hh := u.holdHeaders[digest]
 	u.mu.Unlock()
-	u.addRange(digest, r.Header.Get("Range")) // 先记录再分流：断言续传请求形状用
+	if isProbe {
+		u.mu.Lock()
+		u.probeServed[digest]++
+		u.probeRanges[digest] = append(u.probeRanges[digest], r.Header.Get("Range"))
+		u.mu.Unlock()
+	} else {
+		u.addRange(digest, r.Header.Get("Range")) // 先记录再分流：断言续传请求形状用
+	}
 	// 「响应头写出前阻塞」闸门（慢/挂死上游候选模拟）：close 前不写任何响应字节
 	if hh != nil {
 		select {
@@ -300,6 +328,21 @@ func (u *resumeUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 
 	// //////////////////  Range 请求：206 / 416（或按 ignore 降级 200 全量）  //////////////
 	if rng := r.Header.Get("Range"); rng != "" && !ig {
+		if isProbe {
+			// 内容校验探测：按请求区间精确回 206 + 原文切片（不叠加短读/毒尾/坏 416 等
+			// 续传阶段故障注入；这些由专门的 probePoison 场景验证）。
+			start, end := resumeParseClosedRange(rng, len(body))
+			if start < 0 {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			slice := body[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
 		// bad416 / fake416Total：模拟不合规镜像源（如对任意 Range 一律回 416 且不带
 		// Content-Range，或伪造总长）——供防毒缓存回归测试使用
 		u.mu.Lock()
@@ -402,6 +445,21 @@ func resumeWriteChunks(w http.ResponseWriter, data []byte, hold chan struct{}, c
 		}
 	}
 	return sent
+}
+
+// resumeParseClosedRange 解析探测用闭区间 Range "bytes=N-M"（无终点/非法返回 -1, -1）。
+func resumeParseClosedRange(rng string, size int) (int64, int64) {
+	v := strings.TrimPrefix(strings.TrimSpace(rng), "bytes=")
+	first, last, found := strings.Cut(v, "-")
+	if !found || strings.TrimSpace(last) == "" {
+		return -1, -1
+	}
+	start, err1 := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	end, err2 := strconv.ParseInt(strings.TrimSpace(last), 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start || end >= int64(size) {
+		return -1, -1
+	}
+	return start, end
 }
 
 // resumeParseRangeStart 解析 "bytes=N-" 形态的 Range 起点（非法按 0，仅测试辅助）。
@@ -708,11 +766,10 @@ func TestBlobResumeMainScenario(t *testing.T) {
 
 // //////////////////  B4/B5/B6：失败降级与边界语义  ////////////////////////////////////////////
 
-// TestBlobResumeFallbackOnNon206 覆盖点 4（立即响应语义）：上游对 Range 回 200 全量
-// （明确不支持按断点续传）→ 立即响应路径已 commit + 回放前缀，按「安全中断」截断本次
-// 响应并丢弃半截——已发出的前缀字节是合法内容前缀、绝无错位；docker 重试（无半截）走
-// 干净全量回源拿到完整正确 body（旧时序的「本请求内降级全量回源」不再存在：从 0 的
-// 全量与已回放前缀拼接必然错位）。
+// TestBlobResumeFallbackOnNon206 覆盖点 4（内容校验失败安全降级）：上游对 Range 回 200
+// 全量（明确不支持按断点续传）→ 前缀内容级校验探测失败 → 丢弃半截并在本次请求内降级
+// 干净全量回源：已提前 commit 的 200 响应直接写正确原文（绝无未校验前缀回放/错位拼接），
+// 写完缓存；重试直接 HIT。
 func TestBlobResumeFallbackOnNon206(t *testing.T) {
 	fx := newResumeFixture(t, nil)
 	name, digest := prefetchName, prefetchDigestLayer2
@@ -729,8 +786,6 @@ func TestBlobResumeFallbackOnNon206(t *testing.T) {
 	w := httptest.NewRecorder()
 	fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
 
-	// 立即响应：200 已 commit（X-Cache: RESUME、Content-Length=总长），body 截断为
-	// 已回放的本地前缀（Content-Length 与实际字节数不符 → 客户端按截断失败处理重试）
 	if w.Code != http.StatusOK {
 		t.Fatalf("Code = %d, want %d（响应头已先行 commit）, body: %s", w.Code, http.StatusOK, w.Body.String())
 	}
@@ -740,42 +795,39 @@ func TestBlobResumeFallbackOnNon206(t *testing.T) {
 	if got := w.Header().Get("Content-Length"); got != strconv.Itoa(len(content)) {
 		t.Errorf("Content-Length = %q, want 总长 %q", got, strconv.Itoa(len(content)))
 	}
-	if got := w.Body.Bytes(); !bytes.Equal(got, content[:half]) {
-		t.Errorf("截断 body 应为已回放的本地前缀 content[:%d]（got %d 字节）——绝无错位字节", half, len(got))
+	// 本次请求内已完成干净全量回源：客户端直接拿到完整正确原文
+	if got := w.Body.Bytes(); !bytes.Equal(got, content) {
+		t.Errorf("安全降级后 body 应为完整正确原文（got %d 字节, want %d 字节）", len(got), len(content))
 	}
 
-	// 上游仅 1 路 Range 探测（被 200 拒绝判 invalid）；不再有「本请求内」的降级全量
+	// 校验探测不计入业务回源；后续干净全量回源 1 次（无 Range）
 	if n := fx.reg.rec.calls(digest); n != 1 {
-		t.Errorf("上游 blob 回源 %d 次, want 1（Range 探测被拒后安全中断，全量由重试触发）", n)
+		t.Errorf("上游 blob 回源 %d 次, want 1（前缀探测失败后本请求内直接干净全量回源）", n)
 	}
-	want := []string{fmt.Sprintf("bytes=%d-", half)}
-	if got := fx.reg.rangesOf(digest); !rangesEqual(got, want) {
-		t.Errorf("上游收到的 Range 头 = %v, want %v", got, want)
+	if got := fx.reg.rangesOf(digest); !rangesEqual(got, []string{""}) {
+		t.Errorf("上游收到的业务 Range 头 = %v, want [\"\"]（探测失败后不走续传拼接，直接全量）", got)
 	}
 
-	// invalid：半截已丢弃、绝不写缓存（半截数据绝不入库）
+	// 半截已丢弃；写入的缓存是完整正确原文（防毒缓存守卫已验证摘要）
 	if _, err := os.Stat(fx.disk.PartPath(key)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("上游明确拒绝续传后半截应被丢弃, stat err = %v", err)
+		t.Errorf("校验失败后半截应被丢弃, stat err = %v", err)
 	}
-	if _, ok := fx.disk.Get(key); ok {
-		t.Error("安全中断的截断响应不得写缓存")
+	e, ok := fx.disk.Get(key)
+	if !ok || !bytes.Equal(e.Body, content) {
+		t.Error("干净回源成功后应写缓存且内容一致")
 	}
 
-	// docker 重试（无半截）：干净全量回源拿到完整正确 body 并写缓存（自愈闭环）
+	// docker 重试直接命中缓存，不再打上游
 	w2 := httptest.NewRecorder()
 	fx.s.ServeHTTP(w2, prefetchBlobTestRequest(name, digest))
 	if w2.Code != http.StatusOK {
 		t.Fatalf("重试 Code = %d, want %d, body: %s", w2.Code, http.StatusOK, w2.Body.String())
 	}
 	if got := w2.Body.Bytes(); !bytes.Equal(got, content) {
-		t.Errorf("重试 body 与上游原文不一致（got %d 字节, want %d 字节）——绝无错位拼接", len(got), len(content))
+		t.Errorf("重试 body 与上游原文不一致（got %d 字节, want %d 字节）", len(got), len(content))
 	}
-	if n := fx.reg.rec.calls(digest); n != 2 {
-		t.Errorf("重试后上游 blob 回源 %d 次, want 2（Range 探测 + 重试全量）", n)
-	}
-	e, ok := fx.disk.Get(key)
-	if !ok || !bytes.Equal(e.Body, content) {
-		t.Error("重试全量成功后应写缓存且内容一致")
+	if n := fx.reg.rec.calls(digest); n != 1 {
+		t.Errorf("重试应命中原请求写下的缓存，上游回源仍为 1 次, got %d", n)
 	}
 }
 
@@ -835,20 +887,23 @@ func TestBlobResumeDistrustsUnverifiable416(t *testing.T) {
 
 	assertSafeAbort := func(t *testing.T, fx *resumeFixture, half int, key string, w *httptest.ResponseRecorder) {
 		t.Helper()
+		_ = half
 		if w.Code != http.StatusOK {
 			t.Fatalf("Code = %d, want %d（立即响应头已 commit）, body: %s", w.Code, http.StatusOK, w.Body.String())
 		}
 		if got := w.Header().Get("X-Cache"); got != resumeCacheStatus {
-			t.Errorf("X-Cache = %q, want %q（不可信 416 绝不能走「半截已完整」整体回放收尾）", got, resumeCacheStatus)
+			t.Errorf("X-Cache = %q, want %q", got, resumeCacheStatus)
 		}
-		if got := w.Body.Bytes(); !bytes.Equal(got, content[:half]) {
-			t.Errorf("截断 body 应为已回放的本地前缀 content[:%d]（got %d 字节）——绝无错位字节", half, len(got))
+		// 不可信 416/非法 Range 候选不能证实半截完整：丢弃半截并在本请求内干净全量回源
+		// 给出完整正确原文（绝不安全中断在半截前缀或把半截固化为缓存）。
+		if got := w.Body.Bytes(); !bytes.Equal(got, content) {
+			t.Errorf("body 应为干净全量回源的完整原文（got %d 字节, want %d 字节）", len(got), len(content))
 		}
 		if _, err := os.Stat(fx.disk.PartPath(key)); !errors.Is(err, fs.ErrNotExist) {
-			t.Error("invalid 安全中断后半截应被丢弃")
+			t.Error("invalid 后半截应被丢弃")
 		}
-		if _, ok := fx.disk.Get(key); ok {
-			t.Error("invalid 安全中断不得写缓存（绝不把半截固化为正式缓存）")
+		if e, ok := fx.disk.Get(key); !ok || !bytes.Equal(e.Body, content) {
+			t.Error("干净全量回源后缓存应为完整正确原文（绝非半截毒缓存）")
 		}
 	}
 
@@ -1441,11 +1496,11 @@ func TestPartialProgressNeverRegresses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("创建临时文件失败: %v", err)
 		}
-		if _, err := tmp2.WriteString("xyz"); err != nil {
+		if _, err := tmp2.WriteString("abc"); err != nil {
 			t.Fatalf("写临时文件失败: %v", err)
 		}
 		tmp2.Close()
-		s.keepPrefetchPartial(disk, key, tmp2.Name(), 3) // 更短：不得覆盖半截
+		s.keepPrefetchPartial(disk, key, tmp2.Name(), 3) // 更短且前缀一致：不得覆盖半截
 		if data := partBytes(t, disk.PartPath(key)); string(data) != "abcdef" {
 			t.Errorf("更短前缀不得回退进度, 半截内容 = %q, want %q", data, "abcdef")
 		}
@@ -1539,7 +1594,7 @@ func TestPartialProgressNeverRegresses(t *testing.T) {
 		if err := os.WriteFile(disk.PartPath(key), []byte("12345"), 0o644); err != nil {
 			t.Fatalf("预置半截失败: %v", err)
 		}
-		f, err := os.OpenFile(disk.PartPath(key), os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(disk.PartPath(key), os.O_RDWR, 0o644)
 		if err != nil {
 			t.Fatalf("打开半截失败: %v", err)
 		}

@@ -983,6 +983,8 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 		// 绝不可能是 HTML；完整 URL 目标（web / github raw）HTML 是合法载荷，不受影响。
 		bodyBytes := ent.BodySize()
 		poisonSkip := false
+		contentMismatch := false
+		actualDigest := ""
 		if isPathTarget(target) && htmlPageContentType(ent.Header.Get("Content-Type")) {
 			s.log.Warn("回源 200 但 Content-Type 为 HTML 页面，拒绝写缓存（防镜像站反爬页毒化缓存）",
 				labels.attrs(logSource, "rule", eff.Rule, "target", truncate(target, 300),
@@ -1007,15 +1009,22 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 							"actual_digest", "sha256:"+actual, "body_bytes", bodyBytes,
 							"target", truncate(target, 300))...)
 					poisonSkip = true
+					contentMismatch = true
+					actualDigest = "sha256:" + actual
 				}
 			}
 		}
 		if poisonSkip {
-			// 毒内容绝不入库；续传写入者的毒半截一并丢弃（理由见上方函数注释）。
+			// 毒内容绝不入库；任何写者（client / prefetch / resume）摘要不符都必须立即
+			// 删除该 key 的半截 + 元数据（毒半截绝不能再被续传复用）；并对实际产出错误
+			// 内容的候选记「内容不符」立即熔断，避免下一次再优先选中同一坏源。
 			// 落盘临时 body 同样立即释放（767MB 级临时文件不滞留到后台清理）
 			ent.ReleaseBody()
-			if logSource == dockerLogSourceResume && disk != nil {
+			if _, isBlob := parseDockerBlobTarget(target); isBlob && disk != nil {
 				disk.RemovePart(key)
+			}
+			if contentMismatch {
+				s.noteCandidateContentFailure(ent.Source, eff, actualDigest)
 			}
 			return false
 		}

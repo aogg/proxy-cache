@@ -404,7 +404,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		// 候选成败结算：客户端主动断开不算该源的失败（也不是它的成功），保持
 		// 「被取消 / 客户端断开不计失败」的既有口径（见 probeResult.settleAbandoned）
 		res.settleAbandoned()
-		kept := s.captureStreamPartialFrom(sink, r, target, accum)
+		kept := s.captureStreamPartialFrom(sink, r, target, accum, source)
 		if prog != nil {
 			prog.finish("客户端断开")
 		}
@@ -572,7 +572,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				res.Close()
 				// 候选成败结算：上游交付失败记该源一次失败（头快身断的源必须能降级）
 				res.settleFailed()
-				s.captureStreamPartialFrom(sink, r, target, accum)
+				s.captureStreamPartialFrom(sink, r, target, accum, source)
 				if prog != nil {
 					prog.finish("失败")
 				}
@@ -696,7 +696,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				res.Close()
 				// 候选成败结算：这次候选没把 body 交完 = 该源失败（「头快身断」必须降级）
 				res.settleFailed()
-				s.captureStreamPartialFrom(sink, r, target, accum)
+				s.captureStreamPartialFrom(sink, r, target, accum, source)
 				if prog != nil {
 					prog.finish("失败")
 				}
@@ -746,7 +746,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			// 合并出的已送前缀）、终止本次响应、不写缓存
 			// 候选成败结算：胜者候选这一路没把内容交完 = 该源失败（与单源读失败同一口径）
 			res.settleFailed()
-			s.captureStreamPartialFrom(sink, r, target, accum)
+			s.captureStreamPartialFrom(sink, r, target, accum, source)
 			if prog != nil {
 				prog.finish("失败")
 			}

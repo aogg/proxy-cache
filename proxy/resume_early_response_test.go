@@ -104,23 +104,23 @@ func TestBlobResumeEarlyResponseBeforeUpstream(t *testing.T) {
 		if got := resp.Header.Get("Docker-Content-Digest"); got != digest {
 			t.Errorf("Docker-Content-Digest = %q, want %q", got, digest)
 		}
-		// 本地前缀立即回放：在闸门关闭期间读满 half 字节（客户端首字节进度）
-		prefix := make([]byte, half)
-		if _, err := io.ReadFull(resp.Body, prefix); err != nil {
-			t.Fatalf("闸门关闭期间未读到完整本地前缀（立即回放失败）: %v", err)
-		}
-		if !bytes.Equal(prefix, content[:half]) {
-			t.Error("回放前缀与本地半截不一致")
-		}
-
-		// 放行上游闸门：剩余区间拼接，body 恰好拼出完整 blob
+		// 安全语义：响应头立即到达（已 commit），但本地前缀必须等上游内容级校验通过后
+		// 才回放——闸门关闭期间不得把未经内容校验的前缀写给客户端。
+		released := false
+		defer func() {
+			if !released {
+				release()
+			}
+		}()
+		// 放行上游闸门：内容级校验通过后回放前缀 + 剩余区间拼接，body 拼出完整 blob
 		release()
-		rest, err := io.ReadAll(resp.Body)
+		released = true
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			t.Fatalf("读剩余 body 失败: %v", err)
+			t.Fatalf("读 body 失败: %v", err)
 		}
-		if !bytes.Equal(append(prefix, rest...), content) {
-			t.Errorf("最终 body 与上游完整原文不一致（got %d 字节, want %d 字节）", half+len(rest), len(content))
+		if !bytes.Equal(body, content) {
+			t.Errorf("最终 body 与上游完整原文不一致（got %d 字节, want %d 字节）", len(body), len(content))
 		}
 		// 上游视角：恰好一路 Range 续传探测，起点 = 半截长度
 		if n := fx.reg.rec.calls(digest); n != 1 {
@@ -169,17 +169,13 @@ func TestBlobResumeEarlyResponseBeforeUpstream(t *testing.T) {
 		if got := resp.Header.Get("Content-Length"); got != "" {
 			t.Errorf("Content-Length = %q, want 空（总长未知时不谎报，Go 按 chunked 传输）", got)
 		}
-		prefix := make([]byte, half)
-		if _, err := io.ReadFull(resp.Body, prefix); err != nil {
-			t.Fatalf("闸门关闭期间未读到完整本地前缀: %v", err)
-		}
 		release()
-		rest, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			t.Fatalf("读剩余 body 失败: %v", err)
+			t.Fatalf("读 body 失败: %v", err)
 		}
-		if !bytes.Equal(append(prefix, rest...), content) {
-			t.Errorf("最终 body 与上游完整原文不一致（got %d 字节, want %d 字节）", half+len(rest), len(content))
+		if !bytes.Equal(body, content) {
+			t.Errorf("最终 body 与上游完整原文不一致（got %d 字节, want %d 字节）", len(body), len(content))
 		}
 	})
 }

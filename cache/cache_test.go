@@ -277,7 +277,7 @@ func TestPartMetaRoundTripAndClean(t *testing.T) {
 	if got, want := c.PartMetaPath(key), filepath.Join(dir, ".partmeta-"+key); got != want {
 		t.Fatalf("PartMetaPath = %q, want %q", got, want)
 	}
-	meta := PartMeta{Digest: "sha256:ff", Size: 5, SHA256: "abc", Source: "https://up.example/blob"}
+	meta := PartMeta{Digest: "sha256:ff", Size: 5, SHA256: "abc", SourceHost: "https://up.example"}
 	if err := c.WritePartMeta(key, meta); err != nil {
 		t.Fatalf("WritePartMeta 失败: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestPartMetaRoundTripAndClean(t *testing.T) {
 		t.Fatalf("ReadPartMeta 失败: %v", err)
 	}
 	if got.Version != PartMetaVersion || got.Key != key || got.Digest != meta.Digest ||
-		got.Size != meta.Size || got.SHA256 != meta.SHA256 || got.Source != meta.Source {
+		got.Size != meta.Size || got.SHA256 != meta.SHA256 || got.SourceHost != meta.SourceHost {
 		t.Errorf("元数据往返不一致: got %+v", got)
 	}
 

@@ -219,10 +219,15 @@ func (env *testEnv) entryPath(target string) string {
 	return filepath.Join(env.dir, env.keyFor(target))
 }
 
-// seedPart 预置半截文件（内容 = blob 原文前缀 data[:n]），模拟上次中断残留；
-// 同步写入与当前版本格式一致的校验元数据（缺失元数据的旧版半截会被来源校验拒绝）。
+// seedPart 预置半截文件（内容 = data[:n]），模拟上次中断残留；总是写入与当前版本
+// 格式一致的校验元数据（Version/Key/Digest/Size/SHA256 全部自洽）。
+// 注意：不再按「data 是否等于目标 digest 原文」决定是否写 meta——毒数据同样能带
+// 合法自洽 meta（这正是旧版自哈希元数据挡不住、必须靠上游内容级校验识别的场景）。
 func (env *testEnv) seedPart(target string, data []byte, n int) {
 	env.t.Helper()
+	if n < 0 || n > len(data) {
+		env.t.Fatalf("seedPart 参数非法: n=%d data=%d", n, len(data))
+	}
 	if err := os.WriteFile(env.partPath(target), data[:n], 0o644); err != nil {
 		env.t.Fatalf("预置半截文件失败: %v", err)
 	}
@@ -230,12 +235,6 @@ func (env *testEnv) seedPart(target string, data []byte, n int) {
 	digest := ""
 	if i := strings.Index(target, "/blobs/"); i >= 0 {
 		digest = target[i+len("/blobs/"):]
-	}
-	// 只有传入的 data 确为目标 digest 对应的原文（校验摘要求值一致）时才写入可信元数据；
-	// 用与目标不符的毒数据预置半截时故意不写元数据（模拟旧版本/来源不明的毒半截）。
-	fullSum := sha256.Sum256(data)
-	if digest != "sha256:"+hex.EncodeToString(fullSum[:]) {
-		return
 	}
 	c, err := cache.New(env.dir)
 	if err != nil {
@@ -309,9 +308,12 @@ func upstreamRangeCapable(t *testing.T, data []byte) *upstreamRecord {
 	t.Helper()
 	u := &upstreamRecord{hits: &hitsCounter{}}
 	u.srv = newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		u.hits.Add(1)
+		isProbe := r.Header.Get(proxy.PartProbeHeader) == "1"
+		if !isProbe {
+			u.hits.Add(1)
+		}
 		rng := r.Header.Get("Range")
-		if rng != "" {
+		if rng != "" && !isProbe {
 			u.ranges.Add(1)
 			u.lastRange.Store(rng)
 		}
@@ -341,12 +343,15 @@ func upstreamPacedRange(t *testing.T, data []byte, chunk int, delay time.Duratio
 	t.Helper()
 	u := &upstreamRecord{hits: &hitsCounter{}}
 	u.srv = newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		u.hits.Add(1)
+		isProbe := r.Header.Get(proxy.PartProbeHeader) == "1"
+		if !isProbe {
+			u.hits.Add(1)
+		}
 		start, _ := parseTestRange(r.Header.Get("Range"), len(data))
 		if start < 0 {
 			start = 0
 		}
-		if rng := r.Header.Get("Range"); rng != "" {
+		if rng := r.Header.Get("Range"); rng != "" && !isProbe {
 			u.ranges.Add(1)
 			u.lastRange.Store(rng)
 		}
@@ -379,7 +384,10 @@ func upstreamCustom(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *
 	t.Helper()
 	hits := &hitsCounter{}
 	srv := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		// 半截前缀内容校验探测请求不计入既有「业务回源次数」断言（由专门用例覆盖）。
+		if r.Header.Get(proxy.PartProbeHeader) != "1" {
+			hits.Add(1)
+		}
 		handler(w, r)
 	})
 	return srv, hits

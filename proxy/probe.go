@@ -275,7 +275,7 @@ func probeHardFailReason(res *probeResult, pathTarget bool) string {
 //
 // 返回 (结果, 错误)：res 非 nil 时资源所有权移交调用方。eff 为该请求「规则 ?? 全局」
 // 合并生效配置，保留在签名中维持调用方语义（尝试级取值已全部随 cand 传入）。
-func (s *Server) startUpstream(parent context.Context, r *http.Request, cand candidate, eff config.Options, rangeHeader string, onWatchdog func(*progressWatchdog), onHeaders func()) (res *probeResult, err error) {
+func (s *Server) startUpstream(parent context.Context, r *http.Request, cand candidate, eff config.Options, rangeHeader string, onWatchdog func(*progressWatchdog), onHeaders func(), extraHeaders ...map[string]string) (res *probeResult, err error) {
 	if cand.selfRef {
 		// 自引用候选（展开结果指向本次请求自身，如 docker 规则的 template: $1——入站
 		// Host 就是本代理）：回源等于请求本代理自己、必然递归成环，绝不发起上游请求。
@@ -324,6 +324,13 @@ func (s *Server) startUpstream(parent context.Context, r *http.Request, cand can
 	// rangeHeader 非空时覆盖客户端透传的 Range（慢速升级续传按当前进度精确请求剩余区间）
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
+	}
+	// 内部附加请求头（例如半截前缀内容校验探测标记）：在透传白名单之后设置，避免被
+	// 白名单过滤；只影响本次上游请求，鉴权 token dance 复用克隆头同样保留。
+	for _, hs := range extraHeaders {
+		for k, v := range hs {
+			req.Header.Set(k, v)
+		}
 	}
 
 	// 按该候选生效的 (代理, connect-timeout, insecure) 三元组选择客户端：

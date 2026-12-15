@@ -420,6 +420,47 @@ func (s *Server) noteCandidateFailure(candURL string, eff config.Options) {
 		"until", until.Format(time.RFC3339))
 }
 
+// recordContentFailure 记录一次候选「内容摘要不符」（上游返回了错误内容）：立即打开
+// 熔断冷却（不等待连续失败阈值），冷却期内排到候选顺序最后（仍会最后尝试，路径目标
+// 没有直连回退不能物理删除候选）。冷却时长取配置，配置关闭时兜底 10 分钟。
+func (st *candidateSpeedStore) recordContentFailure(key string, eff config.Options, now time.Time) (until time.Time, opened bool) {
+	if st == nil {
+		return time.Time{}, false
+	}
+	cooldown := eff.URLRedirectBreakerCooldown
+	if cooldown <= 0 {
+		cooldown = 10 * time.Minute
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	stat := st.ensureLocked(key, now)
+	stat.consecutiveFailures++
+	stat.lastFailureAt = now
+	if stat.breakerUntil.IsZero() || !now.Before(stat.breakerUntil) {
+		stat.breakerUntil = now.Add(cooldown)
+		return stat.breakerUntil, true
+	}
+	return stat.breakerUntil, false
+}
+
+// noteCandidateContentFailure 记录候选返回内容与目标 digest 不符（毒内容）：立即熔断
+// 并留 Error 级日志，避免后续请求再次优先选中该坏源（至少第二次不再撞同一坏源）。
+func (s *Server) noteCandidateContentFailure(candURL string, eff config.Options, actualDigest string) {
+	if s.speed == nil || strings.TrimSpace(candURL) == "" || candURL == "part-resume" {
+		return
+	}
+	key := candidateSpeedKey(candURL)
+	until, opened := s.speed.recordContentFailure(key, eff, s.speed.nowTime())
+	if !opened {
+		return
+	}
+	s.log.Error("候选内容摘要不符，已立即熔断（冷却期内排到候选顺序最后，避免再次优先选到坏源）",
+		"candidate", truncate(candURL, 300),
+		"host", key,
+		"actual_digest", actualDigest,
+		"cooldown_until", until.Format(time.RFC3339))
+}
+
 // noteCandidateSuccess 记录一次候选成功：连续失败清零、熔断立即解除。
 // 若本次成功解除了一个正在冷却中的熔断，输出 Info 级「候选熔断恢复」日志。
 func (s *Server) noteCandidateSuccess(candURL string, eff config.Options) {

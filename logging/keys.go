@@ -185,6 +185,7 @@ var logKeyZh = map[string]string{
 	"samples":              "样本数",
 	"min_samples":          "样本数下限",
 	"consecutive_failures": "连续失败数",
+	"cooldown_until":       "冷却截止时间",
 	"cooldown":             "冷却时长",
 	"until":                "冷却截止",
 

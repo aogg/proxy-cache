@@ -157,23 +157,30 @@ func (u *blobConcUpstream) activeOf() int {
 
 // ServeHTTP 按 Range 头分流 206 / 200（语义见类型注释）。
 func (u *blobConcUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	isProbe := r.Header.Get(PartProbeHeader) == "1"
 	u.mu.Lock()
-	u.hits++
-	u.active++
+	if !isProbe {
+		u.hits++
+		u.active++
+	}
 	data, chunk, delay, noLength, ignoreRange := u.data, u.chunk, u.delay, u.noLength, u.ignoreRange
 	rng := r.Header.Get("Range")
 	path := r.URL.Path
-	u.pathHits[path]++
-	if rng != "" {
-		u.ranges = append(u.ranges, rng)
-		u.pathRanges[path] = append(u.pathRanges[path], rng)
+	if !isProbe {
+		u.pathHits[path]++
+		if rng != "" {
+			u.ranges = append(u.ranges, rng)
+			u.pathRanges[path] = append(u.pathRanges[path], rng)
+		}
 	}
 	u.mu.Unlock()
-	defer func() {
-		u.mu.Lock()
-		u.active--
-		u.mu.Unlock()
-	}()
+	if !isProbe {
+		defer func() {
+			u.mu.Lock()
+			u.active--
+			u.mu.Unlock()
+		}()
+	}
 	if len(data) == 0 {
 		http.NotFound(w, r)
 		return
@@ -181,6 +188,20 @@ func (u *blobConcUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 
 	if rng != "" && !ignoreRange {
+		if isProbe {
+			// 内容校验探测：精确区间 206 + 原文切片，不计入既有计数/慢速节拍。
+			start, end := parseBytesRange(rng, len(data))
+			if start < 0 || end < start {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			body := data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body)
+			return
+		}
 		start, end := parseBytesRange(rng, len(data))
 		if start < 0 || end < start {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(data)))

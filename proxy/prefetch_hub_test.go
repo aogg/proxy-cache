@@ -132,8 +132,11 @@ func hubFlush(w http.ResponseWriter) {
 // serveBlob 处理 blob 请求（计数、闸门与分块写出，见类型注释）。
 func (u *hubUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	digest := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-	u.rec.enter(digest)
-	defer u.rec.leave()
+	isProbe := r.Header.Get(PartProbeHeader) == "1"
+	if !isProbe {
+		u.rec.enter(digest)
+		defer u.rec.leave()
+	}
 	nth := u.rec.calls(digest) // enter 已计数：1 = 本次为该 digest 的首路请求
 
 	u.mu.Lock()
@@ -545,9 +548,9 @@ func TestPrefetchHubFailureBroadcast(t *testing.T) {
 			t.Fatalf("失败阶段上游应仅首路 1 次回源, got %d", n)
 		}
 
-		// 客户端 GET #1：hub 无条目 → 撞上半截走续传立即响应（合成头 commit + 回放本地
-		// 前缀）；续传探测被上游 200 拒绝（不支持 Range）→ 安全中断截断本次响应、丢弃
-		// 半截（已回放的前缀字节是合法内容前缀，绝无错位）
+		// 客户端 GET #1：hub 无条目 → 撞上半截走续传；前缀内容级校验探测被上游 200
+		// 拒绝（不支持 Range）→ 丢弃半截并在本次请求内降级干净全量回源（已 commit 的
+		// RESUME 响应直接写完整正确原文，绝不回放未校验前缀）。
 		w := httptest.NewRecorder()
 		fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
 		if w.Code != http.StatusOK {
@@ -556,14 +559,17 @@ func TestPrefetchHubFailureBroadcast(t *testing.T) {
 		if got := w.Header().Get("X-Cache"); got != resumeCacheStatus {
 			t.Errorf("续传立即响应 X-Cache = %q, want %q", got, resumeCacheStatus)
 		}
-		if w.Body.Len() == 0 || !strings.HasPrefix(string(content), w.Body.String()) {
-			t.Errorf("截断 body 应为上游原文的已回放前缀（got %d 字节）", w.Body.Len())
+		if w.Body.String() != string(content) {
+			t.Errorf("安全降级后 body 应为完整正确原文（got %d 字节, want %d 字节）", w.Body.Len(), len(content))
 		}
 		if _, err := os.Stat(fx.disk.PartPath(key)); !errors.Is(err, fs.ErrNotExist) {
-			t.Error("续传被 200 拒绝（invalid）后半截应已丢弃")
+			t.Error("校验失败后半截应已丢弃")
+		}
+		if e, ok := fx.disk.Get(key); !ok || string(e.Body) != string(content) {
+			t.Error("本请求内干净全量回源应写入完整正确缓存")
 		}
 
-		// docker 重试 GET #2（无半截）：干净全量回源拿到完整 body 并写缓存（自愈闭环）
+		// docker 重试 GET #2：直接命中缓存，不再打上游
 		w2 := httptest.NewRecorder()
 		fx.s.ServeHTTP(w2, prefetchBlobTestRequest(name, digest))
 		if w2.Code != http.StatusOK {
@@ -572,15 +578,16 @@ func TestPrefetchHubFailureBroadcast(t *testing.T) {
 		if w2.Body.String() != string(content) {
 			t.Errorf("重试 body 与上游原文不一致（got %d 字节, want %d 字节）", w2.Body.Len(), len(content))
 		}
-		// 3 路 = 首路预取失败（半截已保留）+ 客户端 GET #1 的续传探测（被 200 拒绝判
-		// invalid、安全中断截断）+ 重试 GET #2 的干净全量回源。
-		//（docker-partial-resume-enabled 默认开启后，预取失败保留半截使客户端 GET 多出
-		// 一路续传探测；安全中断后由重试拿完整 body，数据语义不变，见 partial_resume.go）
-		if n := fx.reg.rec.calls(digest); n != 3 {
-			t.Errorf("上游应共 3 路回源（首路预取失败 + 续传探测被 200 拒绝 + 重试全量成功）, got %d", n)
+		if got := w2.Header().Get("X-Cache"); got != "HIT" {
+			t.Errorf("重试应命中缓存 X-Cache=HIT, got %q", got)
+		}
+		// 2 路业务回源 = 首路预取失败（半截已保留）+ 客户端 GET #1 校验失败后的干净全量
+		// 回源（前缀探测请求不计入业务回源计数）。
+		if n := fx.reg.rec.calls(digest); n != 2 {
+			t.Errorf("上游应共 2 路业务回源（首路预取失败 + GET #1 干净全量）, got %d", n)
 		}
 		if _, ok := fx.disk.Get(key); !ok {
-			t.Error("重试全量回源成功后应写入缓存")
+			t.Error("干净全量回源成功后应写入缓存")
 		}
 	})
 

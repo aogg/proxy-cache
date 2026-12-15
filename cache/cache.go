@@ -34,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -287,6 +288,11 @@ func (e *Entry) Close() error {
 type Cache struct {
 	// dir 缓存目录（初始化后只读）。
 	dir string
+	// partLocksMu 保护 partLocks 的并发访问与惰性补建。
+	partLocksMu sync.Mutex
+	// partLocks blob 半截文件的按 key 写锁注册表：串行化同一 key 的半截文件写侧、
+	// 校验、删除与后台清理（Clean / RemovePart 同样持锁，杜绝 TOCTOU 与并发删写）。
+	partLocks map[string]*sync.Mutex
 }
 
 // New 创建缓存目录并返回 Cache 实例。
@@ -297,7 +303,23 @@ func New(dir string) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建缓存目录 %s 失败: %w", dir, err)
 	}
-	return &Cache{dir: dir}, nil
+	return &Cache{dir: dir, partLocks: make(map[string]*sync.Mutex)}, nil
+}
+
+// PartLock 返回 key 对应的半截文件互斥锁（无则创建）：同一 cache 实例内所有半截
+// 文件写侧操作、校验与删除（含 RemovePart / Clean）共用这把锁。
+func (c *Cache) PartLock(key string) *sync.Mutex {
+	c.partLocksMu.Lock()
+	defer c.partLocksMu.Unlock()
+	if c.partLocks == nil {
+		c.partLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := c.partLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		c.partLocks[key] = m
+	}
+	return m
 }
 
 // Dir 返回缓存目录路径。
@@ -320,12 +342,13 @@ func (c *Cache) path(key string) string { return filepath.Join(c.dir, key) }
 // 半截文件内容 = 该 blob 已下载前缀的原文（无缓存文件头），文件大小即已下载字节数。
 func (c *Cache) PartPath(key string) string { return filepath.Join(c.dir, partPrefix+key) }
 
-// PartMetaVersion 半截文件校验元数据的当前格式版本。
-const PartMetaVersion = 1
+// PartMetaVersion 半截文件校验元数据的当前格式版本（v2：去掉明文来源 URL，仅留脱敏来源主机）。
+const PartMetaVersion = 2
 
 // PartMeta 半截文件校验元数据（与 .part-<key> 同目录的 .partmeta-<key> 侧车文件）。
-// 只有元数据存在、版本/缓存键/长度/摘要全部与磁盘实际字节一致时，半截才可信可复用；
-// 缺失/不匹配视为来源不可信（旧版本残留、写入被篡改或截断）。
+// 元数据存在、版本/缓存键/目标 digest/长度/摘要全部与磁盘实际字节一致只是「本地完整性」
+// 前提（证明 sidecar 与 part 自身自洽），**不能证明前缀属于目标 digest 内容**；复用前
+// 还必须经 proxy 层向上游 Range 样本对账的内容级校验。缺失/不匹配视为不可复用。
 type PartMeta struct {
 	// Version 元数据格式版本（当前 PartMetaVersion）。
 	Version int `json:"version"`
@@ -337,8 +360,8 @@ type PartMeta struct {
 	Size int64 `json:"size"`
 	// SHA256 上述 Size 字节前缀的 sha256 十六进制摘要（小写）。
 	SHA256 string `json:"sha256"`
-	// Source 可选观测来源（续传命中的候选 URL）。
-	Source string `json:"source,omitempty"`
+	// SourceHost 可选观测来源（仅脱敏后的 scheme://host[:port]，绝不落盘完整 URL/token/query/userinfo）。
+	SourceHost string `json:"source_host,omitempty"`
 	// UpdatedAt 元数据最后更新时间（Unix 秒）。
 	UpdatedAt int64 `json:"updated_at,omitempty"`
 }
@@ -379,19 +402,22 @@ func (c *Cache) WritePartMeta(key string, m PartMeta) error {
 }
 
 // ReadPartMeta 读取半截校验元数据；文件不存在或格式非法返回错误。
+// 单次打开 + LimitReader 读取（避免 stat→ReadFile 之间的文件被替换竞态与无界读取）。
 func (c *Cache) ReadPartMeta(key string) (PartMeta, error) {
 	var m PartMeta
 	path := c.PartMetaPath(key)
-	st, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return m, err
 	}
-	if st.Size() <= 0 || st.Size() > 64*1024 {
-		return m, fmt.Errorf("半截元数据文件大小异常（%d）", st.Size())
+	defer f.Close()
+	const maxPartMetaLen = 64 * 1024
+	data, rerr := io.ReadAll(io.LimitReader(f, maxPartMetaLen+1))
+	if rerr != nil {
+		return m, rerr
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return m, err
+	if len(data) <= 0 || len(data) > maxPartMetaLen {
+		return m, fmt.Errorf("半截元数据文件大小异常（%d）", len(data))
 	}
 	if err := json.Unmarshal(data, &m); err != nil {
 		return m, fmt.Errorf("解析半截元数据失败: %w", err)
@@ -402,6 +428,9 @@ func (c *Cache) ReadPartMeta(key string) (PartMeta, error) {
 // PartSize 返回半截文件当前大小（字节）；文件不存在返回 ok=false。并发语义：调用方
 // （proxy 包）以按 key 的写锁串行化半截文件的写侧操作，本读取仅作快照观测。
 func (c *Cache) PartSize(key string) (int64, bool) {
+	mu := c.PartLock(key)
+	mu.Lock()
+	defer mu.Unlock()
 	st, err := os.Stat(c.PartPath(key))
 	if err != nil {
 		return 0, false
@@ -413,6 +442,15 @@ func (c *Cache) PartSize(key string) (int64, bool) {
 // Clean 的孤儿清理规则兜底，不影响主流程）。调用时机：对应 blob 正式缓存条目落盘后
 // （半截使命完成）或半截判定不可续传需丢弃时。
 func (c *Cache) RemovePart(key string) {
+	mu := c.PartLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+	c.RemovePartLocked(key)
+}
+
+// RemovePartLocked 与 RemovePart 同语义，但要求调用方已持有 PartLock(key)（避免
+// 同一把锁重入死锁）：供 proxy 在持有半截写锁的临界区内一并清理 part + meta 用。
+func (c *Cache) RemovePartLocked(key string) {
 	if err := os.Remove(c.PartPath(key)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		slog.Warn("删除 blob 半截文件失败", "file", c.PartPath(key), "err", err)
 	}
@@ -886,26 +924,25 @@ func (c *Cache) Clean() int {
 		// 即删除；活跃下载/续传中的半截文件持续追加写入、mtime 新鲜，不受影响。
 		// 内容为前缀原文（无缓存文件头），不走下方条目解析分支。
 		if strings.HasPrefix(name, partPrefix) {
-			info, ierr := de.Info()
+			key := strings.TrimPrefix(name, partPrefix)
+			// 与 proxy 写侧共用分 key 锁：删除前在同一把锁内复查，避免删掉刚被续传
+			// 写入/校验的新半截（TOCTOU），也避免与 RemovePart 并发。
+			mu := c.PartLock(key)
+			mu.Lock()
+			info, ierr := os.Stat(full)
 			if ierr == nil && (info.Size() == 0 || now.Sub(info.ModTime()) >= partMaxAge) {
-				if rmErr := os.Remove(full); rmErr == nil {
-					removed++
-				} else if !errors.Is(rmErr, fs.ErrNotExist) {
-					slog.Warn("清理 blob 半截文件失败", "file", full, "err", rmErr)
-				}
-				// 半截随清理删除时一并移除其校验元数据
-				key := strings.TrimPrefix(name, partPrefix)
-				if rmErr := os.Remove(c.PartMetaPath(key)); rmErr == nil {
-					removed++
-				} else if !errors.Is(rmErr, fs.ErrNotExist) {
-					slog.Warn("清理 blob 半截元数据失败", "file", c.PartMetaPath(key), "err", rmErr)
-				}
+				// 同一 key 的 part + meta 作为一次清理计数（不重复 removed++）
+				c.RemovePartLocked(key)
+				removed++
 			}
+			mu.Unlock()
 			continue
 		}
 		// blob 半截校验元数据（.partmeta-<key>）：对应半截不存在即孤儿，清理掉
 		if strings.HasPrefix(name, partMetaPrefix) {
 			key := strings.TrimPrefix(name, partMetaPrefix)
+			mu := c.PartLock(key)
+			mu.Lock()
 			if _, serr := os.Stat(c.PartPath(key)); errors.Is(serr, fs.ErrNotExist) {
 				if rmErr := os.Remove(full); rmErr == nil {
 					removed++
@@ -913,6 +950,7 @@ func (c *Cache) Clean() int {
 					slog.Warn("清理 blob 半截元数据失败", "file", full, "err", rmErr)
 				}
 			}
+			mu.Unlock()
 			continue
 		}
 		// 逐个解析条目元信息（不读正文），过期或损坏即删除

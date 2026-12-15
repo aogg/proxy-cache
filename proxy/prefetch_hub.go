@@ -852,6 +852,7 @@ func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest st
 				// 须在 fail（finishFailed 清理临时文件）之前改名——改名后旧临时文件名已
 				// 不存在，finishFailed 的清理按 ErrNotExist 静默跳过，无副作用
 				if s.cfg != nil && s.cfg.GlobalDockerPartialResumeEnabled() {
+					labels.sourceHost = partSourceHost(res.url)
 					s.keepPrefetchPartial(disk, key, tmp.Name(), ent.writtenOf(), labels)
 				}
 				// 读上游失败：广播 failed（半截数据绝不入库），Error 留痕
