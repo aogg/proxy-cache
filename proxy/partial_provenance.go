@@ -396,8 +396,8 @@ func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http
 	probeCtx, cancel := context.WithTimeout(ctx, phaseLimit)
 	defer cancel()
 	var testHeaders map[string]string
-	if s.partProbeHeaders != nil {
-		testHeaders = s.partProbeHeaders()
+	if hook := s.partProbeHeadersHook(); hook != nil {
+		testHeaders = hook()
 	}
 	requests := 0
 	for _, sm := range samples {

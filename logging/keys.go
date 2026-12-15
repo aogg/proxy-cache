@@ -165,9 +165,10 @@ var logKeyZh = map[string]string{
 	"interval":  "汇总间隔",
 
 	// 错误
-	"err":   "错误",
-	"error": "错误信息",
-	"panic": "异常",
+	"err":     "错误",
+	"error":   "错误信息",
+	"panic":   "异常",
+	"ctx_err": "上下文错误",
 
 	// 多源并发补充（时间驱动 blob-concurrency-interval 与判速触发共用）
 	"alive_sources":   "存活源数",

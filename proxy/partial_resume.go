@@ -214,11 +214,13 @@ func partialSinkOf(all []partialSink) *partialSink {
 	return &all[0]
 }
 
-// renamePartFile 半截正文文件改名入口（默认 os.Rename；仅测试经 Server.partRename
-// 注入改名失败分支用，避免包级可变全局）。
+// renamePartFile 半截正文文件改名入口（默认 os.Rename；仅测试经 Server.SetPartRenameForTest
+// 注入改名失败分支用，避免包级可变全局；读钩子时持读锁，测试运行中动态注入也不 race）。
 func (s *Server) renamePartFile(oldpath, newpath string) error {
-	if s != nil && s.partRename != nil {
-		return s.partRename(oldpath, newpath)
+	if s != nil {
+		if rename := s.partRenameHook(); rename != nil {
+			return rename(oldpath, newpath)
+		}
 	}
 	return os.Rename(oldpath, newpath)
 }
@@ -280,8 +282,13 @@ func partTokenForFile(f *os.File) partDeleteToken {
 
 // capturePartDeleteToken 在下载开始前抓取半截身份快照（client/prefetch 路径用）：
 // 开始时无半截 → snapshot=nil（之后并发新保存的半截一律不删）。
+// 无半截时先 os.Stat 直接返回，绝不调用 PartLock（避免在 partLocks 中新建并永久保留
+// 无半截 key 的锁条目）；有半截才加锁抓取，保持删除身份核对语义不变。
 func capturePartDeleteToken(disk *cache.Cache, key string) partDeleteToken {
 	if disk == nil {
+		return partDeleteToken{captured: true}
+	}
+	if _, err := os.Stat(disk.PartPath(key)); err != nil {
 		return partDeleteToken{captured: true}
 	}
 	mu := disk.PartLock(key)
@@ -310,6 +317,11 @@ func snapshotPartLocked(disk *cache.Cache, key string) *partSnapshot {
 //     快照为 nil（开始时无半截）一律不删；未捕获令牌（历史定参调用）现场抓快照后删。
 func (s *Server) safeRemovePart(disk *cache.Cache, key string, tok partDeleteToken) bool {
 	if disk == nil {
+		return false
+	}
+	// 开始时无半截（captured 且 snapshot=nil）：没有可删目标，直接返回且不调用 PartLock
+	//（避免无半截请求的 finalize 在 partLocks 中留下 key 条目）。
+	if tok.file == nil && tok.captured && tok.snapshot == nil {
 		return false
 	}
 	mu := disk.PartLock(key)

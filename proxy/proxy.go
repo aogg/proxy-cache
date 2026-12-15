@@ -139,20 +139,50 @@ type Server struct {
 	// 大 blob 不整份读进内存）——生产恒走默认强校验；仅测试注入 stub（既有夹具的 digest
 	// 常量与内容无关，见各 *_test.go 构造器；防毒缓存回归测试还原 nil 走真校验）。
 	blobDigestVerify func(body []byte, digest string) (string, bool)
+	// partHookMu 保护测试注入钩子（partProbeHeaders / partRename）的并发读写：
+	// 新 Server 在 New 时零值恒为 nil（生产不发送任何内部头）；测试若在服务运行中动态
+	// 注入钩子，经锁读写避免与请求 goroutine 产生数据竞争。
+	partHookMu sync.RWMutex
 	// partProbeHeaders 半截前缀抽样探测的附加请求头钩子（仅测试注入；生产恒为 nil，
 	// 绝不给真实上游附加任何内部标记头）：由测试夹具调用 SetPartProbeHeadersForTest
 	// 为单个 Server 注入，避免包级可变全局在并行/遗留后台 goroutine 下竞态或污染。
+	// 读写必须经 partProbeHeadersHook / SetPartProbeHeadersForTest（持 partHookMu）。
 	partProbeHeaders func() map[string]string
 	// partRename 半截正文文件改名入口（nil = os.Rename；仅测试注入改名失败分支用）：
-	// 同样收敛为 Server 字段而非包级可变全局，避免测试间竞态/污染。
+	// 同样收敛为 Server 字段而非包级可变全局，避免测试间竞态/污染；读写须经
+	// partRenameHook / SetPartRenameForTest（持 partHookMu）。
 	partRename func(oldpath, newpath string) error
 }
 
 // SetPartProbeHeadersForTest 仅测试用：为本 Server 注入半截前缀抽样探测的附加请求头
 // 钩子（假上游据此识别探测请求）。生产代码绝不调用；nil（零值）即不附加任何额外头，
-// 不向真实上游暴露内部探测标记。
+// 不向真实上游暴露内部探测标记。持写锁更新，允许测试在服务运行中安全注入/清除。
 func (s *Server) SetPartProbeHeadersForTest(fn func() map[string]string) {
+	s.partHookMu.Lock()
 	s.partProbeHeaders = fn
+	s.partHookMu.Unlock()
+}
+
+// partProbeHeadersHook 读取探测附加头钩子（持读锁返回函数值；nil = 不附加任何内部头）。
+func (s *Server) partProbeHeadersHook() func() map[string]string {
+	s.partHookMu.RLock()
+	defer s.partHookMu.RUnlock()
+	return s.partProbeHeaders
+}
+
+// SetPartRenameForTest 仅测试用：为本 Server 注入半截正文改名入口（nil 恢复默认
+// os.Rename）。生产代码绝不调用；持写锁更新，运行中注入也不 race。
+func (s *Server) SetPartRenameForTest(fn func(oldpath, newpath string) error) {
+	s.partHookMu.Lock()
+	s.partRename = fn
+	s.partHookMu.Unlock()
+}
+
+// partRenameHook 读取半截正文改名入口（持读锁返回函数值；nil = 使用 os.Rename）。
+func (s *Server) partRenameHook() func(oldpath, newpath string) error {
+	s.partHookMu.RLock()
+	defer s.partHookMu.RUnlock()
+	return s.partRename
 }
 
 // New 创建 Server：预编译全局/各域名规则及其 url-redirect 候选对象用到的上游代理客户端
@@ -610,7 +640,15 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// 主路径的回源，写缓存日志统一标注 source=client（续传执行方 / 预取写缓存各自
 	// 直调 finalizeFetchEntry 并标注 resume / prefetch）。半截删除身份在下载开始前
 	// 抓取：只清理本次开始时已存在且未被并发改写的半截，绝不误删并发新保存的半截。
-	partTok := capturePartDeleteToken(disk, key)
+	// 仅 docker blob 目标且确实存在半截文件时才抓取身份快照：非 blob / 无半截请求
+	// 零额外开销、不创建 partLocks 锁表条目（capturePartDeleteToken 内部先 os.Stat）；非 blob
+	// 的 partTok 为已捕获的空快照（captured=true, snapshot=nil），finalize 不会删除任何半截。
+	partTok := partDeleteToken{captured: true}
+	if disk != nil {
+		if _, isBlob := parseDockerBlobTarget(target); isBlob {
+			partTok = capturePartDeleteToken(disk, key)
+		}
+	}
 	finalize := func(ent *cache.Entry) {
 		s.finalizeFetchEntry(r, key, target, ent, eff, disk, dockerLogSourceClient, partTok)
 	}

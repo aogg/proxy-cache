@@ -871,7 +871,7 @@ func TestNoteCandidateContentFailureRespectsSpeedAwareOff(t *testing.T) {
 // 旧好进度）；无旧 part 时按 fail-closed 回收新 meta，不留下失配半截。
 func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 	s := newPartialTestServer(t)
-	origRename := s.partRename
+	origRename := s.partRenameHook()
 	digest := "sha256:rename-failure-test"
 
 	t.Run("save旧半截保留", func(t *testing.T) {
@@ -888,7 +888,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读旧 meta 失败: %v", err)
 		}
-		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.SetPartRenameForTest(func(oldpath, newpath string) error { return errors.New("injected rename failure") })
 		newData := hubBlobContent(0xa2, 2048)
 		if s.savePartialPart(disk, key, newData, dockerLogInfo{digest: digest}) {
 			t.Fatal("rename 失败不应算新半截保留成功")
@@ -912,7 +912,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("cache.New: %v", err)
 		}
 		key := "k-save-rename-fail-none"
-		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.SetPartRenameForTest(func(oldpath, newpath string) error { return errors.New("injected rename failure") })
 		if s.savePartialPart(disk, key, hubBlobContent(0xa3, 1024), dockerLogInfo{digest: digest}) {
 			t.Fatal("rename 失败不应算保留成功")
 		}
@@ -925,7 +925,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 	})
 
 	t.Run("prefetch旧半截保留", func(t *testing.T) {
-		s.partRename = origRename
+		s.SetPartRenameForTest(origRename)
 		disk, err := cache.New(t.TempDir())
 		if err != nil {
 			t.Fatalf("cache.New: %v", err)
@@ -948,7 +948,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("写临时文件失败: %v", err)
 		}
 		_ = tmp.Close()
-		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.SetPartRenameForTest(func(oldpath, newpath string) error { return errors.New("injected rename failure") })
 		s.keepPrefetchPartial(disk, key, tmp.Name(), int64(len(newData)), dockerLogInfo{digest: digest})
 		got, err := os.ReadFile(disk.PartPath(key))
 		if err != nil || !bytes.Equal(got, old) {
@@ -966,7 +966,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 		}
 	})
 	t.Run("prefetch无旧半截回收meta", func(t *testing.T) {
-		s.partRename = origRename
+		s.SetPartRenameForTest(origRename)
 		disk, err := cache.New(t.TempDir())
 		if err != nil {
 			t.Fatalf("cache.New: %v", err)
@@ -981,7 +981,7 @@ func TestPartRenameFailurePreservesOldPartialAndMeta(t *testing.T) {
 			t.Fatalf("写临时文件失败: %v", err)
 		}
 		_ = tmp.Close()
-		s.partRename = func(oldpath, newpath string) error { return errors.New("injected rename failure") }
+		s.SetPartRenameForTest(func(oldpath, newpath string) error { return errors.New("injected rename failure") })
 		s.keepPrefetchPartial(disk, key, tmp.Name(), int64(len(data)), dockerLogInfo{digest: digest})
 		if _, err := os.Stat(disk.PartPath(key)); !os.IsNotExist(err) {
 			t.Error("prefetch 无旧半截 rename 失败不得留下新 part")
@@ -1110,7 +1110,7 @@ func TestProbeRequestDoesNotSendInternalMarkerInProduction(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	s := newPartialTestServer(t)
-	s.partProbeHeaders = nil // 生产路径：零值 nil 不附加任何探测标记头
+	s.SetPartProbeHeadersForTest(nil) // 生产路径：零值 nil 不附加任何探测标记头
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/v2/demo/app/blobs/sha256:aa", nil)
 	cand := candidate{url: srv.URL + "/blob"}
 	samples := []prefixSample{{off: 0, data: append([]byte(nil), data...)}}

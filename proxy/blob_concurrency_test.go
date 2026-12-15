@@ -369,7 +369,7 @@ func newBlobConcFixture(t *testing.T, mutate func(*config.Config)) *blobConcFixt
 	if err != nil {
 		t.Fatalf("New() 意外报错: %v", err)
 	}
-	s.partProbeHeaders = testPartProbeHeaders
+	s.SetPartProbeHeadersForTest(testPartProbeHeaders)
 	disk, err := cache.New(cacheDir)
 	if err != nil {
 		t.Fatalf("cache.New() 意外报错: %v", err)
@@ -396,7 +396,7 @@ func newBlobConcDirectServer(t *testing.T, log *blobConcLog) (*Server, *cache.Ca
 	if err != nil {
 		t.Fatalf("New() 意外报错: %v", err)
 	}
-	s.partProbeHeaders = testPartProbeHeaders
+	s.SetPartProbeHeadersForTest(testPartProbeHeaders)
 	disk, err := cache.New(cacheDir)
 	if err != nil {
 		t.Fatalf("cache.New() 意外报错: %v", err)

@@ -217,7 +217,7 @@ func newHubFixture(t *testing.T, enabled *bool) *hubFixture {
 	if err != nil {
 		t.Fatalf("New() 意外报错: %v", err)
 	}
-	s.partProbeHeaders = testPartProbeHeaders
+	s.SetPartProbeHeadersForTest(testPartProbeHeaders)
 	disk, err := cache.New(cacheDir)
 	if err != nil {
 		t.Fatalf("cache.New() 意外报错: %v", err)
@@ -1036,5 +1036,169 @@ func TestPrefetchHubClientDisconnectPrefetchContinues(t *testing.T) {
 	}
 	if !bytes.Equal(e.Body, content) {
 		t.Errorf("缓存 body 与上游原文不一致（got %d 字节, want %d 字节）", len(e.Body), len(content))
+	}
+}
+
+// TestWaitPrefixReadyContextAndReasons 审查 M-2 回归：waitPrefixReady 必须支持 ctx 取消
+// 立即唤醒（区分 canceled 与 timeout），并保留校验成功 / 失败 / 超时全部唤醒路径。
+func TestWaitPrefixReadyContextAndReasons(t *testing.T) {
+	hub := newPrefetchStreamHub()
+
+	t.Run("ctx取消及时返回canceled", func(t *testing.T) {
+		ent := hub.registerResume("k-cancel", "prefetch-hub", prefetchName, prefetchDigestLayer1, 8, quietLogger())
+		ctx, cancel := context.WithCancel(context.Background())
+		type waitResult struct {
+			ready, ok bool
+			reason    string
+		}
+		resCh := make(chan waitResult, 1)
+		go func() {
+			ready, ok, reason := ent.waitPrefixReady(ctx, 5*time.Second)
+			resCh <- waitResult{ready: ready, ok: ok, reason: reason}
+		}()
+		time.Sleep(20 * time.Millisecond) // 确认等待方已进入 select 等待
+		cancelStart := time.Now()
+		cancel()
+		var res waitResult
+		select {
+		case res = <-resCh:
+		case <-time.After(time.Second):
+			t.Fatal("ctx 取消后 waitPrefixReady 未及时返回（应被 ctx.Done 立即唤醒）")
+		}
+		if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+			t.Errorf("ctx 取消到返回耗时 %s，过长（应立即唤醒）", elapsed)
+		}
+		if res.ready || res.ok || res.reason != "canceled" {
+			t.Errorf("取消返回 = (ready=%v ok=%v reason=%q), want (false false \"canceled\")", res.ready, res.ok, res.reason)
+		}
+	})
+
+	t.Run("超时返回timeout", func(t *testing.T) {
+		ent := hub.registerResume("k-timeout", "prefetch-hub", prefetchName, prefetchDigestLayer2, 8, quietLogger())
+		start := time.Now()
+		ready, ok, reason := ent.waitPrefixReady(context.Background(), 30*time.Millisecond)
+		if ready || ok || reason != "timeout" {
+			t.Errorf("超时返回 = (ready=%v ok=%v reason=%q), want (false false \"timeout\")", ready, ok, reason)
+		}
+		if elapsed := time.Since(start); elapsed < 20*time.Millisecond || elapsed > time.Second {
+			t.Errorf("超时耗时 %s，不符合预期（约 30ms）", elapsed)
+		}
+	})
+
+	t.Run("校验失败唤醒返回failed", func(t *testing.T) {
+		ent := hub.registerResume("k-failed", "prefetch-hub", prefetchName, prefetchDigestConfig, 8, quietLogger())
+		resCh := make(chan string, 1)
+		go func() {
+			ready, ok, reason := ent.waitPrefixReady(context.Background(), 5*time.Second)
+			if ready || ok {
+				resCh <- "unexpected-ready"
+				return
+			}
+			resCh <- reason
+		}()
+		time.Sleep(20 * time.Millisecond)
+		ent.finishFailed(errors.New("校验失败"))
+		select {
+		case reason := <-resCh:
+			if reason != "failed" {
+				t.Errorf("失败唤醒 reason = %q, want \"failed\"", reason)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("校验失败（finishFailed 关闭闸门）后等待方未被唤醒")
+		}
+	})
+
+	t.Run("校验通过唤醒返回ready", func(t *testing.T) {
+		ent := hub.registerResume("k-ready", "prefetch-hub", prefetchName, prefetchDigestOther, 8, quietLogger())
+		resCh := make(chan string, 1)
+		go func() {
+			ready, ok, reason := ent.waitPrefixReady(context.Background(), 5*time.Second)
+			if !ready || !ok {
+				resCh <- "unexpected-not-ready"
+				return
+			}
+			resCh <- reason
+		}()
+		time.Sleep(20 * time.Millisecond)
+		ent.markPrefixVerified()
+		select {
+		case reason := <-resCh:
+			if reason != "ready" {
+				t.Errorf("成功唤醒 reason = %q, want \"ready\"", reason)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("校验通过（markPrefixVerified 打开闸门）后等待方未被唤醒")
+		}
+	})
+}
+
+// TestRidealongPrefixGateCancelNoPoisonBytes 审查 M-2 回归：续传条目搭车等待前缀校验
+// 期间客户端断开（请求 ctx 取消）→ 等待方立即返回、终止已 commit 的响应且不输出任何
+// 半截前缀字节、订阅注销无泄漏；校验失败同样立即终止且不输出前缀字节。
+func TestRidealongPrefixGateCancelNoPoisonBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		stop func(ctx context.Context, cancel context.CancelFunc, ent *prefetchStreamEntry)
+	}{
+		{
+			name: "客户端断开ctx取消",
+			stop: func(_ context.Context, cancel context.CancelFunc, _ *prefetchStreamEntry) {
+				cancel()
+			},
+		},
+		{
+			name: "前缀校验失败",
+			stop: func(_ context.Context, _ context.CancelFunc, ent *prefetchStreamEntry) {
+				ent.finishFailed(errors.New("前缀校验失败"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHubFixture(t, nil)
+			name, digest := prefetchName, prefetchDigestLayer1
+			poison := []byte("POISON-PREFIX-MUST-NOT-LEAK")
+			key := prefetchBlobKey(name, digest)
+			if err := os.WriteFile(fx.disk.PartPath(key), poison, 0o644); err != nil {
+				t.Fatalf("写入半截文件失败: %v", err)
+			}
+			ent := fx.s.prefetchHubOrInit().registerResume(key, "prefetch-hub", name, digest, int64(len(poison)), quietLogger())
+			ent.attachFile(nil, fx.disk.PartPath(key))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			target := "v2/" + name + "/blobs/" + digest
+			r := prefetchBlobTestRequest(name, digest).WithContext(ctx)
+			eff := fx.effFor(r, target)
+			cw := newHubCommitRecorder()
+			handledCh := make(chan bool, 1)
+			go func() {
+				handledCh <- fx.s.tryServeFromPrefetchHub(cw, r, key, target, eff, fx.disk, time.Now())
+			}()
+			hubWaitSubCount(t, ent, 1, 2*time.Second)
+			cw.waitCommitted(t, 2*time.Second) // 响应头已 commit，正在等待前缀校验闸门
+
+			stopStart := time.Now()
+			tc.stop(ctx, cancel, ent)
+
+			var handled bool
+			select {
+			case handled = <-handledCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("客户端断开/校验失败后搭车等待方未及时返回（等待闸门未及时唤醒）")
+			}
+			if elapsed := time.Since(stopStart); elapsed > time.Second {
+				t.Errorf("终止到返回耗时 %s，过长（应立即唤醒，不得空等 60~100s 扫描预算）", elapsed)
+			}
+			if !handled {
+				t.Error("已 commit 的搭车响应终止应返回 handled=true")
+			}
+			if body := cw.rec.Body.Bytes(); len(body) != 0 {
+				t.Errorf("前缀未通过校验前不得输出任何半截前缀字节，实际输出 %d 字节: %q", len(body), string(body))
+			}
+			if n := hubSubCount(ent); n != 0 {
+				t.Errorf("搭车终止后订阅应注销（无泄漏）, got %d", n)
+			}
+		})
 	}
 }

@@ -55,6 +55,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -401,9 +402,14 @@ func (e *prefetchStreamEntry) closePrefixGate() {
 }
 
 // waitPrefixReady 等待前缀闸门：返回 ready=true 表示前缀已可回放（调用方按 subscribe
-// 拿到的 prefixLen 读盘）；返回 ok=false 表示条目已失败或等待超时（调用方必须终止响应、
-// 不输出任何前缀字节）。超时只由调用方传入的 timeout 界定，不创建后台 goroutine。
-func (e *prefetchStreamEntry) waitPrefixReady(timeout time.Duration) (ready, ok bool) {
+// 拿到的 prefixLen 读盘）；返回 ok=false 表示条目已失败、等待超时或客户端取消（调用方
+// 必须终止响应、不输出任何前缀字节）。reason 区分结束原因："ready" / "failed" /
+// "timeout" / "canceled"（客户端断开经 ctx.Done 立即唤醒，不再空等到 60~100s 扫描预算）。
+// 超时由调用方传入的 timeout 兜底；不创建后台 goroutine，无泄漏/死锁。
+func (e *prefetchStreamEntry) waitPrefixReady(ctx context.Context, timeout time.Duration) (ready, ok bool, reason string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		timeout = prefetchHubIdleTimeout
 	}
@@ -413,19 +419,22 @@ func (e *prefetchStreamEntry) waitPrefixReady(timeout time.Duration) (ready, ok 
 		e.mu.Lock()
 		if e.prefixReady {
 			e.mu.Unlock()
-			return true, true
+			return true, true, "ready"
 		}
 		if e.state != prefetchStreamRunning {
 			e.mu.Unlock()
-			return false, false
+			return false, false, "failed"
 		}
 		gate := e.prefixGate
 		e.mu.Unlock()
 		select {
 		case <-gate:
 			// 闸门打开：回到循环重查 prefixReady / 终态（失败态 prefixReady 仍为 false）
+		case <-ctx.Done():
+			// 客户端断开（请求 context 结束）：立即唤醒等待方，不再空等扫描预算
+			return false, false, "canceled"
 		case <-timer.C:
-			return false, false
+			return false, false, "timeout"
 		}
 	}
 }
@@ -648,7 +657,7 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 	// body 字节），必须保证客户端先拿到响应头（保持首字节/响应头超时语义不变）。
 	flushClient(w)
 	if early {
-		s.log.Info("搭车在途流立即响应（执行方响应头快照未就绪，合成头先 commit + 回放本地前缀，不再等扫描/竞速）",
+		s.log.Info("搭车在途流立即响应（执行方响应头快照未就绪，合成头先 commit；续传条目待前缀校验通过后回放，预取条目立即回放，不再等扫描/竞速）",
 			labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "key", key,
 				"prefix_bytes", prefixLen, "content_length", header.Get("Content-Length"),
 				"status", status)...)
@@ -676,11 +685,20 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 		if waitLimit <= 0 {
 			waitLimit = prefetchHubIdleTimeout
 		}
-		ready, ok := ent.waitPrefixReady(waitLimit)
+		ready, ok, reason := ent.waitPrefixReady(r.Context(), waitLimit)
 		if !ready || !ok {
-			s.log.Warn("搭车等待半截前缀内容校验未通过（校验失败或超时），终止本次响应（未输出任何前缀字节；客户端将以 Range 续传重试）",
-				labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "key", key,
-					"prefix_bytes", prefixLen, "wait", waitLimit.String())...)
+			// 区分客户端取消与校验失败/超时：取消属正常运维事件（连接已断、客户端不再需要
+			// 本次响应），只记 Info 与原因；校验失败/超时记 Warn。两者均未输出任何前缀字节。
+			extra := []any{"rule", eff.Rule, "key", key, "prefix_bytes", prefixLen,
+				"wait", waitLimit.String(), "reason", reason}
+			if reason == "canceled" {
+				extra = append(extra, "ctx_err", r.Context().Err())
+				s.log.Info("搭车等待半截前缀校验被客户端取消，终止本次响应（未输出任何前缀字节）",
+					labels.attrs(dockerLogSourceRidealong, extra...)...)
+			} else {
+				s.log.Warn("搭车等待半截前缀内容校验未通过（校验失败或超时），终止本次响应（未输出任何前缀字节；客户端将以 Range 续传重试）",
+					labels.attrs(dockerLogSourceRidealong, extra...)...)
+			}
 			return true
 		}
 	}

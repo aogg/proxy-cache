@@ -311,6 +311,8 @@ func New(dir string) (*Cache, error) {
 
 // PartLock 返回 key 对应的半截文件互斥锁（无则创建）：同一 cache 实例内所有半截
 // 文件写侧操作、校验与删除（含 RemovePart / Clean）共用这把锁。
+// 注意：仅为确实存在/将要产生半截的 key 调用（或先用 os.Stat(PartPath) 判定无半截直接
+// 返回），避免无半截请求按不同 key 长期增长 partLocks 内存。
 func (c *Cache) PartLock(key string) *sync.Mutex {
 	c.partLocksMu.Lock()
 	defer c.partLocksMu.Unlock()
@@ -323,6 +325,13 @@ func (c *Cache) PartLock(key string) *sync.Mutex {
 		c.partLocks[key] = m
 	}
 	return m
+}
+
+// PartLockCount 返回半截锁注册表当前条目数（观测/测试用：验证非 blob 与无半截请求不增长锁表）。
+func (c *Cache) PartLockCount() int {
+	c.partLocksMu.Lock()
+	defer c.partLocksMu.Unlock()
+	return len(c.partLocks)
 }
 
 // Dir 返回缓存目录路径。
@@ -430,7 +439,12 @@ func (c *Cache) ReadPartMeta(key string) (PartMeta, error) {
 
 // PartSize 返回半截文件当前大小（字节）；文件不存在返回 ok=false。并发语义：调用方
 // （proxy 包）以按 key 的写锁串行化半截文件的写侧操作，本读取仅作快照观测。
+// 无半截时先无锁探测直接返回，避免为不存在半截的 key 在 partLocks 中分配并永久保留条目
+// （无半截请求零锁表增长）。
 func (c *Cache) PartSize(key string) (int64, bool) {
+	if _, err := os.Stat(c.PartPath(key)); err != nil {
+		return 0, false
+	}
 	mu := c.PartLock(key)
 	mu.Lock()
 	defer mu.Unlock()
