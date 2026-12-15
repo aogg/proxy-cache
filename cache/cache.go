@@ -64,6 +64,16 @@ const (
 	partMaxAge = 24 * time.Hour
 )
 
+// 缓存条目的目标类型枚举（meta.TargetKind / PartMeta.TargetKind 取值）：
+//   - TargetKindPath 路径目标（如 docker registry 的 /v2/... 路径）；
+//   - TargetKindURL 完整 URL 目标（如 /https://... 的 web 反向代理目标）。
+const (
+	// TargetKindPath 路径目标。
+	TargetKindPath = "path"
+	// TargetKindURL 完整 URL 目标。
+	TargetKindURL = "url"
+)
+
 // openEntryHook 是同包单测注入读取故障的钩子（模拟 ENOMEM / EIO 等临时 IO 错误，
 // 见 stream_test.go 的「临时错误不删文件」用例）；生产代码永不赋值（恒 nil，无开销）。
 var openEntryHook func() error
@@ -85,6 +95,13 @@ type meta struct {
 	StoredAt int64 `json:"stored_at"`
 	// TTLSeconds 写入时固化的缓存时长（秒）；0 = 永不过期标记。
 	TTLSeconds int64 `json:"ttl_seconds"`
+	// TargetKind 目标类型（path 路径目标 / url 完整 URL 目标）；旧缓存文件无此字段（空串）。
+	TargetKind string `json:"target_kind,omitempty"`
+	// Host 路径目标的入站 Host（小写归一化；仅路径目标保存）；旧缓存文件无此字段。
+	Host string `json:"host,omitempty"`
+	// Target 请求目标标识：路径目标为去掉查询串的路径目标；完整 URL 目标为去掉查询串、
+	// userinfo、fragment 的 scheme://host/path 脱敏形态。旧缓存文件无此字段。
+	Target string `json:"target,omitempty"`
 }
 
 // BodyStream 是条目响应体在磁盘文件中的一段区间：流式读取来源（大 body 不驻留内存）。
@@ -136,6 +153,13 @@ type Entry struct {
 	// SourceExclusive 响应体是否 100% 来自单一候选 Source（无本地半截前缀复用、无多源合并）。
 	// 仅用于写缓存失败时的内容归因/熔断判断，不持久化、不影响缓存条目格式。
 	SourceExclusive bool
+	// TargetKind 缓存条目的目标类型（path/url）：由代理层写缓存前填充并持久化到元信息，
+	// 本包只负责编码/解码与扫描读取，不解析业务语义（旧条目读出为空串 = 未标记条目）。
+	TargetKind string
+	// TargetHost 路径目标的入站 Host（小写归一化；完整 URL 目标为空）。
+	TargetHost string
+	// Target 目标标识（路径目标为去查询串的路径；完整 URL 为 scheme://host/path 脱敏形态）。
+	Target string
 	// file Open 打开的文件句柄（流式条目专用，Close 释放；BodyStream 恒指向该文件）。
 	// 共享同一 Entry 的多个 goroutine 通过 ReadAt 并发读取是安全的（ReadAt 无共享偏移）。
 	file *os.File
@@ -296,6 +320,11 @@ type Cache struct {
 	// partLocks blob 半截文件的按 key 写锁注册表：串行化同一 key 的半截文件写侧、
 	// 校验、删除与后台清理（Clean / RemovePart 同样持锁，杜绝 TOCTOU 与并发删写）。
 	partLocks map[string]*sync.Mutex
+	// stateMu 保护 writeStates（写令牌 + 删除代际状态表，见 cache/manage.go）。
+	stateMu sync.Mutex
+	// writeStates 当前有在途写入的 key 状态表（key -> 删除代际与活跃写入数）：
+	// 仅保存 active>0 的 key，写入结束（End）后自动清理，避免长期增长。
+	writeStates map[string]*keyState
 }
 
 // New 创建缓存目录并返回 Cache 实例。
@@ -306,7 +335,11 @@ func New(dir string) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建缓存目录 %s 失败: %w", dir, err)
 	}
-	return &Cache{dir: dir, partLocks: make(map[string]*sync.Mutex)}, nil
+	return &Cache{
+		dir:         dir,
+		partLocks:   make(map[string]*sync.Mutex),
+		writeStates: make(map[string]*keyState),
+	}, nil
 }
 
 // PartLock 返回 key 对应的半截文件互斥锁（无则创建）：同一 cache 实例内所有半截
@@ -374,6 +407,12 @@ type PartMeta struct {
 	SHA256 string `json:"sha256"`
 	// SourceHost 可选观测来源（仅脱敏后的 scheme://host[:port]，绝不落盘完整 URL/token/query/userinfo）。
 	SourceHost string `json:"source_host,omitempty"`
+	// TargetKind 目标类型（path/url，可选字段；旧半截无此字段，无法按镜像归属删除）。
+	TargetKind string `json:"target_kind,omitempty"`
+	// Host 路径目标的入站 Host（小写归一化，可选字段）。
+	Host string `json:"host,omitempty"`
+	// Target 请求目标标识（语义同 meta.Target，可选字段）。
+	Target string `json:"target,omitempty"`
 	// UpdatedAt 元数据最后更新时间（Unix 秒）。
 	UpdatedAt int64 `json:"updated_at,omitempty"`
 }
@@ -581,9 +620,12 @@ func (c *Cache) openOnce(path string) (*Entry, error) {
 		return nil, fmt.Errorf("%w: 缓存体长度异常（文件 %d 字节 < 正文起点 %d）", ErrCorrupt, st.Size(), bodyOff)
 	}
 	e := &Entry{
-		Status:   m.Status,
-		Header:   m.Header,
-		StoredAt: time.Unix(m.StoredAt, 0),
+		Status:     m.Status,
+		Header:     m.Header,
+		TargetKind: m.TargetKind,
+		TargetHost: m.Host,
+		Target:     m.Target,
+		StoredAt:   time.Unix(m.StoredAt, 0),
 		// TTLSeconds=0 是「永不过期」标记（Entry.TTL=0 配合 Expired 即永不过期）；
 		// 旧格式文件 TTLSeconds>=1 照常过期，无需迁移。旧版本程序读到新「永久」条目
 		// 会按旧语义（TTL<=0 视为已过期）将其删除，无害，向前不兼容方向可接受。
@@ -731,52 +773,11 @@ func (w *Writer) Path() string { return w.tmp }
 // 从内存 Body 或磁盘 BodyStream 分块拷贝 → rename 覆盖目标文件（同目录下原子替换）。
 // 写入成功后，若条目本来以 BodyStream 承载（大 body 落盘），把来源改指向正式缓存文件并
 // 删除原临时文件——同一份内容，读取方（并发单飞等待方）继续可读。
+//
+// 本函数不带写令牌（旧调用方/测试兼容）；由代理层三条写链路走 SetWithTicket 接入
+// 删除代际协调（实现共用 setEntryWithTicket，见 cache/manage.go）。
 func (c *Cache) Set(key string, e *Entry) error {
-	if e == nil {
-		return nil
-	}
-	w, err := c.NewWriter(key, e)
-	if err != nil {
-		return err
-	}
-	if e.BodyStream != nil {
-		src, serr := e.Section(0, -1)
-		if serr != nil {
-			w.Abort()
-			return fmt.Errorf("读取缓存体失败: %w", serr)
-		}
-		_, cerr := io.CopyBuffer(w, src, make([]byte, bodyChunkSize))
-		_ = src.Close()
-		if cerr != nil {
-			w.Abort()
-			return fmt.Errorf("写入缓存体失败: %w", cerr)
-		}
-	} else if len(e.Body) > 0 {
-		if _, werr := w.Write(e.Body); werr != nil {
-			w.Abort()
-			return fmt.Errorf("写入缓存体失败: %w", werr)
-		}
-	}
-	if err := w.Commit(); err != nil {
-		return err
-	}
-	if e.BodyStream != nil {
-		old := e.BodyStream
-		e.BodyStream = &BodyStream{
-			Path:   c.path(key),
-			Offset: w.bodyOffset,
-			Size:   w.size,
-			// 正式缓存文件里的字节就是刚校验/刚写入的正文：保留写侧滚动摘要
-			Sum: old.Sum,
-		}
-		e.Body = nil
-		if old.Temp && old.Path != "" && old.Path != e.BodyStream.Path {
-			// 临时落盘来源已完成使命（正文已复制进正式文件）：删除，避免 767MB 级临时
-			// 文件滞留到下次后台清理
-			_ = os.Remove(old.Path)
-		}
-	}
-	return nil
+	return c.setEntryWithTicket(key, e, nil)
 }
 
 // Put 以流式方式写入缓存条目：body 从 r 分块读出并落盘（同目录临时文件 + 原子 rename），
@@ -815,11 +816,14 @@ func encodeMeta(e *Entry) ([]byte, error) {
 		ttlSeconds = int64(ttl / time.Second)
 	}
 	m := meta{
-		Version:    1,
+		Version:    2,
 		Status:     e.Status,
 		Header:     e.Header,
 		StoredAt:   e.StoredAt.Unix(),
 		TTLSeconds: ttlSeconds,
+		TargetKind: e.TargetKind,
+		Host:       e.TargetHost,
+		Target:     e.Target,
 	}
 	mj, err := json.Marshal(&m)
 	if err != nil {
@@ -898,11 +902,14 @@ func readEntry(r io.Reader) (*Entry, error) {
 		return nil, fmt.Errorf("%w: 缓存体长度异常（文件 %d 字节 < 正文起点 %d）", ErrCorrupt, len(data), bodyOff)
 	}
 	return &Entry{
-		Status:   m.Status,
-		Header:   m.Header,
-		Body:     data[bodyOff:],
-		StoredAt: time.Unix(m.StoredAt, 0),
-		TTL:      time.Duration(m.TTLSeconds) * time.Second,
+		Status:     m.Status,
+		Header:     m.Header,
+		Body:       data[bodyOff:],
+		TargetKind: m.TargetKind,
+		TargetHost: m.Host,
+		Target:     m.Target,
+		StoredAt:   time.Unix(m.StoredAt, 0),
+		TTL:        time.Duration(m.TTLSeconds) * time.Second,
 	}, nil
 }
 
@@ -1021,6 +1028,9 @@ func (c *Cache) readFileEntry(full string) (*Entry, bool) {
 	return &Entry{
 		Status:     m.Status,
 		Header:     m.Header,
+		TargetKind: m.TargetKind,
+		TargetHost: m.Host,
+		Target:     m.Target,
 		StoredAt:   time.Unix(m.StoredAt, 0),
 		TTL:        time.Duration(m.TTLSeconds) * time.Second,
 		BodyStream: &BodyStream{Path: full, Offset: bodyOff, Size: st.Size() - bodyOff},

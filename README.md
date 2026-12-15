@@ -13,6 +13,7 @@ curl -i "http://127.0.0.1:8080/https://raw.githubusercontent.com/dongchengjie/ai
 - **本地文件缓存**：目标 URL 的 sha256 作为缓存键（路径目标以「`http://<入站Host>/<路径目标>`」为 key 输入），命中返回 `X-Cache: HIT`，未命中回源后写缓存返回 `X-Cache: MISS`；TTL 过期自动失效（惰性删除 + 后台扫描），写入原子替换、并发安全，内置 singleflight 防缓存击穿
 - **GET 路径目标流式回源（docker registry 必备）**：缓存 MISS / BYPASS 的路径目标 GET 在候选竞速选定后**立即向客户端写出响应头（commit）**，随后边读上游边写给客户端与缓存——docker 客户端等响应头约 30s 就超时断开（`net/http: timeout awaiting response headers`），流式透传把首字节时间压缩为「选定候选」的耗时，不再被大 blob 的完整下载拖超时；EOF 后按既有条件原子写缓存；commit 后客户端断开（broken pipe）则**断开即停**——立即终止上游读取与多源合并流（不再「继续读完只填缓存」长时间占用上游连接与带宽），blob 缓存可读主路径保留半截（进度不回退，下次无 Range 请求从断点无感续传），客户端将以断点续传或缓存重试接续；commit 后上游读取失败则终止响应且不写缓存（半截数据绝不入库）；带 Range 的断点续传：**docker blob 目标的单区间 bytes Range 全部本地接管**——起点 0（`bytes=0-`，docker/containerd 首次拉层就带它）等价于完整 GET（缓存 HIT / 半截无感续传 / 预取搭车照常，对客户端回 206 + Content-Range）；起点 >0（断点续传重试，docker 无论从哪个偏移都带 Range）则「缓存里有完整条目就直接从条目 body 切片回 206、发都不发上游；只有半截前缀且起点不超过半截长度时从半截的起点位置回放 + 上游剩余区间续传拼接」，无半截 / 起点超出半截（有缺口）才维持旧版 206 透传；非 blob 目标与后缀区间/多区间同样维持旧版 206 透传（完整 URL 目标（web）默认整包缓冲回放，仅在启用 `slow-download-url-targets` 且满足粗筛时改走同一条流式管线；HEAD 始终走缓冲/候选管线）
 - **规则级独立缓存目录**：每条 domain-rule 的 `cache` 可独立配置 `enabled`/`ttl`/`path`/`clean-interval`，支持「全局 `cache.enabled: false` 关闭缓存、命中规则的流量按规则开启并写入各自独立目录」（启动时预热创建全部缓存目录，按目录复用缓存实例与后台清理协程）
+- **管理命令：删除已缓存的 Docker 镜像**（HTTP 管理命令，**默认关闭**，启用需配置令牌与可选来源 IP 白名单）：`GET/DELETE /_proxy-cache/admin/v1/docker-cache`，按镜像仓库名 `image`、可选入站 `host`、`digest` 或 `scope=docker` 查询预览与删除已缓存的 Docker manifest/config blob/layer blob 及其 `.part-*` / `.partmeta-*` 半截文件；删除与在途下载用「写令牌 + 删除代际」协调（不打断在途响应、不回填已删内容），幂等且部分失败可重试；旧缓存（无目标归属字段）跳过并计数。详见「[删除已缓存的 Docker 镜像（管理命令）](#删除已缓存的-docker-镜像管理命令)」与完整文档 [docs/命令.md](docs/命令.md)
 - **url-redirect 多上游轮询回源**：模板展开为多个候选代理 URL，round-robin **起始下标逐请求轮换**（第 1 个请求从第 1 条开始、第 2 个从第 2 条开始……），默认**阶梯并发竞速**（hedge：首个候选立即发出，每隔 `url-redirect-hedge-delay` 放行下一个并发探测，第一个通过成功判据的候选胜出、其余取消；`0` 退化为纯串行）；单候选探测预算 `url-redirect-probe-timeout`（响应头/判据未就绪即硬失败快切）；硬失败（403 / token dance 后仍 401 / 探测预算耗尽）跳过原地重试直接切下一候选；全部失败可回退直连原始 URL（路径目标无直连回退），极坏情况由内置扫描总预算兜底提前 502（manifest 等 20s、docker blob 60s 起）
 - **按实测速度选源 + 连续失败熔断**（`url-redirect-speed-*` / `url-redirect-breaker-*`，默认开启）：候选放行顺序从「纯 round-robin」升级为「健康候选按实测下载速率从高到低、评分相同再按轮换位置、熔断中的候选排最后（仍可尝试）」——消除「约 1/N 概率派给最慢镜像」的抖动（实测镜像站间吞吐差 14 倍）。评分**只用真实传输**：commit 后主路径流式阶段的首窗口速率（读到 256KB 或满 1s 结算），**绝不在探测阶段额外预读**（那会把首字节推后数秒，且对落选候选只能丢弃）；样本数不足/超过 TTL 按**乐观探索**处理（与当前最高分同档、按 round-robin 轮换位置轮流优先，保证每个候选都能攒到样本，而不是被「先凑够样本的源」永久压住）；连续失败达阈值进入冷却、**完整交付成功**才立即恢复（探测通过不算成功——「头快身断」的源按失败累计）。`url-redirect-speed-aware: false` 完全退回旧行为，详见下文「[候选速度记忆与连续失败熔断](#候选速度记忆与连续失败熔断url-redirect-speed--url-redirect-breaker-)」
 - **大体积完整 URL 目标多源加速**（`slow-download-url-targets`，默认开启）：把「慢速升级 + 时间驱动补充」从只对 docker 路径目标生效，扩展到大体积完整 URL 目标（GitHub release 资产是典型）。门槛：GET + 完整 URL 目标 + 非 docker 规则 + 上游声明体积 ≥ `slow-download-url-min-size`（默认 32MB）+ 候选 ≥ 2 + 上游声明支持 Range；只对「同一目标 URL 的多镜像候选」拼接，续传响应必须 206 且 Content-Range 的起点/终点/**对象总长**与本次一致（总长不同 = 镜像内容不同版本 → 立即剪枝），复用同一套合并器与写缓存前强校验；`false` 完全恢复旧行为，详见下文「[大体积完整 URL 目标多源加速](#大体积完整-url-目标多源加速slow-download-url-targets)」
@@ -40,10 +41,13 @@ proxy-cache/
 ├── config/
 │   └── config.go           # 配置加载/校验/默认值；域名规则合并为生效配置 Options
 ├── cache/
-│   └── cache.go
-│   └── manager.go          # 缓存管理器：按目录复用 Cache 实例（规则级独立目录）            # 文件缓存：sha256 键、原子写、过期判定、后台清理
+│   ├── cache.go            # 文件缓存：sha256 键、原子写、过期判定、后台清理、元信息目标字段
+│   ├── manage.go           # 缓存管理：元信息扫描、写令牌与删除代际、单 key 原子删除
+│   └── manager.go          # 缓存管理器：按目录复用 Cache 实例（规则级独立目录）
 ├── proxy/
 │   ├── proxy.go            # 核心反代：目标提取（完整 URL / 路径目标）、ACL、回源分发、成功判据、透传
+│   ├── admin.go            # HTTP 管理命令入口：启用开关 / 来源 IP 白名单 / Bearer 令牌鉴权 / JSON 响应
+│   ├── admin_docker_cache.go # 删除已缓存 Docker 镜像：参数解析、扫描匹配、删除与统计
 │   ├── client_range.go     # 客户端 Range 语义：blob 起点 0 = 完整 GET；任意起点本地切片 / 半截对齐续传
 │   ├── candidates.go       # 候选探测提速管线：probe 预算 + 硬失败快切 + 阶梯竞速（hedge）+ 扫描总预算
 │   ├── probe.go            # 探测式上游尝试：响应头可用 + 首块判据即返回（body 保持活体）、探测预算
@@ -51,6 +55,8 @@ proxy-cache/
 │   ├── vars.go             # url-redirect 模板变量上下文与占位符展开（$1 / $http.server.header.*）
 │   └── flight.go           # singleflight：同 URL 并发回源只执行一次（等待上限 10s，超限自拔回源）
 ├── config.example.yaml     # 配置示例（含完整注释）
+├── docs/
+│   └── 命令.md             # 管理命令完整文档（启用配置、参数、返回字段、curl 示例、安全与并发说明）
 ├── Dockerfile              # 二阶段构建（golang builder -> alpine runtime）
 └── README.md
 ```
@@ -163,6 +169,7 @@ docker run -d --name proxy-cache \
 | `insecure-skip-verify` | bool | `false` | 全局「忽略 TLS 证书校验」：开启后该路径所有上游连接（候选 / fallback 直连 / 30x 重定向目标 / token dance 两次请求）都跳过证书校验。三级优先级（高→低）：**候选对象 > 域名规则 > 全局**，未配置逐级继承，详见下文「[url-redirect 候选对象与候选级覆盖](#url-redirect-候选对象与候选级覆盖)」；安全代价：等于关闭该路径的身份与窃听防护，仅建议对证书链不全的镜像站按候选级精确开启 |
 | `url-redirect` | object[] | 空 | 回源候选**对象列表**（破坏性变更：不再支持旧版纯字符串写法，解析期报错并给出迁移示例）。每个对象：`template`（必填非空，原模板字符串，占位符 `$1`/`${1}` 或 `$http.server.header.full_url(_no_server)`，恰为 `$1`/`${1}` 时 = 原始 URL 独立候选，见下文「url-redirect 模板变量」）+ 可选 `insecure-skip-verify` / `http-proxy` / `connect-timeout` / `http-timeout` / `read-timeout` / `probe-timeout`（候选级三级覆盖，见「[url-redirect 候选对象与候选级覆盖](#url-redirect-候选对象与候选级覆盖)」）；空列表 = 全部直连回源；其余字段（含预留字段 `enabled`/`weight`/`hedge-delay`）一律解析报错，详见下文「[url-redirect 候选对象与候选级覆盖](#url-redirect-候选对象与候选级覆盖)」 |
 | `cache.*` | object | 见下 | 全局缓存配置 |
+| `admin.*` | object | 见下 | HTTP 管理命令配置（**默认关闭**；启用需配置至少 16 个字符的令牌，建议用环境变量 `PROXY_CACHE_ADMIN_TOKEN` 注入），详见「[admin 配置](#admin-配置)」与 [docs/命令.md](docs/命令.md) |
 | `log.level` | string | `info` | 日志级别：`debug` / `info` / `warn` / `error`（大小写不敏感，非法值启动时直接报错），详见下文「日志」 |
 | `log.progress-interval` | duration | `10s` | 流式透传进度日志的输出间隔：GET 路径目标流式回源（docker pull 大 blob）期间每隔该间隔输出一条「流式透传进度」日志（已传字节数/上游声明大小与百分比/区间速率/自 commit 起耗时/客户端是否仍在接收），上游停滞无新数据期间自然不输出；整条流在该间隔内完成则一条进度日志都不出（最终日志已有）。`<=0` 关闭进度日志 |
 | `log.progress-summary-enabled` | bool | `true` | **活跃下载周期进度汇总开关**：开启时每 `log.progress-summary-interval` 输出一轮全局汇总（客户端流式回源 / 缓存回放 / 搭车订阅 / 半截续传 / 后台预取的进度集中输出），本轮没有任何下载登记时静默。显式 `false` 关闭 |
@@ -189,6 +196,18 @@ docker run -d --name proxy-cache \
 | `cache.clean-interval` | duration | `10m` | 后台过期扫描间隔，`<=0` 关闭（读取命中过期条目时也会惰性删除） |
 
 全局 `cache.path` / `cache.clean-interval` 同样可被域名规则覆盖（`cache.path` / `cache.clean-interval`），规则未配置时沿用全局值。
+
+### admin 配置
+
+HTTP 管理命令（删除已缓存的 Docker 镜像，详见 [docs/命令.md](docs/命令.md)）的配置段，**默认关闭**：
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `admin.enabled` | bool | `false` | 是否启用 HTTP 管理命令。关闭时管理路由一律返回 404（不暴露存在性），代理功能完全不变。 |
+| `admin.token` | string | 空 | 管理令牌（请求头 `Authorization: Bearer <令牌>`）；启用时必填且长度不少于 16 个字符，否则启动失败（Validate 校验）。支持环境变量 `PROXY_CACHE_ADMIN_TOKEN` 覆盖（环境变量优先；空值/纯空白按未设置处理，不覆盖配置文件令牌）。建议只通过环境变量注入，不写入配置文件。启动日志绝不输出令牌内容。 |
+| `admin.allowed-cidrs` | string[] | 空数组 | 可选来源 IP 白名单（CIDR 写法，如 `["127.0.0.1/32", "172.16.0.0/12"]`）；为空表示不限制来源 IP（仍需令牌）；非空时只允许 TCP 对端地址落在任一 CIDR 内，否则返回 403。不信任 `X-Forwarded-For` 等可伪造请求头；放在反向代理后面时请把反向代理 IP 加入白名单或在反向代理层限制来源。任意项不是合法 CIDR 时启动失败（无论是否启用都会校验）。 |
+
+> **安全提示**：默认监听 `0.0.0.0:8080` 可能被映射到公网或反向代理，因此管理命令默认关闭、启用必须配置足够强度的令牌；令牌请妥善保管，建议仅内网使用或经 HTTPS 反向代理访问，不要在公网明文传输令牌（详见 [docs/命令.md](docs/命令.md)「安全说明」）。
 
 ### domain-rules 配置
 
@@ -978,6 +997,66 @@ curl -I -H "Host: registry-proxy-cache.linkease.net:5480" \
 - **无直连回退**：路径目标没有完整原始 URL 可直连，url-redirect 候选全部失败时直接报错（`fallback-direct` 不适用，错误信息注明路径目标无直连回退）
 - **ACL 拦截能力保留**：allow-list / deny-list 对「`http://<入站Host>/<路径目标>`」整串做 allow/deny 匹配（完整 URL 请求仍只对目标 URL 匹配，行为不变）
 
+## 删除已缓存的 Docker 镜像（管理命令）
+
+> 完整说明（全部参数细节、返回字段、状态码、curl 示例、安全说明、并发/删除行为、常见问题与名词解释）见 [docs/命令.md](docs/命令.md)。本节只给速览。
+
+### 开启方式
+
+管理命令默认关闭（`admin.enabled: false` 时管理路由一律 404）。在配置文件顶层新增：
+
+```yaml
+admin:
+  enabled: true
+  token: ""                  # 建议留空并用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入（至少 16 个字符）
+  allowed-cidrs: []          # 可选来源 IP 白名单，如 ["127.0.0.1/32", "172.16.0.0/12"]
+```
+
+启用时令牌不能为空且长度必须不少于 16 个字符（否则启动失败）；`allowed-cidrs` 非法 CIDR 同样启动失败。也可按需在配置文件中直接写 `token`（不推荐），环境变量 `PROXY_CACHE_ADMIN_TOKEN` 优先。
+
+### 路由与命令
+
+复用现有监听端口，路由前缀 `/_proxy-cache/admin/v1/`，与 `/`、`/healthz` 及代理路径隔离（在 ACL / 域名规则 / 回源之前单独分流，不触发回源、不写缓存）：
+
+| 命令 | 方法与路径 | 作用 |
+| --- | --- | --- |
+| 查询 / 预览 | `GET /_proxy-cache/admin/v1/docker-cache?...` | 只扫描与统计、返回匹配明细（`dry_run` 恒 `true`），不删除 |
+| 删除 | `DELETE /_proxy-cache/admin/v1/docker-cache?...` | 删除匹配的正式缓存条目、`.part-*` 半截与 `.partmeta-*` 半截元数据（幂等）；可加 `dry_run=true` 只预览不删除 |
+
+筛选参数（查询与删除共用）：`image`（镜像仓库名，完整精确匹配，可重复，单次去重上限 50）、`host`（入站 Host，大小写不敏感精确匹配，可单独配合 `image`/`digest`）、`digest`（`sha256:<64位十六进制>`，可重复，上限 50）、`scope=docker`（清理/统计全部 Docker 路径目标缓存，不能与 `image`/`host`/`digest` 混用）、`limit`（仅 GET 明细上限，默认 200、上限 1000）、`dry_run`（仅 DELETE 有意义）。至少提供 `image`/`digest`/`scope=docker` 之一；**不支持按 tag 删除**（`repo:tag` 或 `tag` 参数返回 400 并说明原因）；旧缓存条目（升级前无目标归属字段）无法判断归属，跳过并计入 `skipped.legacy_untagged_entries` / `legacy_untagged_parts`。
+
+返回 JSON 主要字段：`ok`、`dry_run`、`filters`、`scanned`（`dirs`/`files`）、`matched`（`entries`/`part_files`/`partmeta_files`/`bytes`）、`deleted`（仅 DELETE）、`skipped`（`legacy_untagged_entries`/`legacy_untagged_parts`/`failed`）、`items`（仅 GET 或 DELETE `dry_run=true`）、`errors`（仅失败时）、`duration_ms`。状态码：200 成功（含 0 匹配与幂等重复删除）、400 参数非法、401 未带/错误令牌（`WWW-Authenticate: Bearer`）、403 来源 IP 不在白名单、404 未启用或未知子路径、405 方法不是 GET/DELETE（`Allow: GET, DELETE`）、500 有单项删除失败（`ok:false` 且 `errors` 列明细，可直接重试）。
+
+### curl 示例
+
+```bash
+# 先查询预览某镜像（不删除）
+curl -sS -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?image=adockero/proxy-cache"
+
+# 删除某镜像全部缓存
+curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?image=adockero/proxy-cache"
+
+# 只删某入站 Host 下某镜像；按 digest 删除；批量删除多个镜像；清空全部 Docker 缓存
+curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?image=adockero/proxy-cache&host=registry-proxy-cache.linkease.net:5480"
+curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?digest=sha256:<64位十六进制>"
+curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?image=library/nginx&image=library/redis"
+curl -sS -X DELETE -H "Authorization: Bearer ${PROXY_CACHE_ADMIN_TOKEN}" \
+  "http://127.0.0.1:8080/_proxy-cache/admin/v1/docker-cache?scope=docker"
+```
+
+### 安全、删除行为与旧缓存限制（速览）
+
+- **只删本代理本地缓存**：不向上游镜像仓库发请求，不删除上游镜像/tag；不影响 web（完整 URL）缓存；不删缓存目录与 `.tmp-*` 写入中临时文件。
+- **安全**：默认关闭；启用必须令牌（常量时间比较、日志不记录令牌、响应不回显）；可选来源 IP 白名单按 TCP 对端判断（不信任 `X-Forwarded-For`）；建议内网使用或经 HTTPS 反向代理访问；管理命令不受代理 ACL / 域名规则影响。
+- **并发与删除行为**：三条写缓存链路（客户端主路径 / 后台预取 / 半截续传）都接入「写令牌 + 删除代际」——删除不打断正在进行的下载/响应，但旧下载完成时发现代际已变化会放弃落盘（不会把刚删的内容写回来）；删除后半截写侧同样跳过写入并清理；已经开始的 HIT 回放继续读完旧文件（Linux unlink 语义），新请求按 MISS 回源；删除后可重新 pull 重新缓存；重复删除幂等，单 key 失败不影响其他 key，失败项汇总 `errors` 返回 500 可原样重试。
+- **旧缓存限制**：升级前写入的条目/半截没有目标归属字段（目标类型 / 入站 Host / 目标路径），无法从缓存键反推归属，按镜像/Host/digest/scope=docker 删除时一律跳过并计入 `skipped.legacy_untagged_*`；它们继续按 TTL 过期 / 后台清理处理（TTL=0 永不过期的旧条目不会自动过期，需要手工清目录）；建议升级后重新拉取一次需要的镜像让新条目带上目标字段。
+- **扫描范围与内存安全**：扫描 `config.ActiveCacheDirs()` 中全部启用的缓存目录（全局 + 规则独立目录），复用 `cache.Manager` 同一缓存实例（共享半截锁与写状态）；扫描只读文件头、元信息（上限 1MB）与半截元数据（上限 64KB），半截大小只 `stat`，不读响应体。
+
 ## http-proxy 说明
 
 - 全局 `http-proxy` 对**所有回源请求**生效，包括 url-redirect 候选请求与 fallback 直连请求；支持 `http://`、`https://`、`socks5://` 代理地址
@@ -1145,6 +1224,7 @@ grep 'msg(消息)=活跃下载进度' proxy-cache.log | grep 'image(镜像)=foxh
 | --- | --- |
 | `GET /` | 返回用法说明文本（含 Docker Registry 加速用法提示） |
 | `GET /healthz` | 健康检查，返回 `{"status":"ok"}` |
+| `/_proxy-cache/admin/v1/...`（管理命令路由） | 在代理流程之前单独分流：`admin.enabled=false` 一律 404；启用时按子路径 / 来源 IP 白名单 / Bearer 令牌 / 方法校验后处理 `docker-cache`（详见「[删除已缓存的 Docker 镜像（管理命令）](#删除已缓存的-docker-镜像管理命令)」与 [docs/命令.md](docs/命令.md)）；不触发回源、不写缓存、不参与域名规则 |
 | HEAD（完整 URL 或路径目标） | 与 GET 一致走候选竞速管线：先查缓存，命中回放响应头（无 body，`X-Cache: HIT`）；未命中按候选竞速回源（方法保持 HEAD，成功判据按 status 语义），**不写缓存**；未配置 url-redirect 时直连回源（`X-Cache: MISS` 或不可读缓存时 `BYPASS`） |
 | POST / PUT 等其他方法（完整 URL 目标） | 直接透传到原始 URL（不走缓存、不走 url-redirect 轮询），`X-Cache: BYPASS`（现状不变） |
 | POST / PUT 等其他方法（路径目标） | 400：路径目标仅支持 GET/HEAD（JSON 错误体） |

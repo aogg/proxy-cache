@@ -143,6 +143,8 @@ func run() error {
 		"url_redirect", len(cfg.URLRedirect),
 		"domain_rules", len(cfg.DomainRules),
 		"http_proxy", cfg.HTTPProxy,
+		"admin_enabled", cfg.Admin.Enabled,
+		"admin_allowed_cidrs", len(cfg.Admin.AllowedCIDRs),
 	)
 	// 逐目录输出缓存预热结果（scope 标明全局目录还是规则独立目录；不复用 source 键——
 	// source 是 docker 链路日志的四值枚举 client/ridealong/resume/prefetch，语义不能混用）

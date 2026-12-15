@@ -276,7 +276,12 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 	// 搭车，上游仅此一路下载，见 prefetch_hub.go）；为等待方时共享客户端在途回源的结果
 	//（缓存由客户端执行方写入，本调用不再重复写；等待方语义不变——hub 登记前撞上
 	// 预取的窗口期客户端仍经 flight 合并）。
-	blobReq := prefetchBlobRequest(r, blobTarget)
+	// 写令牌（删除代际协调）：预取开始前领取本 blob 缓存键的写令牌并挂到预取请求 context，
+	// 最终写缓存（finalizeFetchEntry -> SetWithTicket）与半截保存（keepPrefetchPartial）
+	// 都按它做删除代际检查；删除后旧预取放弃回填，不影响客户端响应。
+	writeTicket := disk.BeginWrite(blobKey)
+	defer writeTicket.End()
+	blobReq := withWriteTicket(prefetchBlobRequest(r, blobTarget), writeTicket)
 	e, executed, err := s.flight.DoLimit(blobKey, waitLimit, func() (*cache.Entry, error) {
 		return s.prefetchBlobStreaming(blobReq, blobKey, blobTarget, digest, effTry, disk)
 	})

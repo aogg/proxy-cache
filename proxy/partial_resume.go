@@ -415,6 +415,12 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 	mu := s.partWriter(disk, key)
 	mu.Lock()
 	defer mu.Unlock()
+	// 删除代际检查：该 key 在本次下载期间被管理命令删除时跳过保存（绝不回填已删半截）
+	if !disk.PartWriteAllowed(lab.ticket) {
+		s.log.Debug("blob 半截保存因缓存删除失效，已跳过",
+			lab.attrs(dockerLogSourceClient, "key", key, "bytes", total, "reason", "deleted_generation_stale")...)
+		return false
+	}
 	path := disk.PartPath(key)
 	oldPartExists := false
 	if st, err := os.Stat(path); err == nil {
@@ -458,6 +464,7 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 			lab.attrs(dockerLogSourceClient, "file", path, "bytes", total, "err", serr)...)
 		return false
 	}
+	targetKind, targetHost, targetID := lab.partTargetFields()
 	meta := cache.PartMeta{
 		Version:    cache.PartMetaVersion,
 		Key:        key,
@@ -465,6 +472,9 @@ func (s *Server) savePartialPartFrom(disk *cache.Cache, key string, src partialP
 		Size:       total,
 		SHA256:     hex.EncodeToString(hasher.Sum(nil)),
 		SourceHost: partSourceHost(lab.sourceHost),
+		TargetKind: targetKind,
+		Host:       targetHost,
+		Target:     targetID,
 		UpdatedAt:  time.Now().Unix(),
 	}
 	// 先记录旧半截元数据（若旧半截存在且 meta 可解析）：正文 rename 失败时恢复，保证
@@ -527,6 +537,12 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 	mu := s.partWriter(disk, key)
 	mu.Lock()
 	defer mu.Unlock()
+	// 删除代际检查：该 key 在预取期间被管理命令删除时跳过保存（绝不回填已删半截）
+	if !disk.PartWriteAllowed(lab.ticket) {
+		s.log.Debug("预取 blob 半截保存因缓存删除失效，已跳过",
+			lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "reason", "deleted_generation_stale")...)
+		return
+	}
 	partPath := disk.PartPath(key)
 	oldPartExists := false
 	var oldMeta cache.PartMeta
@@ -551,6 +567,7 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 			lab.attrs(dockerLogSourcePrefetch, "key", key, "bytes", size, "err", herr)...)
 		return
 	}
+	targetKind, targetHost, targetID := lab.partTargetFields()
 	meta := cache.PartMeta{
 		Version:    cache.PartMetaVersion,
 		Key:        key,
@@ -558,6 +575,9 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 		Size:       size,
 		SHA256:     sum,
 		SourceHost: partSourceHost(lab.sourceHost),
+		TargetKind: targetKind,
+		Host:       targetHost,
+		Target:     targetID,
 		UpdatedAt:  time.Now().Unix(),
 	}
 	if merr := disk.WritePartMeta(key, meta); merr != nil {
@@ -592,10 +612,21 @@ func (s *Server) keepPrefetchPartial(disk *cache.Cache, key, tmpPath string, siz
 // 已写字节数——不匹配说明半截被并发保存方整体重写过（内容已换成更长前缀，进度已超前），
 // 本流立即失败收尾（半截保留更长前缀、进度不回退），绝不产生错位拼接的损坏内容。
 // expect 为追加前的期望字节数（追加后由调用方推进游标）。
-func (s *Server) appendPartChunk(disk *cache.Cache, key string, f *os.File, expect int64, p []byte) error {
+func (s *Server) appendPartChunk(disk *cache.Cache, key string, f *os.File, expect int64, p []byte, tickets ...*cache.WriteTicket) error {
 	mu := s.partWriter(disk, key)
 	mu.Lock()
 	defer mu.Unlock()
+	// 删除代际检查：删除后旧续传不再回填半截（跳过本次追加但不中断正在发给客户端的响应；
+	// 最终写缓存时 SetWithTicket 同样会拒绝失效令牌）。
+	var ticket *cache.WriteTicket
+	if len(tickets) > 0 {
+		ticket = tickets[0]
+	}
+	if !disk.PartWriteAllowed(ticket) {
+		s.log.Debug("blob 半截追加因缓存删除失效，已跳过落盘",
+			"key", key, "bytes", len(p), "reason", "deleted_generation_stale")
+		return nil
+	}
 	st, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("校验半截文件大小失败: %w", err)
@@ -655,8 +686,9 @@ func (s *Server) captureStreamPartialFrom(sink *partialSink, r *http.Request, ta
 	if len(sources) > 0 {
 		srcHost = partSourceHost(sources[0])
 	}
-	return s.savePartialPartFrom(sink.disk, sink.key, src,
-		dockerLogInfo{image: name, digest: digest, sourceHost: srcHost})
+	lab := dockerLogInfo{image: name, digest: digest, sourceHost: srcHost}
+	lab = lab.withTarget(r, target)
+	return s.savePartialPartFrom(sink.disk, sink.key, src, lab)
 }
 
 // partIdleSince 半截文件自上次写盘（= 上次下载中断时刻）至今的间隔（「隔离时长」）：
@@ -1086,6 +1118,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	// docker 日志统一标签：续传请求必然是 /v2/ blob 目标，按需解析 image/digest
 	//（本函数全部执行方日志统一 source=resume，见 log_attrs.go）
 	labels := parseDockerLogInfo(target)
+	labels = labels.withTarget(r, target)
 	// 客户端区间窗口（缺省 = 旧版完整 200 语义）：clientStart 之前的字节跳过、clientLast
 	// 之后的字节不再写给客户端；两者都不影响内部累积（accum / 半截文件始终是完整 blob）
 	hasRange := len(cr) > 0
@@ -1772,7 +1805,8 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		if upRes != nil {
 			src = upRes.url
 		}
-		s.updatePartialPartMeta(disk, key, target, src, written, vp.hash, vp.file)
+		s.updatePartialPartMeta(disk, key, target, src, written, vp.hash, vp.file,
+			partMetaWriteExtra{host: labels.targetHost, ticket: labels.ticket})
 	}()
 	// 滚动刷新校验元数据：每 1MB 或 1s 把已落盘前缀长度+滚动摘要写入 sidecar，缩短崩溃
 	// /被中断时未入账尾字节的长度（下次校验只需截断极少尾部，进度不回退）。
@@ -1783,7 +1817,8 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 		if upRes != nil {
 			src = upRes.url
 		}
-		s.updatePartialPartMeta(disk, key, target, src, written, vp.hash, vp.file)
+		s.updatePartialPartMeta(disk, key, target, src, written, vp.hash, vp.file,
+			partMetaWriteExtra{host: labels.targetHost, ticket: labels.ticket})
 		lastMetaSize = written
 		lastMetaAt = time.Now()
 	}
@@ -1818,7 +1853,7 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 	//「追加半截 → 广播增量 → 写客户端」（半截文件即累积结果，不再另存内存副本）
 	writeRemainChunk := func(p []byte) error {
 		off := written // 该块在完整 blob 中的起始偏移（= 追加前的半截长度）
-		if aerr := s.appendPartChunk(disk, key, paf, written, p); aerr != nil {
+		if aerr := s.appendPartChunk(disk, key, paf, written, p, writeTicketFromRequest(r)); aerr != nil {
 			return aerr
 		}
 		_, _ = vp.hash.Write(p)

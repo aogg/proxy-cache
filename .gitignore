@@ -5,6 +5,7 @@ cache-data/
 /cache/*
 !/cache/cache.go
 !/cache/cache_test.go
+!/cache/manage.go
 !/cache/manager.go
 !/cache/manager_test.go
 

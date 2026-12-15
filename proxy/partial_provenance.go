@@ -470,18 +470,37 @@ func (s *Server) probePrefixSamplesAgainstCandidate(ctx context.Context, r *http
 	return prefixProbeMatch, requests
 }
 
+// partMetaWriteExtra 半截元数据更新时的可选附加信息（来源请求的入站 Host 与写令牌）：
+// 用于补齐目标归属字段与删除代际检查；不传时保持旧调用语义（无令牌协调/从旧元数据继承 Host）。
+type partMetaWriteExtra struct {
+	// host 入站 Host（小写归一化前原值，内部统一归一化）。
+	host string
+	// ticket 本次下载的写令牌（删除后过期则跳过元数据更新）。
+	ticket *cache.WriteTicket
+}
+
 // updatePartialPartMeta 续传失败/滚动更新时把已校验前缀 + 追加增量写回校验元数据
 // （进度不回退：下次仍可复用更长前缀）。文件已被替换/长度不符/句柄与路径不是同一
-// inode 时跳过，绝不覆盖更新前缀；来源只落盘脱敏主机。
-func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source string, size int64, hasher hash.Hash, fh *os.File) {
+// inode 时跳过，绝不覆盖更新前缀；来源只落盘脱敏主机。写入前在 PartLock 内做删除
+// 代际检查（写令牌失效即跳过，不把已删半截的元数据写回来）。
+func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source string, size int64, hasher hash.Hash, fh *os.File, extras ...partMetaWriteExtra) {
 	if disk == nil || size <= 0 || hasher == nil {
 		return
+	}
+	var extra partMetaWriteExtra
+	if len(extras) > 0 {
+		extra = extras[0]
 	}
 	summary := hex.EncodeToString(hasher.Sum(nil))
 	digest, _ := parseDockerBlobTarget(target)
 	mu := disk.PartLock(key)
 	mu.Lock()
 	defer mu.Unlock()
+	if !disk.PartWriteAllowed(extra.ticket) {
+		s.log.Debug("blob 半截元数据更新因缓存删除失效，已跳过",
+			"key", key, "bytes", size, "reason", "deleted_generation_stale")
+		return
+	}
 	st, err := os.Stat(disk.PartPath(key))
 	if err != nil || st.Size() != size {
 		return
@@ -492,6 +511,17 @@ func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source st
 			return
 		}
 	}
+	// 目标归属字段：路径目标记录入站 Host 与去查询串路径；完整 URL 目标记录脱敏地址。
+	targetKind, targetHost, targetID := targetMetadata(nil, target)
+	if isPathTarget(target) {
+		targetHost = strings.ToLower(strings.TrimSpace(extra.host))
+		if targetHost == "" {
+			// 旧调用方未传 Host 时沿用旧元数据里的 Host（避免覆盖丢失归属）
+			if oldMeta, rerr := disk.ReadPartMeta(key); rerr == nil {
+				targetHost = oldMeta.Host
+			}
+		}
+	}
 	meta := cache.PartMeta{
 		Version:    cache.PartMetaVersion,
 		Key:        key,
@@ -499,6 +529,9 @@ func (s *Server) updatePartialPartMeta(disk *cache.Cache, key, target, source st
 		Size:       size,
 		SHA256:     summary,
 		SourceHost: partSourceHost(source),
+		TargetKind: targetKind,
+		Host:       targetHost,
+		Target:     targetID,
 		UpdatedAt:  time.Now().Unix(),
 	}
 	if werr := disk.WritePartMeta(key, meta); werr != nil {

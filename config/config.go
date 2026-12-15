@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -890,6 +891,20 @@ type CacheConfig struct {
 	CleanInterval Duration `yaml:"clean-interval"`
 }
 
+// AdminConfig HTTP 管理命令配置（默认关闭；启用时必须配置足够强度的令牌）。
+type AdminConfig struct {
+	// Enabled 是否启用 HTTP 管理命令（默认 false）：关闭时管理路由一律返回 404，
+	// 不暴露存在性，代理功能完全不变。
+	Enabled bool `yaml:"enabled"`
+	// Token 管理令牌（Authorization: Bearer <token>）；启用时必填且长度不少于 16 个字符。
+	// 支持环境变量 PROXY_CACHE_ADMIN_TOKEN 覆盖（环境变量优先于配置文件）。
+	Token string `yaml:"token"`
+	// AllowedCIDRs 可选来源 IP 白名单（CIDR 字符串数组，如 127.0.0.1/32、172.16.0.0/12）；
+	// 为空表示不限制来源 IP（仍需令牌）；非空时只允许 TCP 对端 IP 落在任一 CIDR 内。
+	// 不信任 X-Forwarded-For 等可伪造请求头。
+	AllowedCIDRs []string `yaml:"allowed-cidrs"`
+}
+
 // Config 顶层配置结构，与 config.yaml 字段一一对应。
 type Config struct {
 	// Listen HTTP 服务监听地址，默认 0.0.0.0:8080。
@@ -1181,6 +1196,8 @@ type Config struct {
 	Cache CacheConfig `yaml:"cache"`
 	// Log 日志配置（level / progress-interval）。
 	Log LogConfig `yaml:"log"`
+	// Admin HTTP 管理命令配置（默认关闭；启用需要令牌，详见 docs/命令.md）。
+	Admin AdminConfig `yaml:"admin"`
 	// DomainRules 域名/URL 规则列表（自上而下第一条命中生效）。
 	DomainRules []DomainRule `yaml:"domain-rules"`
 	// AllowList 允许列表（正则）；非空时为白名单模式，未命中的目标一律拒绝。
@@ -1450,6 +1467,9 @@ func Default() *Config {
 			TTL:           durationPtr(DefaultCacheTTL),
 			CleanInterval: Duration(10 * time.Minute),
 		},
+		Admin: AdminConfig{
+			Enabled: false,
+		},
 	}
 }
 
@@ -1638,6 +1658,27 @@ func (c *Config) Validate() error {
 	}
 	if err := validateRedirectItems(c.URLRedirect, "url-redirect"); err != nil {
 		return err
+	}
+	// HTTP 管理命令配置（admin.*）：CIDR 格式始终校验（即使未启用，防止配置隐患）；
+	// 启用时必须配置长度至少 16 的令牌（避免弱口令），绝不静默放行。
+	c.Admin.Token = strings.TrimSpace(c.Admin.Token)
+	for i, cidr := range c.Admin.AllowedCIDRs {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			return fmt.Errorf("admin.allowed-cidrs[%d] 不能为空", i)
+		}
+		if _, _, perr := net.ParseCIDR(cidr); perr != nil {
+			return fmt.Errorf("admin.allowed-cidrs[%d] 不是合法的 CIDR（如 127.0.0.1/32）: %q", i, cidr)
+		}
+		c.Admin.AllowedCIDRs[i] = cidr
+	}
+	if c.Admin.Enabled {
+		if c.Admin.Token == "" {
+			return fmt.Errorf("admin.enabled 为 true 时必须配置 admin.token（或环境变量 PROXY_CACHE_ADMIN_TOKEN），令牌不能为空")
+		}
+		if len(c.Admin.Token) < 16 {
+			return fmt.Errorf("admin.token 长度必须不少于 16 个字符（当前 %d），请配置更安全的令牌（推荐用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入）", len(c.Admin.Token))
+		}
 	}
 	// //////////////////  全局取值校验  end  ////////////////////////////////////////////////
 
@@ -2512,6 +2553,8 @@ func (c *Config) ProgressSummaryInterval() time.Duration {
 // 无规则级，直接写回全局配置）外，其余全部在 ResolveOptions 末尾（规则合并之后）应用，
 // 因此规则级配置无法盖掉运维的救火动作。非法值在 Load 阶段直接报错（启动快速失败）。
 const (
+	// EnvAdminToken 管理命令令牌（覆盖 admin.token；非空才生效，环境变量优先于配置文件）。
+	EnvAdminToken = "PROXY_CACHE_ADMIN_TOKEN"
 	// EnvChunkMaxInflight 进程级在飞分片上限（0 = 只记账不限制）。
 	EnvChunkMaxInflight = "PROXY_CACHE_CHUNK_MAX_INFLIGHT"
 	// EnvChunkFastPerSource 快层单源在飞上限。
@@ -2660,6 +2703,10 @@ func parseChunkEnvOverrides(getenv func(string) string) (chunkEnvOverrides, erro
 func (c *Config) ApplyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("LOG_TYPE")); v != "" {
 		c.Log.Type = strings.ToLower(v)
+	}
+	// 管理令牌环境变量覆盖：空值/纯空白按未设置处理（避免容器空环境变量覆盖配置文件令牌）
+	if v := strings.TrimSpace(os.Getenv(EnvAdminToken)); v != "" {
+		c.Admin.Token = v
 	}
 	ov, err := parseChunkEnvOverrides(os.Getenv)
 	if err != nil {

@@ -16,6 +16,12 @@
 // 为 /v2/ 的请求才附加这些键。
 package proxy
 
+import (
+	"net/http"
+
+	"proxy-cache/cache"
+)
+
 // docker 链路日志 source 键的四值枚举。
 const (
 	// dockerLogSourceClient 客户端请求触发的回源：客户端流式主路径与 BYPASS
@@ -55,6 +61,31 @@ type dockerLogInfo struct {
 	ref string
 	// sourceHost 半截元数据记录的脱敏来源主机（scheme://host[:port]，不参与日志输出）。
 	sourceHost string
+	// targetKind / targetHost / target 目标归属字段（写入半截元数据用，不参与日志输出）。
+	targetKind string
+	targetHost string
+	target     string
+	// ticket 本次链路写令牌（半截保存前的删除代际检查用，不参与日志输出）。
+	ticket *cache.WriteTicket
+}
+
+// withTarget 记录目标归属字段与请求携带的写令牌（供半截元数据保存与删除代际检查）。
+func (i dockerLogInfo) withTarget(r *http.Request, target string) dockerLogInfo {
+	i.targetKind, i.targetHost, i.target = targetMetadata(r, target)
+	i.ticket = writeTicketFromRequest(r)
+	return i
+}
+
+// partTargetFields 返回写入 PartMeta 的目标归属字段：优先使用显式记录的目标元信息；
+// 缺失时按 image/digest 兜底重建 blob 路径目标（兼容直接调用 savePartialPart 的旧调用方）。
+func (i dockerLogInfo) partTargetFields() (kind, host, target string) {
+	if i.targetKind != "" || i.targetHost != "" || i.target != "" {
+		return i.targetKind, i.targetHost, i.target
+	}
+	if i.image != "" && i.digest != "" {
+		return cache.TargetKindPath, i.targetHost, "v2/" + i.image + "/blobs/" + i.digest
+	}
+	return "", "", ""
 }
 
 // parseDockerLogInfo 解析路径目标的 docker 日志统一标签（纯字符串 split，供日志点

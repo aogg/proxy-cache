@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.0.1"
+var Version = "1.1.0"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{
@@ -402,6 +402,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// HTTP 管理命令路由（/_proxy-cache/admin/v1/...）：必须在代理流程（ACL / 域名规则 /
+	// 回源）之前单独分流，不参与域名规则、不触发回源、不写缓存；是否启用由 serveAdmin
+	// 按 admin.enabled 判定（默认关闭时一律 404，不暴露存在性）。
+	if isAdminPath(r.URL.Path) {
+		s.serveAdmin(w, r)
+		return
+	}
 	s.handleProxy(w, r)
 }
 
@@ -633,6 +640,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		} else {
 			disk = c
 		}
+	}
+
+	// 写令牌（删除代际协调）：本请求可能写入缓存（cacheable）或走半截续传执行方写缓存
+	// （blobRangeLocal）时，在下载开始前领取写令牌并挂到请求 context 供 finalizeFetchEntry /
+	// 续传执行方 / 半截保存取用；请求结束 defer End 释放。删除会使旧令牌失效，从而阻止
+	// 在途下载把刚删的内容回填缓存（不打断本次响应）。
+	var writeTicket *cache.WriteTicket
+	if disk != nil && (cacheable || blobRangeLocal) {
+		writeTicket = disk.BeginWrite(key)
+		defer writeTicket.End()
+		r = withWriteTicket(r, writeTicket)
 	}
 
 	// finalizeFetchEntry 回源完成后的缓存写入与留痕（仅 200 且过判据写缓存，
@@ -1002,6 +1020,71 @@ func (s *Server) purgePoisonEntry(disk *cache.Cache, key, target, rule, actual s
 			"file", disk.FilePath(key))...)
 }
 
+// writeTicketCtxKey 写令牌在请求 context 中的键（unexported 空结构体，避免跨包冲突）。
+type writeTicketCtxKey struct{}
+
+// withWriteTicket 把写令牌挂到请求 context 副本上（返回新请求；原请求不变）。
+func withWriteTicket(r *http.Request, t *cache.WriteTicket) *http.Request {
+	if r == nil || t == nil {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), writeTicketCtxKey{}, t))
+}
+
+// writeTicketFromRequest 从请求 context 取写令牌（未挂载或 r 为 nil 返回 nil，
+// 此时 SetWithTicket / PartWriteAllowed 退回无协调兼容语义）。
+func writeTicketFromRequest(r *http.Request) *cache.WriteTicket {
+	if r == nil {
+		return nil
+	}
+	t, _ := r.Context().Value(writeTicketCtxKey{}).(*cache.WriteTicket)
+	return t
+}
+
+// stripTargetQuery 去掉目标串的查询串（路径目标元信息只记录路径本身，不保存无关参数）。
+func stripTargetQuery(target string) string {
+	if i := strings.IndexByte(target, '?'); i >= 0 {
+		return target[:i]
+	}
+	return target
+}
+
+// sanitizeURLTarget 把完整 URL 目标脱敏为 scheme://host/path 形态：去掉查询串（可能含
+// 签名令牌）、userinfo 与 fragment；解析失败时退回去查询串/去 fragment 的原串。
+func sanitizeURLTarget(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		t := stripTargetQuery(target)
+		if i := strings.IndexByte(t, '#'); i >= 0 {
+			t = t[:i]
+		}
+		return t
+	}
+	clean := *u
+	clean.User = nil
+	clean.RawQuery = ""
+	clean.ForceQuery = false
+	clean.Fragment = ""
+	clean.RawFragment = ""
+	return clean.String()
+}
+
+// targetMetadata 根据请求与目标生成缓存条目/半截元信息的目标归属字段：
+//   - 路径目标（如 docker registry 的 v2/...）：TargetKind=path、Host=入站 Host 小写归一化、
+//     Target=去查询串的路径目标；
+//   - 完整 URL 目标：TargetKind=url、Host 留空、Target=脱敏后的 scheme://host/path。
+func targetMetadata(r *http.Request, target string) (kind, host, tgt string) {
+	if isPathTarget(target) {
+		kind = cache.TargetKindPath
+		if r != nil {
+			host = strings.ToLower(strings.TrimSpace(r.Host))
+		}
+		tgt = stripTargetQuery(target)
+		return kind, host, tgt
+	}
+	return cache.TargetKindURL, "", sanitizeURLTarget(target)
+}
+
 // finalizeFetchEntry 回源完成后的缓存写入与留痕（仅 GET，条件与日志字段与旧版一致）：
 // 仅缓存满足成功判据的 200 响应（TTL 在写入时固化）；304 与「回源成功但未过判据」
 // 分别留痕说明为什么这次没写缓存文件。logSource 为本路写缓存的日志来源（source 键，
@@ -1103,7 +1186,17 @@ func (s *Server) finalizeFetchEntry(r *http.Request, key, target string, ent *ca
 		}
 		ent.TTL = eff.CacheTTL // TTL 在写入时固化到条目（0 = 永不过期）
 		if disk != nil {
-			if serr := disk.Set(key, ent); serr != nil {
+			// 写入前填充目标归属元信息（路径目标记录入站 Host + 去查询串路径；完整 URL 目标
+			// 记录脱敏后的 scheme://host/path），供管理命令按镜像/Host/digest 精确定位条目。
+			ent.TargetKind, ent.TargetHost, ent.Target = targetMetadata(r, target)
+			// 带写令牌写入：下载期间该 key 被删除（代际变化）时放弃落盘，绝不回填刚删内容。
+			if serr := disk.SetWithTicket(key, writeTicketFromRequest(r), ent); serr != nil {
+				if errors.Is(serr, cache.ErrWriteStale) {
+					s.log.Info("缓存写入因删除失效，已放弃落盘",
+						labels.attrs(logSource, "key", key, "target", truncate(target, 300),
+							"reason", "deleted_generation_stale")...)
+					return false
+				}
 				s.log.Warn("写入缓存失败", labels.attrs(logSource, "key", key, "target", target, "err", serr)...)
 				return false
 			}

@@ -634,6 +634,21 @@ url-redirect:
   #   #   username: demo@gmail.com
   #   #   password: "${HL_HOULANG_TOKEN}"   # 启动容器时 -e HL_HOULANG_TOKEN=真实令牌
 
+# ----------------------------------------------------------------------------
+# HTTP 管理命令（删除已缓存的 Docker 镜像等，详见 docs/命令.md；默认关闭）
+# 管理路由前缀：/_proxy-cache/admin/v1/docker-cache（复用现有监听端口）
+# 安全边界：
+#   - 默认 false 关闭：关闭时管理路由一律返回 404（不暴露存在性），代理功能完全不变
+#   - 启用时 admin.token 必填且长度必须 >=16（Validate 校验，否则启动失败）
+#   - 管理命令令牌优先用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入，不落配置文件
+#   - 仅支持 Authorization: Bearer <token>；来源 IP 白名单可选（不信任 X-Forwarded-For）
+#   - 建议仅内网使用或经 HTTPS 反向代理访问，不要在公网明文传输令牌
+# ----------------------------------------------------------------------------
+admin:
+  enabled: false             # 默认关闭；true 时必须配置 token（>=16 字符）
+  token: ""                  # 管理令牌（建议用环境变量 PROXY_CACHE_ADMIN_TOKEN 注入）
+  allowed-cidrs: []          # 可选来源 IP 白名单，如 ["127.0.0.1/32", "172.16.0.0/12"]；空 = 不限制（仍需 token）
+
 # 缓存配置
 # 注意：整块注释掉 cache: 并不等于关闭缓存！未配置时启用内置默认值
 #   （enabled: true / path: ./cache-data / ttl: 30m / clean-interval: 10m，

@@ -164,6 +164,28 @@ var logKeyZh = map[string]string{
 	"prefetch":  "预取数",
 	"interval":  "汇总间隔",
 
+	// HTTP 管理命令（proxy/admin*.go，默认关闭，详见 docs/命令.md）
+	"admin":               "管理命令",
+	"admin_enabled":       "管理命令开关",
+	"admin_allowed_cidrs": "管理来源白名单数",
+	"dry_run":             "预演",
+	"images":              "镜像列表",
+	"digests":             "摘要列表",
+	"host_filter":         "主机过滤",
+	"scanned_dirs":        "扫描目录数",
+	"scanned_files":       "扫描文件数",
+	"matched_entries":     "匹配条目数",
+	"matched_parts":       "匹配半截数",
+	"matched_partmeta":    "匹配半截元数据数",
+	"deleted_entries":     "删除条目数",
+	"deleted_parts":       "删除半截数",
+	"deleted_partmeta":    "删除半截元数据数",
+	"deleted_bytes":       "删除字节数",
+	"skipped_legacy":      "跳过旧条目数",
+	"error_count":         "失败数",
+	"duration_ms":         "耗时毫秒",
+	"step":                "处理步骤",
+
 	// 错误
 	"err":     "错误",
 	"error":   "错误信息",

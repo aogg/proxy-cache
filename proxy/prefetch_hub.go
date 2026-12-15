@@ -868,8 +868,10 @@ func (s *Server) commitPrefetchHubHeader(w http.ResponseWriter, status int, head
 // 不叠加 slowdownload 慢速升级多源并发续传：上游速率由预取那一路决定，过慢时靠搭车
 // 订阅超时降级 + 客户端 Range 重试兜底（取舍见文件头注释）。
 func (s *Server) prefetchBlobStreaming(req *http.Request, key, target, digest string, eff config.Options, disk *cache.Cache) (*cache.Entry, error) {
-	// docker 日志统一标签：blob 目标解析 image/digest（登记 hub 条目与本函数全部日志用）
+	// docker 日志统一标签：blob 目标解析 image/digest（登记 hub 条目与本函数全部日志用）；
+	// 同时记录目标归属字段与写令牌（半截保存与删除代际检查用）
 	labels := parseDockerLogInfo(target)
+	labels = labels.withTarget(req, target)
 	hub := s.prefetchHubOrInit()
 	// 半截删除身份令牌：在下载开始前抓取当前半截身份，成功后/摘要不符时只清理这份
 	// 半截，绝不误删下载期间其它源并发保存的新半截（见 partDeleteToken / safeRemovePart）。
