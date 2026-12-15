@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号，默认 1.0.0（可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.0.0"
+var Version = "1.0.1"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{
