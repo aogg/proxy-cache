@@ -19,15 +19,27 @@ import (
 
 // TestABConcurrentABRaceTailQuotaStress（问题 6/16）：A+B+策略A竞速+尾部竞速真实并发压测：
 // 账本峰值不超过上限、任意时刻 used==usedA+usedB、票幂等释放、内容逐字节正确。
+// A/B 启动用同步信号编排而非靠同时启动撞竞态：先让 A 产生分片进度打开 B 门禁并挂起
+// 在数据面（仍持 A 票、未完成），再启动 B 真实进入数据面，随后补上第二个 A 让 A+B 并发
+// 占票与数据面重叠，最后放行 A 完成全程下载；B 不再因「A 刚登记关闸」偶发 errABGateClosed。
 func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 	abTestReset(t)
 	ConfigureChunkQuotaLimits(12, 4, 8)
 	defer ConfigureChunkQuotaLimits(defaultChunkMaxInflight, defaultChunkAFloor, defaultChunkBMax)
-	const total = 4 << 20
+	const total = 12 << 20
 	data := blobPattern(total)
+	// A 级请求写满 320KB（> 首片 256KB 闸门、< 512KB 块长）后挂起等待 releaseA：此时
+	// 首片已出现进度（门禁打开）、A 仍占着 A 票且任务未完成；小块（竞速首块/探测）照常写完。
+	const aHoldBytes = 320 << 10
+	releaseA := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAllA := func() { releaseOnce.Do(func() { close(releaseA) }) }
+	defer releaseAllA()
+	var bServed atomic.Int64
 	mkUp := func() *httptest.Server {
 		u := &abRangeServer{data: data}
 		u.fn = func(w http.ResponseWriter, r *http.Request, start, end int64) bool {
+			isA := strings.HasSuffix(r.URL.Path, "-0") || strings.HasSuffix(r.URL.Path, "-1")
 			body := data[start : end+1]
 			status := http.StatusPartialContent
 			if r.Header.Get("Range") == "" {
@@ -42,6 +54,7 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			w.WriteHeader(status)
 			fl, _ := w.(http.Flusher)
+			written := 0
 			for off := 0; off < len(body); off += 64 << 10 {
 				if r.Context().Err() != nil {
 					return true
@@ -55,6 +68,17 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 				}
 				if fl != nil {
 					fl.Flush()
+				}
+				written += n
+				if !isA {
+					bServed.Add(int64(n))
+				}
+				if isA && written >= aHoldBytes && written < len(body) {
+					select {
+					case <-releaseA:
+					case <-r.Context().Done():
+						return true
+					}
 				}
 				time.Sleep(3 * time.Millisecond)
 			}
@@ -87,11 +111,12 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 	}
 	eff.URLRedirect = items
 	type job struct {
-		run *chunkDownloadRun
-		buf bytes.Buffer
-		err error
+		run     *chunkDownloadRun
+		buf     bytes.Buffer
+		err     error
+		started bool
 	}
-	var jobs []*job
+	jobs := make([]*job, 4)
 	var wg sync.WaitGroup
 	var stopPoll atomic.Bool
 	var pollErr atomic.Value
@@ -116,7 +141,8 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 		}
 	}
 	go startPoll()
-	// 2 个 A run + 2 个 B run 同时并发（真实数据面）
+	defer stopPoll.Store(true)
+	// 先构造 2 个 A run + 2 个 B run（真实数据面），再按同步条件编排启动顺序。
 	for i := 0; i < 4; i++ {
 		levelA := i < 2
 		target := fmt.Sprintf("%s-%d", slowPath, i)
@@ -133,14 +159,68 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 		if !levelA {
 			run.setABLevel(levelB, fmt.Sprintf("stress-b-%d", i))
 		}
-		j := &job{run: run}
-		jobs = append(jobs, j)
+		jobs[i] = &job{run: run}
+	}
+	startJob := func(j *job) {
+		j.started = true
 		wg.Add(1)
 		go func(j *job) {
 			defer wg.Done()
 			j.err = j.run.merge(func(p []byte) { j.buf.Write(p) }, func() bool { return false }, func(time.Time, int) {})
 		}(j)
 	}
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				detail := fmt.Sprintf("activeA=%d activeB=%d quota=%+v gate=%+v bServed=%d",
+					chunkLevelMgr.activeACount(), chunkLevelMgr.activeBCount(), ChunkQuotaSnapshot(),
+					chunkLevelMgr.bGateSnapshot(), bServed.Load())
+				releaseAllA()
+				for _, j := range jobs {
+					if j != nil && j.started {
+						j.run.abortAll("stress wait timeout: " + desc)
+					}
+				}
+				stopPoll.Store(true)
+				waiter := make(chan struct{})
+				go func() { wg.Wait(); close(waiter) }()
+				select {
+				case <-waiter:
+				case <-time.After(5 * time.Second):
+				}
+				t.Fatalf("等待条件超时: %s (%s)", desc, detail)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	// 1) 先启动 A run #0：等 A 真实出现分片进度（门禁按 ratio=0.1 打开），此时 A 挂在
+	// 数据面请求上（未完成、仍占 A 票），不存在「A 刚登记关闸」的竞态窗口。
+	startJob(jobs[0])
+	waitCond("A 级 run 登记并出现分片进度、B 门禁打开", func() bool {
+		snap := chunkLevelMgr.bGateSnapshot()
+		return chunkLevelMgr.activeACount() == 1 && chunkLevelMgr.activeBCount() == 0 &&
+			snap.open && snap.progressedA > 0
+	})
+	// 2) 门禁稳定打开后启动 2 个 B run：等它们真正进入合并数据面并持 B 票、上游已回数据。
+	startJob(jobs[2])
+	startJob(jobs[3])
+	waitCond("B 级 run 进入合并数据面并持 B 票回数据", func() bool {
+		q := ChunkQuotaSnapshot()
+		return chunkLevelMgr.activeACount() == 1 && chunkLevelMgr.activeBCount() == 2 &&
+			q.usedB > 0 && q.used == q.usedA+q.usedB && bServed.Load() > 0
+	})
+	// 3) 再启动第二个 A run：与已挂起的 A #0 和正在下载的 B 真实并发重叠（4 个 run 同
+	// 时在飞，A#1 已起 lane 占票；B 此刻仍 active 且数据面在跑）。
+	startJob(jobs[1])
+	waitCond("第二个 A run 启动 lane 与 A/B 并发", func() bool {
+		q := ChunkQuotaSnapshot()
+		return chunkLevelMgr.activeACount() == 2 && chunkLevelMgr.activeBCount() == 2 &&
+			jobs[1].run.liveLanes() > 0 && q.used == q.usedA+q.usedB
+	})
+	// 放行全部 A 数据面请求，4 个作业继续真实并发下载到结束。
+	releaseAllA()
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {
@@ -148,7 +228,9 @@ func TestABConcurrentABRaceTailQuotaStress(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		stopPoll.Store(true)
 		for _, j := range jobs {
-			j.run.abortAll("stress timeout")
+			if j.started {
+				j.run.abortAll("stress timeout")
+			}
 		}
 		<-done
 		t.Fatal("并发压测下载超时")
