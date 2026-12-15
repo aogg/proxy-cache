@@ -2135,8 +2135,17 @@ func (s *Server) resumeBlobStreaming(w http.ResponseWriter, r *http.Request, key
 func (s *Server) serveResumeComplete(w http.ResponseWriter, r *http.Request, key, target, digest string, ent *prefetchStreamEntry, eff config.Options, disk *cache.Cache, partFile *os.File, start time.Time, finalize func(*cache.Entry), cr ...blobRangeSpec) (*cache.Entry, bool, error) {
 	labels := parseDockerLogInfo(target) // 日志统一标签（执行方日志统一 source=resume）
 	// 半截文件大小即完整 blob 长度：不把文件读进内存（旧版 os.ReadFile 会把整个 blob
-	// 物化一遍），以流式 body 来源交给 finalize 写缓存与随后的回放
-	partSize, pok := disk.PartSize(key)
+	// 物化一遍），以流式 body 来源交给 finalize 写缓存与随后的回放。
+	// 有已打开的校验句柄时以句柄 Stat 的长度为准：路径可能在校验后被删除/替换，
+	// 句柄仍指向本次续传校验过的真实字节，继续走句柄校验与回放，不因路径消失降级全量重下。
+	partSize, pok := int64(0), false
+	if partFile != nil {
+		if st, serr := partFile.Stat(); serr == nil {
+			partSize, pok = st.Size(), true
+		}
+	} else {
+		partSize, pok = disk.PartSize(key)
+	}
 	if !pok || partSize <= 0 {
 		// 广播搭车订阅者降级后走既有全量回源兜底（半截保留；commit 前未向客户端写过字节）
 		rerr := fmt.Errorf("半截文件不存在或为空（size=%d, ok=%v）", partSize, pok)
