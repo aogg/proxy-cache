@@ -266,24 +266,28 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	chunkGate := resolveChunkedDownload(r, res, eff, winnerStartAt, knownTotalAt, 0, escalatable)
 	if chunkGate.enabled {
 		multi = multiSourcePlan{sourceType: multi.sourceType, reason: multiSourceReasonChunkedTakeover}
-		s.log.Info("真分片下载接管本流（慢速升级与时间驱动多源补充一律不启用）",
-			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
-				"reason", multiSourceReasonChunkedTakeover,
-				"mode", chunkSourcesModeDesc(eff),
-				"total", knownTotalAt, "total_source", totalSourceAt,
-				"concurrency", eff.ChunkedDownloadConcurrency,
-				"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
-				"per_source", eff.ChunkedDownloadPerSource,
-				"adaptive", eff.ChunkedDownloadAdaptive,
-				"shard_size", eff.ChunkedDownloadShardSize,
-				"first_shard", eff.ChunkedDownloadFirstShardSize,
-				"race", eff.ChunkedDownloadShardRace,
-				"range_probe", chunkGate.rangeProbe,
-				"work_stealing", eff.ChunkedDownloadWorkStealing,
+		takeoverArgs := labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+			"reason", multiSourceReasonChunkedTakeover,
+			"mode", chunkSourcesModeDesc(eff),
+			"total", knownTotalAt, "total_source", totalSourceAt,
+			"concurrency", eff.ChunkedDownloadConcurrency,
+			"max_concurrency", eff.ChunkedDownloadMaxConcurrency,
+			"per_source", eff.ChunkedDownloadPerSource,
+			"adaptive", eff.ChunkedDownloadAdaptive,
+			"shard_size", eff.ChunkedDownloadShardSize,
+			"first_shard", eff.ChunkedDownloadFirstShardSize,
+			"race", eff.ChunkedDownloadShardRace,
+			"range_probe", chunkGate.rangeProbe,
+			"min_size", eff.ChunkedDownloadMinSize,
+			"candidates", len(candidates))
+		// 默认分片模式不输出误导性的 work-stealing 字段（block_size=0 / tail_race=true）。
+		if eff.ChunkedDownloadWorkStealing {
+			takeoverArgs = append(takeoverArgs,
+				"work_stealing", true,
 				"block_size", eff.ChunkedDownloadBlockSize,
-				"tail_race", eff.ChunkedDownloadTailRaceEnabled,
-				"min_size", eff.ChunkedDownloadMinSize,
-				"candidates", len(candidates))...)
+				"tail_race", eff.ChunkedDownloadTailRaceEnabled)
+		}
+		s.log.Info("真分片下载接管本流（慢速升级与时间驱动多源补充一律不启用）", takeoverArgs...)
 	} else if chunkGate.reason != chunkReasonDisabled {
 		// 开关开着但没接管：Debug 留痕原因（小文件 / 非 Range 是常态，Info 会刷屏）
 		s.log.Debug("未启用真分片下载",
@@ -531,28 +535,33 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				dockerLogSourceClient, target, res, chunkStart, knownTotalAt-1, knownTotalAt,
 				eff.ChunkedDownloadConcurrency, eff.ChunkedDownloadMaxConcurrency, eff.ChunkedDownloadAdaptive)
 			chunkedRanges := len(run.tasks)
-			s.log.Info("真分片下载开始（Range 分片并发，按偏移有序合并）",
-				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
-					"reason", multiSourceReasonChunkedTakeover,
-					"mode", run.sourcesMode,
-					"total", knownTotalAt, "offset", chunkStart,
-					"chunks", chunkedRanges,
-					"concurrency", run.desired,
-					"max_concurrency", chunkMaxLanesOf(run),
-					"usable_sources", chunkUsableSourcesOf(run),
-					"per_source", run.perSource,
-					"shard_size", run.shardSize,
-					"first_shard", run.firstShardSize,
-					"race", run.shardRace,
-					"range_probe", run.rangeProbe,
-					"adaptive", eff.ChunkedDownloadAdaptive,
-					"work_stealing", run.wsMode,
+			startArgs := labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+				"reason", multiSourceReasonChunkedTakeover,
+				"mode", run.sourcesMode,
+				"total", knownTotalAt, "offset", chunkStart,
+				"chunks", chunkedRanges,
+				"concurrency", run.desired,
+				"max_concurrency", chunkMaxLanesOf(run),
+				"usable_sources", chunkUsableSourcesOf(run),
+				"per_source", run.perSource,
+				"shard_size", run.shardSize,
+				"first_shard", run.firstShardSize,
+				"race", run.shardRace,
+				"range_probe", run.rangeProbe,
+				"adaptive", eff.ChunkedDownloadAdaptive,
+				"bytes", total)
+			// work-stealing 字段仅在 wsMode 输出（默认分片模式不打印 block_size=0 /
+			// verify_threads=0 等无效字段，避免排障误导）。
+			if run.wsMode {
+				startArgs = append(startArgs,
+					"work_stealing", true,
 					"block_size", run.wsBlockSize,
 					"verify_threads", run.verifyThreads,
 					"verify_block_size", run.verifyBlockSize,
 					"tail_race", run.tailRace,
-					"tail_race_blocks", run.tailRaceBlocks,
-					"bytes", total)...)
+					"tail_race_blocks", run.tailRaceBlocks)
+			}
+			s.log.Info("真分片下载开始（Range 分片并发，按偏移有序合并）", startArgs...)
 			chunkRunRef = run
 			cerr := run.merge(writeOut, func() bool { return clientErr != nil },
 				func(now time.Time, live int) {

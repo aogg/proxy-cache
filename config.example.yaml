@@ -491,6 +491,11 @@ fallback-direct: true
 #   * 每 worker 本地预取窗口（2 块，不分配缓冲）+ 空闲 worker 从慢/忙 worker 窃取未领取块；
 #     所有队列操作同锁原子移出，绝不重复领取；未领取块不分配缓冲（有界内存）；
 #     worker 退出时本地未领取块交还全局队列；合并游标仍按绝对偏移严格有序输出；
+#   * 每 run 全局缓冲槽上限（默认 maxLanes+2，硬上限 64）：读块前 acquire，按序消费完/
+#     重排/校验失败/终止时 release；校验中/待交付块仍占槽；游标块保留最后一个槽位防死锁
+#     （慢游标时不会把整对象驻留内存）；
+#   * 块级失败重排仍与旧分片一致：按 start+received 续拉、非胜者源按该偏移做跨源 guard，
+#     最终写缓存前整文件 sha256+长度强校验兜底；校验失败/尾部竞速失败从块起点整块重下；
 #   * 后台校验线程池（chunked-download-verify-enabled 默认 true、-verify-threads 默认 2
 #     范围 [1,4]、-verify-block-size 默认 1MB 范围 [64KB,100MB]）：下载完成的块异步校验，
 #     校验通过才允许按序交付；校验失败标记坏源（reason=verify_failed）并只把该块整块
@@ -500,20 +505,30 @@ fallback-direct: true
 #     VerifyFunc / BlockDigestProvider 实现：有可信块摘要（如稀疏续传元数据/调用方注入）
 #     时做块级哈希校验，否则校验池只做长度/偏移/结构/副本一致性检查（校验单元按
 #     verify-block-size 切分），最终仍以写缓存前整文件 sha256+长度强校验兜底；
+#     可插拔校验 panic 会 recover 成本 run 致命错误（fatal abort、不写缓存、不崩进程）；
+#     verify-enabled=false 时后台校验/尾部竞速不调用可插拔 VerifyFunc/BlockDigestProvider；
+#     校验池停止时 worker 优先退出不再吃任务，submit 失败会清理 Verifying 并重排释放槽；
+#     规则级 verify-threads / tail-race-blocks 显式 0 回落默认 2（不继承全局；nil 才继承）；
 #   * 尾部竞速（chunked-download-tail-race-enabled 默认 true（仅总开关开启时生效）、
 #     -tail-race-blocks 默认 2 范围 [1,8]）：末尾 N 块由多源并发拉取（最多 3 源），每条
-#     副本走严格 Range 校验+跨源 guard+块校验+进程级账本计票；先通过校验者胜出，落败路
-#     立即取消且不写缓存，重复流量计入 netRecv/layer_net_redundant；落败副本若完成且摘要
-#     与胜者不一致判源坏；
+#     副本走严格 Range 校验+跨源 guard（支持 raceCtx 取消）+块校验+进程级账本计票；源准入
+#     遵守源池探测占用/慢源冷却/单源 active 上限，备源 racer 做 src.active++/--，主源沿用
+#     lane 的 active；游标仍缺块时不提前竞速；先通过校验者胜出，落败路立即取消且不写缓存，
+#     重复流量计入 netRecv/layer_net_redundant；落败副本若完成且摘要与胜者不一致判源坏
+#     （verify_failed）；错误分类：HTML=chunkFailureHTML（立即/不计窗口）、建连 DNS/TLS=
+#     chunkFailureConnect（软失败/不计窗口）、读错误=read、guard 不一致=content、校验失败=
+#     verify；全部竞速/drain 协程 WaitGroup 由 merge 返回前 cancel+wait 收口（断开/回退同样
+#     收口），quota 归还、无 goroutine/连接泄漏；胜出日志 tail_race_sources 输出实际源数；
 #   * 稀疏续传（运行内）：按块位图记录已校验通过块（允许乱序完成、按块失败清除/重下）；
 #     与现有 .part/PartMeta（前缀续传 + 源/长度/摘要来源校验）格式不兼容，为避免毒化现有
 #     续传与缓存，本期**只做运行内稀疏块状态，不持久化块位图到 .part**；中断后仍按既有
 #     .part 前缀续传语义从已存前缀继续（边界见 README）；
 #   * 源元数据探测/吞吐选源/慢源剔除/故障切换/回退胜者单流全部复用既有 chunkprobe.go /
 #     chunksource.go / chunkslow.go / chunkfetch.go 路径（校验失败新增 verify_failed 分类）。
-# 观测：开始日志带 work_stealing/block_size/verify_threads/verify_block_size/tail_race/
-#   tail_race_blocks；完成日志带 sparse_blocks/sparse_done/verify_failed/tail_races/
-#   ws_steals；块校验失败/尾部竞速/窃取有独立 Info/Warn/Debug 日志。
+# 观测：ws 模式下开始日志带 work_stealing/block_size/verify_threads/verify_block_size/
+#   tail_race/tail_race_blocks；完成日志带 sparse_blocks/sparse_done/verify_failed/
+#   tail_races/ws_steals/ws_buf_limit/ws_buf_used；默认分片模式不输出这些 ws 字段；
+#   块校验失败/校验 panic/尾部竞速/窃取有独立 Info/Warn/Debug/Error 日志。
 # 注意：chunked-download-verify-enabled / tail-race-enabled 在直接构造 Options 的代码里需
 #   显式赋值（配置文件 ResolveOptions 会补默认 true）；总开关默认 false，关闭时行为与旧版
 #   完全一致。

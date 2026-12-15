@@ -17,6 +17,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"time"
@@ -702,9 +703,13 @@ func (run *chunkDownloadRun) requeueTaskLocked(task *chunkTask) {
 	// 已经在该队列里就不重复入队（源剔除与重试路径可能重复调用）
 	for _, t := range run.requeued {
 		if t == task {
+			run.releaseWSBufferSlotLocked(task)
 			return
 		}
 	}
+	// 重新排队释放本 run 的全局缓冲槽（下一次真正读块前再 acquire；块已收部分字节保留，
+	// 仍按 start+received 续拉；与既有分片模式语义一致，最终由按偏移 guard + 整文件 sha256 把关）。
+	run.releaseWSBufferSlotLocked(task)
 	task.state = chunkTaskPending
 	task.source = nil
 	task.owned = false
@@ -812,8 +817,17 @@ type chunkGuardEntry struct {
 //
 // 返回值 data 只读共享，调用方不得修改。
 func (run *chunkDownloadRun) taskGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
+	return run.taskGuardAtContext(run.r.Context(), task, offset)
+}
+
+// taskGuardAtContext 与 taskGuardAt 相同，但 guard Range 请求受传入 ctx 取消（尾部竞速
+// 传 raceCtx：客户端断开/胜出 cancel 时 guard 请求必须立刻收手，不能继续挂在 run.r 上）。
+func (run *chunkDownloadRun) taskGuardAtContext(ctx context.Context, task *chunkTask, offset int64) ([]byte, bool) {
 	if task == nil {
 		return nil, false
+	}
+	if ctx == nil {
+		ctx = run.r.Context()
 	}
 	task.guardMu.Lock()
 	for _, e := range task.guardCache {
@@ -824,7 +838,14 @@ func (run *chunkDownloadRun) taskGuardAt(task *chunkTask, offset int64) ([]byte,
 		}
 	}
 	task.guardMu.Unlock()
-	data, ok := run.fetchGuardAt(task, offset)
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	data, ok := run.fetchGuardAtContext(ctx, task, offset)
+	if ctx.Err() != nil {
+		// 取消导致的 guard 不可用不写入缓存（避免把「取消」当成源不支持 Range 的结论）
+		return nil, false
+	}
 	task.guardMu.Lock()
 	// 换源并发时可能已有别的 lane 缓存了同一偏移：直接采用缓存，避免重复项占满槽位
 	for _, e := range task.guardCache {
@@ -848,6 +869,18 @@ func (run *chunkDownloadRun) taskGuardAt(task *chunkTask, offset int64) ([]byte,
 //   - 复用胜者候选的连接配置（http-proxy/insecure/auth/超时），绝不另造回源逻辑；
 //   - 必须 206 + 合法 Content-Range + 完整字节才可用，否则 Warn 并返回 ok=false。
 func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte, bool) {
+	return run.fetchGuardAtContext(run.r.Context(), task, offset)
+}
+
+// fetchGuardAtContext 带取消上下文的 guard 获取（尾部竞速使用 raceCtx；普通分片路径
+// 通过 fetchGuardAt 传 run.r.Context()）。
+func (run *chunkDownloadRun) fetchGuardAtContext(ctx context.Context, task *chunkTask, offset int64) ([]byte, bool) {
+	if ctx == nil {
+		ctx = run.r.Context()
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	run.mu.Lock()
 	start, end := task.start, task.end
 	run.mu.Unlock()
@@ -859,13 +892,19 @@ func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte
 		n = chunkGuardBytes
 	}
 	guardEnd := offset + n - 1
-	res, err := run.s.startUpstream(run.r.Context(), run.r, run.cand, run.eff,
+	res, err := run.s.startUpstream(ctx, run.r, run.cand, run.eff,
 		fmt.Sprintf("bytes=%d-%d", offset, guardEnd), nil, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		run.warnGuardUnavailable(task, offset, guardEnd, n, err)
 		return nil, false
 	}
 	defer res.Close()
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	if verr := validateChunkRange(res.status, res.header, offset, guardEnd, run.total); verr != nil {
 		run.warnGuardUnavailable(task, offset, guardEnd, n, verr)
 		return nil, false
@@ -879,6 +918,9 @@ func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte
 		buf = append(buf, res.first[:take]...)
 	}
 	for int64(len(buf)) < n && res.body != nil {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		need := n - int64(len(buf))
 		if need > chunkReadBufSize {
 			need = chunkReadBufSize
@@ -892,8 +934,14 @@ func (run *chunkDownloadRun) fetchGuardAt(task *chunkTask, offset int64) ([]byte
 			chunkNetRecvAdd(int64(m))
 		}
 		if rerr != nil {
+			if ctx.Err() != nil {
+				return nil, false
+			}
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		return nil, false
 	}
 	if int64(len(buf)) < n {
 		run.warnGuardUnavailable(task, offset, guardEnd, n,

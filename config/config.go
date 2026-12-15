@@ -850,7 +850,8 @@ type DomainRule struct {
 	// work-stealing 开启时生效）。
 	ChunkedDownloadVerifyEnabled *bool `yaml:"chunked-download-verify-enabled"`
 	// ChunkedDownloadVerifyThreads 该规则的后台校验线程数（语义同全局
-	// chunked-download-verify-threads）。nil / 0 = 默认 2；非 0 范围 [1, 4]。
+	// chunked-download-verify-threads）：nil（未配置）沿用全局；显式 0 = 回落默认 2
+	//（不继承全局）；非 0 范围 [1, 4]。
 	ChunkedDownloadVerifyThreads *int `yaml:"chunked-download-verify-threads"`
 	// ChunkedDownloadVerifyBlockSize 该规则的物理校验块大小（语义同全局
 	// chunked-download-verify-block-size）。nil / 0 = 默认 1MB；非 0 范围 [64KB, 100MB]。
@@ -860,7 +861,8 @@ type DomainRule struct {
 	// work-stealing 开启时生效）。
 	ChunkedDownloadTailRaceEnabled *bool `yaml:"chunked-download-tail-race-enabled"`
 	// ChunkedDownloadTailRaceBlocks 该规则尾部竞速参与的末尾块数（语义同全局
-	// chunked-download-tail-race-blocks）。nil / 0 = 默认 2；非 0 范围 [1, 8]。
+	// chunked-download-tail-race-blocks）：nil（未配置）沿用全局；显式 0 = 回落默认 2
+	//（不继承全局）；非 0 范围 [1, 8]。
 	ChunkedDownloadTailRaceBlocks *int `yaml:"chunked-download-tail-race-blocks"`
 	// URLRedirectSpeedAware 该规则是否启用候选速度感知（语义同全局
 	// url-redirect-speed-aware）。nil（未配置）沿用全局。
@@ -3378,8 +3380,12 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		if r.ChunkedDownloadVerifyEnabled != nil {
 			o.ChunkedDownloadVerifyEnabled = *r.ChunkedDownloadVerifyEnabled
 		}
-		if r.ChunkedDownloadVerifyThreads != nil && *r.ChunkedDownloadVerifyThreads > 0 {
+		if r.ChunkedDownloadVerifyThreads != nil {
+			// 规则级显式 0 = 回落默认 2（不继承全局；nil 才继承全局）：区分 nil / 0。
 			v := *r.ChunkedDownloadVerifyThreads
+			if v <= 0 {
+				v = DefaultChunkedDownloadVerifyThreads
+			}
 			if v < ChunkedDownloadVerifyThreadsMin {
 				v = ChunkedDownloadVerifyThreadsMin
 			}
@@ -3395,8 +3401,12 @@ func (c *Config) ResolveOptions(host, targetURL string, fullURL bool) Options {
 		if r.ChunkedDownloadTailRaceEnabled != nil {
 			o.ChunkedDownloadTailRaceEnabled = *r.ChunkedDownloadTailRaceEnabled
 		}
-		if r.ChunkedDownloadTailRaceBlocks != nil && *r.ChunkedDownloadTailRaceBlocks > 0 {
+		if r.ChunkedDownloadTailRaceBlocks != nil {
+			// 规则级显式 0 = 回落默认 2（不继承全局；nil 才继承全局）：区分 nil / 0。
 			v := *r.ChunkedDownloadTailRaceBlocks
+			if v <= 0 {
+				v = DefaultChunkedDownloadTailRaceBlocks
+			}
 			if v < ChunkedDownloadTailRaceBlocksMin {
 				v = ChunkedDownloadTailRaceBlocksMin
 			}

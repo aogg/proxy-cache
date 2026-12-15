@@ -595,20 +595,9 @@ func (run *chunkDownloadRun) continuationTaskForWorkerLocked(src *chunkSource, w
 	if !run.wsMode || run.ws == nil {
 		return run.continuationTaskLocked(src)
 	}
-	task := run.ws.peekLocal(workerID)
-	if task == nil {
-		task = run.nextTaskLocked()
-	}
-	if task == nil {
-		return nil
-	}
-	// 慢层源仍逐片复检准入公式（与既有行为一致），绝不因续领绕过慢层限制。
-	if src != nil && src.tier == chunkSourceTierSlow {
-		if admit, reason := run.slowAdmitLocked(task); !admit {
-			run.logSlowRejectLocked(task, reason)
-			return nil
-		}
-	}
+	// work-stealing 续领统一走 wsClaimTaskLocked：本地窗口/窃取/全局队列的最终实际任务
+	// 在同一把 run.mu 锁内确定，并对其执行慢层准入（不再对 preview 任务判定后再领取/
+	// 窃取另一个任务；慢源绝不拿未准入的首块/游标块）。
 	return run.wsClaimTaskLocked(workerID, src)
 }
 
@@ -652,6 +641,13 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 		if run.taskSourcePruned(task) {
 			run.requeueTask(task)
 			return
+		}
+		// work-stealing 全局缓冲槽：读块前 acquire（校验中/待交付期间一直占槽；游标块保留
+		// 一个槽位避免慢游标死锁）；重排/校验失败/终止/按序消费完才 release。
+		if run.wsMode {
+			if !run.acquireWSBufferSlot(task) {
+				return
+			}
 		}
 		// 尾部竞速（chunked-download-tail-race-enabled，仅 work-stealing 模式）：末尾少量
 		// 未完成块由多源并发竞速，先通过校验者胜出，落败路立即取消且不写缓存。
@@ -811,8 +807,16 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 			if errors.As(readErr, &slowErr) && slowErr != nil {
 				obs = &slowErr.obs
 			}
-			if run.wsMode && run.ws != nil && task.wsWorker > 0 {
-				run.ws.markSlow(task.wsWorker, true)
+			if run.wsMode && run.ws != nil {
+				run.mu.Lock()
+				wid := 0
+				if task != nil {
+					wid = task.wsWorker
+				}
+				run.mu.Unlock()
+				if wid > 0 {
+					run.ws.markSlow(wid, true)
+				}
 			}
 			run.handleSlowShard(task, src, obs)
 			return
@@ -1154,8 +1158,9 @@ func (run *chunkDownloadRun) waitBufferSpace(task *chunkTask, stream *chunkStrea
 	defer run.mu.Unlock()
 	lastTouch := time.Now()
 	// 背压上限：默认 chunkBufferLimit（1MB）；work-stealing 开启后台校验时，整块必须收满
-	// 才能校验（校验前合并游标不能消费），因此块大于 1MB 时上限放宽到该块长度（内存上界
-	// = 在飞 lane 数 × block-size，仍是与对象体积无关的有界内存）。
+	// 才能校验（校验前合并游标不能消费），因此块大于 1MB 时上限放宽到该块长度。
+	// 内存上界由本 run 的全局缓冲槽上限（默认 maxLanes+2、封顶 64，游标块保留槽位）兜底：
+	// 完成/校验中/待交付块都占槽，慢游标时不会把整个对象驻留内存（与对象体积无关）。
 	limit := int64(chunkBufferLimit)
 	if run.wsMode && !task.fallbackStream {
 		if l := task.length(); l > limit {
@@ -1343,6 +1348,7 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 	}
 	run.fallbackActive = true
 	run.needFallback = false
+	run.tailRaceStopped = true
 	// 回退单流的专用源：即使源池已被全部剔除，胜者单流/追加尾片仍要有 lane 去拉。
 	run.fallbackSrc = &chunkSource{cand: run.cand, isWinner: true}
 	winner := run.winnerTask
@@ -1361,7 +1367,13 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 		}
 		t.abandoned = true
 		t.owned = false
-		if t.state == chunkTaskPending || t.state == chunkTaskRunning {
+		t.tailRacing = false
+		t.verifying = false
+		// 作废任务释放全局缓冲槽并清空缓冲（防止慢游标/回退后整块驻留内存）
+		run.releaseWSBufferSlotLocked(t)
+		t.buf = nil
+		t.bufBytes = 0
+		if t.state == chunkTaskPending || t.state == chunkTaskRunning || t.state == chunkTaskVerifying {
 			t.state = chunkTaskFailed
 			if t.err == nil {
 				t.err = errChunkAbandoned
@@ -1388,6 +1400,8 @@ func (run *chunkDownloadRun) activateFallback(reason string) {
 	}
 	run.cond.Broadcast()
 	run.mu.Unlock()
+	// 回退后不再需要后台块校验：立即通知校验线程池停止并取消尾部竞速上下文。
+	run.signalStopWSVerifyPool()
 	for _, cancel := range raceCancels {
 		cancel()
 	}

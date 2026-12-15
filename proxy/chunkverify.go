@@ -82,6 +82,11 @@ var errWSVerifyMismatch = errors.New("块校验失败")
 // errWSVerifyDuplicateMismatch 尾部竞速重复副本与已胜出副本摘要不一致（副本一致性红线）。
 var errWSVerifyDuplicateMismatch = errors.New("竞速副本摘要不一致")
 
+// errWSVerifyPanic 可插拔 VerifyFunc / BlockDigestProvider 发生 panic：不是块数据校验
+// 失败（不得按换源重下该块处理），而是本 run 的致命错误——后台校验/尾部竞速捕获后
+// 必须 fatal abort 本 run 且绝不允许写缓存（也绝不允许进程崩溃或被静默吞掉）。
+var errWSVerifyPanic = errors.New("块校验 panic")
+
 // wsVerifier 一次运行期的校验配置快照（不可变，worker 并发只读）。
 type wsVerifier struct {
 	fn            VerifyFunc
@@ -106,6 +111,11 @@ func (v wsVerifier) verifyBlock(blockIndex int, offset, length int64, data []byt
 	}
 	if length <= 0 {
 		return digest, fmt.Errorf("%w: 块 %d 长度为 %d", errWSVerifyMismatch, blockIndex, length)
+	}
+	// verify-enabled=false 时只做结构检查与整块摘要（副本一致性/稀疏记录用），绝不调用
+	// 可插拔 VerifyFunc / BlockDigestProvider（尊重 wsVerify 开关）。
+	if !v.verifyEnabled {
+		return digest, nil
 	}
 	unit := v.unitSize
 	if unit <= 0 {
@@ -137,6 +147,19 @@ func (v wsVerifier) verifyBlock(blockIndex int, offset, length int64, data []byt
 	return digest, nil
 }
 
+// verifyBlockSafe 包装 verifyBlock 并 recover 可插拔校验的 panic：panic 转为
+// errWSVerifyPanic（调用方按本 run 致命错误处理——fatal abort 且不写缓存），绝不让
+// 用户注入的 VerifyFunc / BlockDigestProvider 把进程打崩。
+func (v wsVerifier) verifyBlockSafe(blockIndex int, offset, length int64, data []byte) (digest BlockDigest, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			digest = BlockDigest{}
+			err = fmt.Errorf("%w: 块 %d 校验发生 panic: %v", errWSVerifyPanic, blockIndex, r)
+		}
+	}()
+	return v.verifyBlock(blockIndex, offset, length, data)
+}
+
 // wsVerifyJob 一次后台块校验任务。
 type wsVerifyJob struct {
 	task       *chunkTask
@@ -163,6 +186,13 @@ type wsVerifyPool struct {
 func (p *wsVerifyPool) submit(job wsVerifyJob) bool {
 	if p == nil {
 		return false
+	}
+	// stop 优先：线程池停止后立即返回 false（不把任务塞进已停止的队列），提交方据此
+	// 清理 Verifying 状态并重新排队/释放缓冲槽。
+	select {
+	case <-p.stop:
+		return false
+	default:
 	}
 	select {
 	case p.jobs <- job:
@@ -203,6 +233,12 @@ func (run *chunkDownloadRun) startWSVerifyPool() {
 		go func() {
 			defer p.wg.Done()
 			for {
+				// stop 优先：线程池停止后立刻退出，不再继续消费/丢弃待校验任务。
+				select {
+				case <-p.stop:
+					return
+				default:
+				}
 				select {
 				case <-p.stop:
 					return
@@ -210,8 +246,27 @@ func (run *chunkDownloadRun) startWSVerifyPool() {
 					if job.task == nil {
 						continue
 					}
-					dig, err := verifier.verifyBlock(job.blockIndex, job.offset, job.length, job.data)
+					select {
+					case <-p.stop:
+						return
+					default:
+					}
+					dig, err := verifier.verifyBlockSafe(job.blockIndex, job.offset, job.length, job.data)
 					job.digest, job.err = dig, err
+					if errors.Is(err, errWSVerifyPanic) {
+						// panic 是本 run 致命错误：直接在 worker 内 fatal abort（即使线程池
+						// 同时被 stop，也绝不静默吞掉真正的校验 panic）。
+						run.s.log.Error("work-stealing 后台校验发生 panic，终止本次下载（不写缓存）",
+							run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+								"block", job.blockIndex, "err", err)...)
+						run.fail(fmt.Errorf("work-stealing 后台校验发生 panic，终止本次下载（不写缓存）: %w", err))
+						return
+					}
+					select {
+					case <-p.stop:
+						return
+					default:
+					}
 					select {
 					case p.results <- job:
 					case <-p.stop:
@@ -229,6 +284,11 @@ func (run *chunkDownloadRun) startWSVerifyPool() {
 			select {
 			case <-p.stop:
 				return
+			default:
+			}
+			select {
+			case <-p.stop:
+				return
 			case res := <-p.results:
 				run.handleWSVerifyResult(res)
 			}
@@ -238,6 +298,21 @@ func (run *chunkDownloadRun) startWSVerifyPool() {
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 			"verify_threads", n, "verify_block_size", run.verifyBlockSize,
 			"block_size", run.wsBlockSize)...)
+}
+
+// signalStopWSVerifyPool 立即通知后台校验线程池停止（幂等、不等待）：客户端断开/回退/
+// 致命校验 panic 时调用，让 worker 优先退出、提交方立即解除阻塞；真正等待在 merge
+// 退出时的 stopWSVerifyPool。
+func (run *chunkDownloadRun) signalStopWSVerifyPool() {
+	if run == nil {
+		return
+	}
+	run.mu.Lock()
+	p := run.verifyPool
+	run.mu.Unlock()
+	if p != nil {
+		p.stopOne.Do(func() { close(p.stop) })
+	}
 }
 
 // stopWSVerifyPool 停止并等待后台校验线程池（merge 退出时调用；幂等）。
@@ -253,26 +328,21 @@ func (run *chunkDownloadRun) stopWSVerifyPool() {
 	}
 	p.stopOne.Do(func() { close(p.stop) })
 	p.wg.Wait()
-	run.mu.Lock()
-	run.verifyStopped = true
-	run.mu.Unlock()
 }
 
 // submitWSTaskVerify 把下载完成（received 满）的块提交后台校验。
 // 返回值 (handled, fallback)：handled=true 表示本次 finishTask 已经处理完（已提交校验或
-// 无需再走普通完成路径）；handled=false && fallback=true 表示该任务已进入回退胜者单流
-// 语义（不走后台块校验，由调用方按普通单流完成语义收尾）。
+// 无需再走普通完成路径）；handled=false && fallback=true 表示按普通完成路径收尾
+// （无可后台校验的池/回退胜者单流语义）。
+//
+// 块失败边界（与旧分片一致）：普通源失败/让路/慢源换源重排保留 received，按
+// start+received 续拉并用该偏移的跨源 guard 对账；校验失败/尾部竞速失败才清空 received
+// 从块起点整块重下；最终仍由写缓存前整文件 sha256+长度强校验把关。
 func (run *chunkDownloadRun) submitWSTaskVerify(task *chunkTask, src *chunkSource) (handled, fallback bool) {
 	if run == nil || task == nil {
 		return true, false
 	}
 	run.mu.Lock()
-	pool := run.verifyPool
-	if pool == nil {
-		run.mu.Unlock()
-		// 校验池尚未启动（极端防御/直接单测构造 run）：按无后台校验的普通完成路径收尾
-		return false, true
-	}
 	if task.fallbackStream {
 		run.mu.Unlock()
 		return false, true
@@ -281,9 +351,22 @@ func (run *chunkDownloadRun) submitWSTaskVerify(task *chunkTask, src *chunkSourc
 		run.mu.Unlock()
 		return true, false
 	}
+	if task.state == chunkTaskFailed {
+		run.mu.Unlock()
+		return true, false
+	}
 	if task.received < task.length() {
 		run.mu.Unlock()
 		return true, false
+	}
+	pool := run.verifyPool
+	if pool == nil {
+		// 校验池未启动（极端防御/直接单测构造 run）：没有后台校验就按普通完成路径收尾，
+		// 必须把 verified 置 true（否则 takeBlock 的 wsVerify 闸门会永远等待未校验块）。
+		task.verified = true
+		task.verifying = false
+		run.mu.Unlock()
+		return false, true
 	}
 	length := task.length()
 	data := make([]byte, 0, int(length))
@@ -291,24 +374,57 @@ func (run *chunkDownloadRun) submitWSTaskVerify(task *chunkTask, src *chunkSourc
 		data = append(data, b...)
 	}
 	if int64(len(data)) != length {
-		run.mu.Unlock()
-		// 缓冲长度不符：按块失败处理（换源整块重下）
+		// 缓冲长度不符：清空该块（接收进度也归零，按块从起点重下）并重新排队；不得持锁
+		// 调用 requeueTask（会自锁），必须用 requeueTaskLocked。
 		run.s.log.Warn("work-stealing 块缓冲长度不符，整块重下",
 			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 				"block", task.index, "bytes", len(data), "expected", length)...)
-		run.requeueTask(task)
+		task.buf = nil
+		task.bufBytes = 0
+		task.received = 0
+		task.verified = false
+		task.verifying = false
+		task.attempts++
+		run.requeueTaskLocked(task)
+		run.mu.Unlock()
+		run.broadcast()
+		run.ensureLanes()
 		return true, false
 	}
 	task.verifying = true
 	task.verified = false
-	task.verifySrc = src
 	task.state = chunkTaskVerifying
 	// 校验期间只保留扁平副本（res.data 随校验结果返回）：清掉原分片缓冲，避免每块两份内存。
+	// 任务仍持有本 run 的全局缓冲槽（校验中/待交付都算占槽）。
 	task.buf = nil
 	task.bufBytes = 0
 	job := wsVerifyJob{task: task, src: src, data: data, blockIndex: task.index, offset: task.start, length: length}
 	run.mu.Unlock()
 	if !pool.submit(job) {
+		// 线程池已停止（客户端断开/回退/并发关闭）：不能把任务留在 Verifying 卡死，
+		// 清理校验状态并重新排队（释放缓冲槽），让游标/换源路径继续或随终止收口。
+		run.mu.Lock()
+		if run.aborted || task.abandoned || task.state == chunkTaskFailed {
+			task.verifying = false
+			run.mu.Unlock()
+			return true, false
+		}
+		task.verifying = false
+		task.verified = false
+		task.buf = nil
+		task.bufBytes = 0
+		task.received = 0
+		task.attempts++
+		task.state = chunkTaskPending
+		task.source = nil
+		task.owned = false
+		run.requeueTaskLocked(task)
+		run.mu.Unlock()
+		run.s.log.Warn("work-stealing 校验线程池已停止，块重新排队并释放缓冲槽",
+			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+				"block", task.index, "requeued", 1)...)
+		run.broadcast()
+		run.ensureLanes()
 		return true, false
 	}
 	return true, false
@@ -321,13 +437,23 @@ func (run *chunkDownloadRun) handleWSVerifyResult(res wsVerifyJob) {
 	if task == nil {
 		return
 	}
+	if errors.Is(res.err, errWSVerifyPanic) {
+		// 校验 panic：本 run 致命错误，终止本次下载且不写缓存（不得当作块失败换源重下）。
+		run.s.log.Error("work-stealing 后台校验发生 panic，终止本次下载（不写缓存）",
+			run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+				"block", res.blockIndex, "err", res.err)...)
+		run.fail(fmt.Errorf("work-stealing 后台校验发生 panic，终止本次下载（不写缓存）: %w", res.err))
+		return
+	}
 	if res.err == nil {
 		run.mu.Lock()
 		defer run.mu.Unlock()
 		if run.aborted || task.abandoned || task.state == chunkTaskFailed || task.verified {
+			task.verifying = false
 			return
 		}
 		if task.state != chunkTaskVerifying {
+			task.verifying = false
 			return
 		}
 		// 校验通过：用校验后的数据替换缓冲（同一份字节，避免保留两份内存）
@@ -339,7 +465,6 @@ func (run *chunkDownloadRun) handleWSVerifyResult(res wsVerifyJob) {
 		task.state = chunkTaskDone
 		task.verifying = false
 		task.verified = true
-		task.verifySrc = nil
 		task.err = nil
 		if run.wsSparse != nil {
 			run.wsSparse.markDone(task.index, res.digest)
@@ -357,18 +482,21 @@ func (run *chunkDownloadRun) handleWSVerifyResult(res wsVerifyJob) {
 		return
 	}
 	// 校验失败：标记坏源 + 清空该块 + 整块重排队（只重下该块，不重下整文件）
+	run.mu.Lock()
+	// task.source 必须在 run.mu 下读取（wsClaim/requeue/tailrace 都可能并发写，避免 -race）。
 	var src *chunkSource
 	if res.src != nil {
 		src = res.src
 	} else {
 		src = task.source
 	}
-	run.mu.Lock()
 	if run.aborted || task.abandoned || task.state == chunkTaskFailed {
+		task.verifying = false
 		run.mu.Unlock()
 		return
 	}
 	if task.state != chunkTaskVerifying {
+		task.verifying = false
 		run.mu.Unlock()
 		return
 	}
@@ -381,17 +509,13 @@ func (run *chunkDownloadRun) handleWSVerifyResult(res wsVerifyJob) {
 	task.owned = false
 	task.verifying = false
 	task.verified = false
-	task.verifySrc = nil
 	task.attempts++
 	if run.wsSparse != nil {
 		run.wsSparse.clear(task.index)
 	}
 	first := run.markSourceBadLocked(src, chunkSourceReasonVerifyFailed, true)
 	run.wsVerifyFailed++
-	// 只重排该块；若它在某个 worker 的本地队列里（理论上不在：正在校验的块已 owned），先移走
-	if run.ws != nil {
-		run.ws.removeLocal(task)
-	}
+	// 只重排该块（requeueTaskLocked 同时释放该块的全局缓冲槽；若在本地队列先移除）
 	run.requeueTaskLocked(task)
 	run.mu.Unlock()
 	run.s.log.Warn("work-stealing 块校验失败，标记坏源并只重下该块（不重下整文件）",

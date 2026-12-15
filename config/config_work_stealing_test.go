@@ -212,3 +212,45 @@ func TestChunkedWorkStealingExampleDocumented(t *testing.T) {
 		}
 	}
 }
+
+// TestChunkedWorkStealingRuleZeroFallsBackDefault 规则级显式 0 必须回落默认 2（区分 nil/0），
+// 不能继承全局值；nil（未配置）才继承全局。
+func TestChunkedWorkStealingRuleZeroFallsBackDefault(t *testing.T) {
+	data := `
+chunked-download-verify-threads: 3
+chunked-download-tail-race-blocks: 4
+domain-rules:
+  - name: rule-zero
+    match: 'zero\.example\.com'
+    chunked-download-verify-threads: 0
+    chunked-download-tail-race-blocks: 0
+  - name: rule-inherit
+    match: 'inherit\.example\.com'
+`
+	var c Config
+	if err := yaml.Unmarshal([]byte(data), &c); err != nil {
+		t.Fatalf("YAML 解析失败: %v", err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate() 意外报错: %v", err)
+	}
+	// 未命中规则 -> 全局值 3 / 4
+	o := c.ResolveOptions("other.example.com", "https://example.com/x", true)
+	if o.ChunkedDownloadVerifyThreads != 3 || o.ChunkedDownloadTailRaceBlocks != 4 {
+		t.Fatalf("未命中规则应取全局值 3/4，实际 %d/%d",
+			o.ChunkedDownloadVerifyThreads, o.ChunkedDownloadTailRaceBlocks)
+	}
+	// 规则显式 0 -> 默认 2 / 2（不继承全局 3/4）
+	o = c.ResolveOptions("zero.example.com", "https://example.com/x", true)
+	if o.ChunkedDownloadVerifyThreads != DefaultChunkedDownloadVerifyThreads ||
+		o.ChunkedDownloadTailRaceBlocks != DefaultChunkedDownloadTailRaceBlocks {
+		t.Fatalf("规则级显式 0 应回落默认 2/2（不继承全局），实际 %d/%d",
+			o.ChunkedDownloadVerifyThreads, o.ChunkedDownloadTailRaceBlocks)
+	}
+	// 规则未配置（nil）-> 继承全局 3/4
+	o = c.ResolveOptions("inherit.example.com", "https://example.com/x", true)
+	if o.ChunkedDownloadVerifyThreads != 3 || o.ChunkedDownloadTailRaceBlocks != 4 {
+		t.Fatalf("规则级 nil 应继承全局 3/4，实际 %d/%d",
+			o.ChunkedDownloadVerifyThreads, o.ChunkedDownloadTailRaceBlocks)
+	}
+}

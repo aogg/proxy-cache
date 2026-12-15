@@ -32,7 +32,82 @@ const (
 	// 不分配缓冲；窗口越大窃取机会越多，但局部等待风险也越大。取 2 与 down 0.2.x
 	// 的本地窗口同量级。
 	chunkWSPrefetchWindow = 2
+	// chunkWSBufferSlotCap 每 run 全局缓冲槽上限的硬上限（默认 maxLanes+2，封顶 64）：
+	// 防止慢游标时完成/校验中/待交付块把整个对象留在内存里。
+	chunkWSBufferSlotCap = 64
 )
+
+// chunkWSBufferSlotLimit 计算本 run 的全局缓冲槽上限：默认 maxLanes+2，硬上限 64，
+// 至少 2（1 个游标保留槽 + 至少 1 个普通块槽）。
+func chunkWSBufferSlotLimit(maxLanes int) int {
+	limit := maxLanes + 2
+	if limit < 2 {
+		limit = 2
+	}
+	if limit > chunkWSBufferSlotCap {
+		limit = chunkWSBufferSlotCap
+	}
+	return limit
+}
+
+// taskIsCursorLocked 该任务是否持有合并游标当前期望偏移（run.mu 下调用）。
+func (run *chunkDownloadRun) taskIsCursorLocked(task *chunkTask) bool {
+	if run == nil || task == nil || run.completedLocked() {
+		return false
+	}
+	return run.taskAtLocked(run.next) == task
+}
+
+// acquireWSBufferSlot 读块前申请本 run 的全局缓冲槽（run.mu 下等待，可被终止唤醒）：
+//   - 普通块最多占 limit-1 个槽；
+//   - 游标块保留最后一个槽（limit），即使普通块占满 limit-1 也能立即拿到，避免慢游标
+//     与全局槽上限互相等待的死锁；
+//   - 已持槽幂等返回 true；终止/作废返回 false。
+func (run *chunkDownloadRun) acquireWSBufferSlot(task *chunkTask) bool {
+	if run == nil || !run.wsMode || task == nil {
+		return true
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	for {
+		if run.aborted || run.fatalErr != nil || task.abandoned || task.state == chunkTaskFailed {
+			return false
+		}
+		if task.wsSlot {
+			return true
+		}
+		limit := run.wsBufLimit
+		if limit <= 0 {
+			limit = chunkWSBufferSlotLimit(run.desired)
+		}
+		used := run.wsBufUsed
+		cursor := run.taskIsCursorLocked(task)
+		allowed := used < limit
+		if !cursor && used >= limit-1 {
+			allowed = false
+		}
+		if allowed {
+			run.wsBufUsed++
+			task.wsSlot = true
+			return true
+		}
+		run.cond.Wait()
+	}
+}
+
+// releaseWSBufferSlotLocked 归还该块持有的缓冲槽（幂等；run.mu 下调用）。
+func (run *chunkDownloadRun) releaseWSBufferSlotLocked(task *chunkTask) {
+	if run == nil || task == nil || !task.wsSlot {
+		return
+	}
+	task.wsSlot = false
+	if run.wsBufUsed > 0 {
+		run.wsBufUsed--
+	}
+	if run.cond != nil {
+		run.cond.Broadcast()
+	}
+}
 
 // planWorkStealingBlocks 把闭区间 [start,end] 按 blockSize 均匀切块（纯函数）：
 //   - 首尾相接、互不重叠、正好铺满 [start,end]（区间完整性红线）；
@@ -412,6 +487,25 @@ func (w *wsScheduler) pendingLocalCount() int {
 	return len(w.inLocal)
 }
 
+// hasUnclaimedExcept 是否还有除 task 之外的未领取（本地窗口 Pending/未 owned）块。
+// 调用方持有 run.mu（锁序 run.mu -> ws.mu），块状态字段由 run.mu 保护。
+func (w *wsScheduler) hasUnclaimedExcept(task *chunkTask) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for t := range w.inLocal {
+		if t == nil || t == task {
+			continue
+		}
+		if !t.abandoned && !t.owned && t.state == chunkTaskPending {
+			return true
+		}
+	}
+	return false
+}
+
 // localLen 指定 worker 本地队列长度。
 func (w *wsScheduler) localLen(workerID int) int {
 	if w == nil {
@@ -496,6 +590,7 @@ func (run *chunkDownloadRun) wsClaimTaskLocked(workerID int, src *chunkSource) *
 	if run == nil || run.ws == nil {
 		return nil
 	}
+	slow := src != nil && src.tier == chunkSourceTierSlow
 	fromSteal := false
 	for {
 		var task *chunkTask
@@ -504,23 +599,22 @@ func (run *chunkDownloadRun) wsClaimTaskLocked(workerID int, src *chunkSource) *
 		} else if st, _ := run.ws.steal(workerID); st != nil {
 			task = st
 			fromSteal = true
-			run.s.log.Debug("work-stealing 空闲 worker 窃取未领取块",
-				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
-					"worker", workerID, "block", task.index,
-					"block_start", task.start, "block_end", task.end)...)
 		} else {
 			task = run.wsDetachNextGlobalLocked()
 			if task == nil {
 				return nil
 			}
-			// 预取窗口：从全局队列再取最多 window-1 个未领取块放入本 worker 本地队列
-			for run.ws.localLen(workerID) < run.ws.window-1 {
-				p := run.wsDetachNextGlobalLocked()
-				if p == nil {
-					break
-				}
-				if !run.ws.pushLocal(workerID, p) {
-					run.requeueTaskLocked(p)
+			// 预取窗口：从全局队列再取最多 window-1 个未领取块放入本 worker 本地队列。
+			// 慢源不做本地预取（避免把未准入的块提前占进慢 worker 本地队列）。
+			if !slow {
+				for run.ws.localLen(workerID) < run.ws.window-1 {
+					p := run.wsDetachNextGlobalLocked()
+					if p == nil {
+						break
+					}
+					if !run.ws.pushLocal(workerID, p) {
+						run.requeueTaskLocked(p)
+					}
 				}
 			}
 		}
@@ -531,15 +625,27 @@ func (run *chunkDownloadRun) wsClaimTaskLocked(workerID int, src *chunkSource) *
 			task.state == chunkTaskVerifying || task.verified {
 			continue
 		}
+		// 慢层准入必须针对「最终实际领取的这块」判定（不能 preview 一个任务却窃取/领走
+		// 另一个；尤其是游标块/首块绝不允许被慢源拿走）。未通过即把任务放回队列并退出，
+		// 等待快层 lane 领取；绝不把未准入块丢给慢源。
+		if slow {
+			if admit, reason := run.slowAdmitLocked(task); !admit {
+				run.logSlowRejectLocked(task, reason)
+				run.requeueTaskLocked(task)
+				return nil
+			}
+		}
 		if fromSteal {
-			run.s.log.Debug("work-stealing 窃取命中",
+			run.s.log.Debug("work-stealing 空闲 worker 窃取未领取块",
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
-					"worker", workerID, "block", task.index)...)
+					"worker", workerID, "block", task.index,
+					"block_start", task.start, "block_end", task.end)...)
 		}
 		task.owned = true
 		task.state = chunkTaskRunning
 		task.source = src
 		task.wsWorker = workerID
+		task.tailRacing = false
 		run.ws.noteProgress(workerID, 1)
 		return task
 	}
@@ -603,7 +709,6 @@ func (run *chunkDownloadRun) ensureLanesWSLocked() {
 					run.logSlowRejectLocked(slowTask, reason)
 					return
 				}
-				run.logSlowAdmitLocked(slowTask, src)
 			}
 		}
 		if src == nil {
@@ -618,6 +723,10 @@ func (run *chunkDownloadRun) ensureLanesWSLocked() {
 			chunkQuota.releaseQuota(quotaKindA)
 			run.wsWorkerExitLocked(wid)
 			return
+		}
+		if src.tier == chunkSourceTierSlow {
+			// 实际领取的任务已通过 slowAdmitLocked（在 wsClaimTaskLocked 内按该任务判定）
+			run.logSlowAdmitLocked(task, src)
 		}
 		src.active++
 		run.active++
@@ -646,6 +755,36 @@ func (run *chunkDownloadRun) ensureLanesWSLocked() {
 			run.laneExit(src, wid)
 		}(task, src, useWinner, wid)
 	}
+}
+
+// hasUnclaimedPendingLocked 是否还存在除 task 之外的未领取 pending 块（本地预取窗口 +
+// 重新排队 + 全局队列）：尾部竞速只在没有未领取 pending 块时才触发，避免在还剩一堆
+// 未领取块时提前重复拉尾块。run.mu 下调用。
+func (run *chunkDownloadRun) hasUnclaimedPendingLocked(task *chunkTask) bool {
+	if run == nil {
+		return false
+	}
+	if run.ws != nil && run.ws.hasUnclaimedExcept(task) {
+		return true
+	}
+	for _, t := range run.requeued {
+		if t == nil || t == task {
+			continue
+		}
+		if !t.abandoned && !t.owned && t.state == chunkTaskPending {
+			return true
+		}
+	}
+	for i := run.assign; i < len(run.tasks); i++ {
+		t := run.tasks[i]
+		if t == nil || t == task {
+			continue
+		}
+		if !t.abandoned && !t.owned && t.state == chunkTaskPending {
+			return true
+		}
+	}
+	return false
 }
 
 // peekAnyPendingLocked 预览任意未领取块（本地窗口优先，其次全局；仅供慢层准入判断）。
