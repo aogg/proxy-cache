@@ -29,6 +29,19 @@ func zstdCompress(t *testing.T, raw []byte) []byte {
 	return buf.Bytes()
 }
 
+// mustGzip 测试辅助：gzip 压缩（包内实现，与 tests/gzip_replay_test.go 的同名 helper 语义一致，失败即 panic 便于发现）。
+func mustGzip(raw []byte) []byte {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		panic(err)
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
 // TestIdentifyTransportReprTable 判定表逐行覆盖（主证=响应头，佐证=头部魔数）。
 func TestIdentifyTransportReprTable(t *testing.T) {
 	gz := []byte{0x1f, 0x8b, 0x08, 0x00, 0x00}
