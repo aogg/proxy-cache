@@ -355,6 +355,14 @@ var logKeyZh = map[string]string{
 	"rp_total":          "暂停位点总长",
 	"verified_blocks":   "已校验块数",
 	"was_paused":        "此前是否暂停",
+
+	// 归一化合并（多源传输表示识别与归一化直供，represent.go / chunkprobe.go / stream.go）
+	"header":      "响应头",
+	"magic":       "魔数",
+	"verdict":     "判定",
+	"repr":        "表示",
+	"probe_bytes": "探测字节",
+	"short_read":  "短读",
 }
 
 // ReplaceAttr 给 TextHandler 用的键名改写钩子：把英文键名渲染成「英文(中文)」。
