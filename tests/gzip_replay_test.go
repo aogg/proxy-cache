@@ -1,8 +1,9 @@
-// gzip_replay_test.go —— gzip / Content-Encoding 缓存回放的黑盒回归（缺口#7，
-// session-cbe6d976 用户质疑「缓存文件乱码能不能复用」的取证结论固化）：
-// 上游返回 Content-Encoding: gzip 的原始压缩流时，代理必须原样落盘（不解压、不转存），
-// MISS 与 HIT 两次响应的头（Content-Encoding / Content-Type / Content-Length）与体
-// （逐字节同一份压缩原文）完全一致——客户端自行解压，代理绝不改变字节语义。
+// gzip_replay_test.go —— gzip / Content-Encoding 归一化回放的黑盒回归（归一化合并
+// MVP，语义变更：上游返回 Content-Encoding: gzip 的压缩流时，代理解一层传输编码后以
+// 原样字节直供与落盘——客户端与缓存均收「内容块真身」，Content-Encoding 响应头剥离
+//（缓存信封按 identity 语义记录）；MISS 与 HIT 的体逐字节等于解压原文，HIT 按 identity
+// 语义回放（无 Content-Encoding，Content-Length 为归一化长度）。旧语义「代理原样落盘
+// 不解压」已废止，见 README「传输表示识别与归一化」）。
 //
 // 确定性设计：客户端显式带 Accept-Encoding: gzip（白名单头透传上游 → Go 传输层不做
 // 透明解压），上游恒定返回同一份预先生成的 gzip 压缩载荷；规则 match 精确锚定假上游
@@ -21,9 +22,10 @@ import (
 	"proxy-cache/config"
 )
 
-// gzipReplayOriginal 预先压缩的响应载荷的解压原文与其压缩形态。
+// gzipReplayOriginal 预先压缩的响应载荷的解压原文（归一化后客户端与缓存应收到的字节）
+// 与其压缩形态。
 var (
-	gzipReplayOriginal = []byte("proxy-cache gzip replay: Content-Encoding 必须原样回放，重复内容重复内容重复内容重复内容重复内容。")
+	gzipReplayOriginal = []byte("proxy-cache gzip replay: 归一化合并后客户端与缓存均收原样字节，重复内容重复内容重复内容重复内容。")
 	gzipReplayBody     = mustGzip(gzipReplayOriginal)
 )
 
@@ -40,8 +42,9 @@ func mustGzip(raw []byte) []byte {
 	return buf.Bytes()
 }
 
-// TestGzipContentEncodingMissHitReplay 缺口#7：MISS 与 HIT 的头+体一致回放，
-// 上游恰被请求 1 次（第二次命中本地缓存）。
+// TestGzipContentEncodingMissHitReplay 归一化合并 MVP：MISS 解一层传输编码直供原样字节
+// 并归一化落盘；HIT 按 identity 语义回放（无 Content-Encoding，体=原文，Content-Length
+// =归一化长度）；上游恰被请求 1 次（第二次命中本地缓存）。
 func TestGzipContentEncodingMissHitReplay(t *testing.T) {
 	var hits int
 	srv := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
@@ -64,25 +67,27 @@ func TestGzipContentEncodingMissHitReplay(t *testing.T) {
 		return runServe(env.srv, req)
 	}
 
-	// MISS：原始压缩流原样透传 + 落盘
+	// MISS：解一层传输编码 → 原样字节直供；Content-Encoding 剥离；归一化总长未知 →
+	// 不声明 Content-Length（chunked）
 	miss := fetch()
 	if miss.Code != http.StatusOK {
 		t.Fatalf("MISS Code = %d, want 200, body: %s", miss.Code, miss.Body.String())
 	}
-	if got := miss.Header().Get("Content-Encoding"); got != "gzip" {
-		t.Errorf("MISS Content-Encoding = %q, want gzip", got)
+	if got := miss.Header().Get("Content-Encoding"); got != "" {
+		t.Errorf("MISS Content-Encoding = %q, want 空（归一化后剥离传输编码头）", got)
 	}
 	if got := miss.Header().Get("Content-Type"); got != "text/plain" {
 		t.Errorf("MISS Content-Type = %q, want text/plain", got)
 	}
-	if !bytes.Equal(miss.Body.Bytes(), gzipReplayBody) {
-		t.Fatalf("MISS body 必须是原始压缩字节（长度 got=%d want=%d）——代理不得解压/转存", miss.Body.Len(), len(gzipReplayBody))
+	if !bytes.Equal(miss.Body.Bytes(), gzipReplayOriginal) {
+		t.Fatalf("MISS body 必须是解一层传输编码后的原样字节（长度 got=%d want=%d）",
+			miss.Body.Len(), len(gzipReplayOriginal))
 	}
 	if got := miss.Header().Get("X-Cache"); got == "HIT" {
 		t.Errorf("首次请求应为 MISS，实际 X-Cache=%q", got)
 	}
 
-	// HIT：头+体与 MISS 完全一致（Content-Encoding 原样回放，body 逐字节同一份）
+	// HIT：identity 语义回放（无 Content-Encoding；Content-Length=归一化长度；体=原文）
 	hit := fetch()
 	if hit.Code != http.StatusOK {
 		t.Fatalf("HIT Code = %d, want 200", hit.Code)
@@ -90,17 +95,18 @@ func TestGzipContentEncodingMissHitReplay(t *testing.T) {
 	if got := hit.Header().Get("X-Cache"); got != "HIT" {
 		t.Errorf("第二次请求应命中缓存 X-Cache=HIT，实际 %q", got)
 	}
-	if got := hit.Header().Get("Content-Encoding"); got != "gzip" {
-		t.Errorf("HIT Content-Encoding = %q, want gzip（回放必须保留压缩头）", got)
+	if got := hit.Header().Get("Content-Encoding"); got != "" {
+		t.Errorf("HIT Content-Encoding = %q, want 空（归一化存储后信封按 identity 记录）", got)
 	}
 	if got := hit.Header().Get("Content-Type"); got != "text/plain" {
 		t.Errorf("HIT Content-Type = %q, want text/plain", got)
 	}
-	if !bytes.Equal(hit.Body.Bytes(), gzipReplayBody) {
-		t.Fatalf("HIT body 与 MISS 压缩原文不一致（长度 got=%d want=%d）", hit.Body.Len(), len(gzipReplayBody))
+	if !bytes.Equal(hit.Body.Bytes(), gzipReplayOriginal) {
+		t.Fatalf("HIT body 必须与 MISS 原样字节一致（长度 got=%d want=%d）",
+			hit.Body.Len(), len(gzipReplayOriginal))
 	}
-	if got, want := hit.Header().Get("Content-Length"), itoa(len(gzipReplayBody)); got != want {
-		t.Errorf("HIT Content-Length = %q, want %q", got, want)
+	if got, want := hit.Header().Get("Content-Length"), itoa(len(gzipReplayOriginal)); got != want {
+		t.Errorf("HIT Content-Length = %q, want %q（归一化长度）", got, want)
 	}
 	if hits != 1 {
 		t.Errorf("上游应恰被请求 1 次（第二次走本地缓存），实际 %d", hits)

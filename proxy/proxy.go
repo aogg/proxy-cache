@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.3.0"
+var Version = "1.4.0"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{
@@ -1622,6 +1622,38 @@ func (s *Server) doRequest(r *http.Request, method, urlStr string, body io.Reade
 		hdr[k] = append([]string(nil), vv...)
 	}
 	// //////////////////  发起请求并读取响应  end  ////////////////////////////////////////////
+
+	// //////////////////  传输表示识别与归一化（整包缓冲路径，归一化合并 MVP）  start  ///////
+	// 判定表主证=响应头 Content-Encoding(内容编码响应头)，佐证=首部魔数（represent.go）。
+	// 识别为传输编码时解一层：客户端与缓存均收原样字节（信封按 identity 语义记录，剥
+	// Content-Encoding、Content-Length 回填归一化长度）。解码失败按公理保守退化——保留
+	// 原样字节与原响应头（旧语义），不熔断（识别/归一化异常只做本次剔除，边界 6）。
+	if bucket != nil && resp.StatusCode == http.StatusOK {
+		var headSample []byte
+		if b, serr := bucket.Section(0, 4); serr == nil {
+			headSample = b
+		}
+		repr := identifyTransportRepr(hdr.Get("Content-Encoding"), headSample)
+		if repr == reprGzip || repr == reprZstd {
+			nb, nlen, nerr := normalizeBucketToIdentity(bucket, repr, eff.CachePath)
+			if nerr == nil {
+				bucket.Close() // 原压缩域临时文件立即释放（正文已归一化转存）
+				bucket = nb
+				hdr.Del("Content-Encoding")
+				hdr.Set("Content-Length", strconv.FormatInt(nlen, 10))
+				s.log.Info("传输编码归一化（整包缓冲路径）：客户端与缓存均收原样字节",
+					"method", method, "url", truncate(urlStr, 300),
+					"header", "gzip/zstd", "magic", reprMagicLabel(headSample),
+					"verdict", repr.String(), "bytes", nlen)
+			} else {
+				s.log.Warn("传输编码归一化失败，保留原样字节与原响应头（不熔断，仅本次剔除）",
+					"method", method, "url", truncate(urlStr, 300),
+					"header", hdr.Get("Content-Encoding"), "magic", reprMagicLabel(headSample),
+					"verdict", repr.String(), "err", nerr)
+			}
+		}
+	}
+	// //////////////////  传输表示识别与归一化（整包缓冲路径）  end  ///////////////////////////
 
 	entry := &cache.Entry{
 		Status:   resp.StatusCode,

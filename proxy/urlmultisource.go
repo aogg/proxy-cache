@@ -70,6 +70,10 @@ const (
 	multiSourceReasonNotFullURL = "not_full_url"
 	// multiSourceReasonNotGet 完整 URL 通道未启用：非 GET 请求（HEAD 无 body，补源无意义）。
 	multiSourceReasonNotGet = "not_get"
+	// multiSourceReasonNonIdentityEncoding 归一化直供（胜者为传输编码表示）禁用多源升级：
+	// 补源按 identity 偏移拼字节，与编码胜者的压缩域字节混流必然损坏（A 规则：编码源仅
+	// 整流参与单流路径）。
+	multiSourceReasonNonIdentityEncoding = "non_identity_encoding"
 )
 
 // multiSourcePlan 一次流式回源的「多源加速计划」（判定结果 + 日志字段来源）。

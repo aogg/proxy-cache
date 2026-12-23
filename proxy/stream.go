@@ -204,6 +204,57 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	}
 	// //////////////////  竞速选定候选（commit 前，可自由切换）  end  ///////////////////////////
 
+	// //////////////////  传输表示识别与归一化直供（归一化合并 MVP）  start  ///////////////////
+	// 公理：不假定任何源是坏的，每个源都正确；多源之间的问题只在「合并」——不同源的传输
+	// 表示（identity/gzip/zstd）可能不同。判定表主证=响应头 Content-Encoding(内容编码
+	// 响应头)，佐证=探测首块魔数（represent.go）。识别为传输编码时解一层直供原样字节：
+	// 响应头按 identity 语义重写（剥 Content-Encoding、删压缩域 Content-Length——Go 按
+	// chunked 直供），客户端与缓存累积（accum）收到的都是归一化字节，缓存信封按 identity
+	// 记录、收尾 sha256 校验对象随之是归一化字节（对正确源与摘要等价）。
+	// 不可识别 / 解码器构建失败：按公理保守退化原样透传（旧语义）且放弃写缓存，
+	// 不接入熔断（边界 6：识别/归一化异常只做本次合并剔除）。
+	winnerRepr := identifyTransportRepr(res.header.Get("Content-Encoding"), res.first)
+	s.log.Info("源传输表示识别",
+		labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(res.url, 300),
+			"header", res.header.Get("Content-Encoding"), "magic", reprMagicLabel(res.first),
+			"verdict", winnerRepr.String())...)
+	normalized := false
+	skipCacheWrite := false
+	var normReader io.ReadCloser
+	switch winnerRepr {
+	case reprGzip, reprZstd:
+		if res.status == http.StatusOK && (len(res.first) > 0 || res.body != nil) {
+			dec, derr := buildNormalizedReader(winnerRepr, res.first, res.body)
+			if derr != nil {
+				skipCacheWrite = true
+				s.log.Warn("传输编码归一化构建失败，本次退回原样透传且不写缓存（不熔断，仅本次剔除）",
+					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(res.url, 300),
+						"repr", winnerRepr.String(), "err", derr)...)
+			} else {
+				normalized = true
+				normReader = dec
+				applyNormalizedEntryHeader(res.header)
+				res.onClose(func() { _ = dec.Close() })
+				s.log.Info("传输编码归一化直供（解一层传输编码，客户端与缓存均收原样字节）",
+					labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(res.url, 300),
+						"repr", winnerRepr.String())...)
+			}
+		}
+	case reprUnrecognized:
+		skipCacheWrite = true
+		s.log.Warn("传输表示不可识别（头与魔数矛盾或编码无法交叉验证），本次原样透传且不写缓存（不熔断，仅本次剔除）",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(res.url, 300),
+				"header", res.header.Get("Content-Encoding"), "magic", reprMagicLabel(res.first),
+				"verdict", winnerRepr.String())...)
+	}
+	// 截断标记的响应头视图：归一化直供已删除 Content-Length（chunked），未声明长度语义
+	// 用 nil 视图表达（wrapTruncatedCommit 对 nil 安全，恒追加截断标记）
+	truncView := res.header
+	if normalized {
+		truncView = nil
+	}
+	// //////////////////  传输表示识别与归一化直供  end  ///////////////////////////////////////
+
 	source := res.url
 	s.commitStreamingHeader(w, res, cacheStatus, source)
 	committed = true
@@ -264,6 +315,13 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	// 不跑（后续 slowEnabled / timeSupplementOn 都由 multi.enabled 派生，自然为 false），
 	// 绝不允许两套并发同时拉同一段字节；日志 reason=chunked_mode_takeover 说明由分片接管。
 	chunkGate := resolveChunkedDownload(r, res, eff, winnerStartAt, knownTotalAt, 0, escalatable)
+	if normalized {
+		// 归一化直供（编码胜者）按 A 规则只整流参与：补源/分片按 identity 偏移拼字节，
+		// 与编码胜者的压缩域字节混流必然损坏——多源升级与真分片接管一律禁用（单独留痕，
+		// reason=non_identity_encoding）。
+		multi = multiSourcePlan{sourceType: multi.sourceType, reason: multiSourceReasonNonIdentityEncoding}
+		chunkGate = chunkedGate{reason: chunkReasonNonIdentityEncoding, total: chunkGate.total}
+	}
 	if chunkGate.enabled {
 		multi = multiSourcePlan{sourceType: multi.sourceType, reason: multiSourceReasonChunkedTakeover}
 		takeoverArgs := labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
@@ -463,6 +521,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeFirst := func() {
+		if normalized {
+			// 归一化模式：首块是压缩域字节不能直写——解码器的首次 Read 会消化已缓冲的
+			// res.first 并立刻产出归一化字节，交给下方单源读循环统一写出（TTFB 不受影响：
+			// 解码输入已在内存）。sampler 以 total=0 为基线照常工作。
+			return
+		}
 		if len(res.first) == 0 {
 			return
 		}
@@ -605,11 +669,18 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	}
 	// //////////////////  真分片下载执行（P2-1 + P2-2）  end  ////////////////////////////////////
 
-	if !chunkDone && res.body != nil {
+	// 归一化直供时读解码器（探测首块 res.first 已在解码器输入里，绝不重复读）；其余原样
+	// 读 res.body。归一化且探测期已到 EOF（res.body == nil，内容全部在首块里）时解码器
+	// 非空，同样进入本循环排干解码输出。
+	loopSrc := io.Reader(res.body)
+	if normalized {
+		loopSrc = normReader
+	}
+	if !chunkDone && loopSrc != nil {
 		// 上游读经 progressReader 记入看门狗：read-timeout（无新增数据）语义与旧版一致，
 		// 慢速但持续传输的大 blob 不会被误砍；客户端写阻塞（接收慢）时读循环随之放缓，
 		// 窗口内只要上游仍有新数据到达就不会触发 read-timeout
-		pr := &progressReader{r: res.body, wd: res.wd}
+		pr := &progressReader{r: loopSrc, wd: res.wd}
 		buf := make([]byte, streamChunkSize)
 		for {
 			n, rerr := pr.Read(buf)
@@ -623,7 +694,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 					}
 					res.Close()
 					res.settleAbandoned()
-					return nil, true, wrapTruncatedCommit(fmt.Errorf("全局限速等待取消: %w", terr), res.header)
+					return nil, true, wrapTruncatedCommit(fmt.Errorf("全局限速等待取消: %w", terr), truncView)
 				}
 				writeOut(buf[:n])
 			}
@@ -734,7 +805,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 						"status", res.status, "bytes", total, "err", rerr)...)
 				// 未声明长度时标记「需中止连接」：调用方据此 panic(http.ErrAbortHandler)
 				// 让客户端感知截断（见 errStreamingTruncated 注释）
-				return nil, true, wrapTruncatedCommit(fmt.Errorf("流式回源读上游失败（%s）: %w", source, rerr), res.header)
+				return nil, true, wrapTruncatedCommit(fmt.Errorf("流式回源读上游失败（%s）: %w", source, rerr), truncView)
 			}
 		}
 	}
@@ -805,13 +876,19 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	}
 	// 响应体交给条目：小响应走内存，大响应保持落盘（BodyStream），回放与写缓存全程流式
 	accum.Install(entry)
-	if finalize == nil && entry.BodyStream != nil {
-		// BYPASS（不写缓存、也不会有单飞等待方回放该条目）：落盘临时 body 用完即释放，
-		// 避免 MB 级临时文件在缓存目录滞留到下次后台清理
+	if (finalize == nil || skipCacheWrite) && entry.BodyStream != nil {
+		// BYPASS（不写缓存、也不会有单飞等待方回放该条目）与「识别/归一化异常仅本次剔除」
+		// 同款处置：落盘临时 body 用完即释放，避免 MB 级临时文件在缓存目录滞留到下次后台清理
 		entry.ReleaseBody()
 	}
-	if finalize != nil {
+	if finalize != nil && !skipCacheWrite {
 		finalize(entry) // 既有条件（仅 200 且过判据）内用 cache.Set 原子写缓存并留痕
+	} else if skipCacheWrite {
+		// 公理边界（识别/归一化异常只做本次剔除）：不写缓存（半截数据绝不入库）、不接
+		// 熔断状态机；字节已按原样透传给客户端，单飞等待方拿不到条目会按既有超时自行回源
+		s.log.Info("本次表示识别/归一化异常，仅本次剔除：不写缓存（不熔断）",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
+				"bytes", total, "status", res.status)...)
 	}
 
 	if prog != nil {

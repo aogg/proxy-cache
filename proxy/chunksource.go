@@ -42,6 +42,13 @@ const (
 	chunkSourceReasonGuardMismatch = "guard_mismatch"
 	// chunkSourceReasonBadRange Content-Range 不合法 / 终点与总长不符 / 206 声明不可信。
 	chunkSourceReasonBadRange = "bad_content_range"
+	// chunkSourceReasonNonIdentityEncoding 该源声明非 identity 传输编码（gzip/zstd 等）：
+	// Range(区间请求) 语义作用在编码域、中段分片无法独立解码，按归一化合并 A 规则不入
+	// 分片 lane（仅整流备用）。公理下源是正确的、只是表示不同：不熔断，仅本次合并剔除。
+	chunkSourceReasonNonIdentityEncoding = "non_identity_encoding"
+	// chunkSourceReasonProbeTierLow 预探测拿到 16B~4KB：表示已识别但样本不足入池档位
+	//（本层不入分片池，表示档案随结构化日志保留）。
+	chunkSourceReasonProbeTierLow = "probe_tier_low"
 	// chunkSourceReasonHTMLPage 返回 text/html 反爬/错误页。
 	chunkSourceReasonHTMLPage = "html_page"
 	// chunkSourceReasonReadFailure 连续读失败 / 中途 EOF / 超时（软失败累计达阈值）。
@@ -89,6 +96,9 @@ var (
 	chunkFailureRangeUnsupported = chunkSourceFailure{reason: chunkSourceReasonRangeUnsupported, immediate: true}
 	// chunkFailureBadRange 非 206 / 401 / 403 / 525 / Content-Range 不合法：立即剔除，不计窗口。
 	chunkFailureBadRange = chunkSourceFailure{reason: chunkSourceReasonBadRange, immediate: true}
+	// chunkFailureNonIdentityEncoding 非身份表示源进入分片 lane 的防御剔除（立即剔除、
+	// 不计窗口失败；不触发熔断——公理下源是正确的，只是表示不同）。
+	chunkFailureNonIdentityEncoding = chunkSourceFailure{reason: chunkSourceReasonNonIdentityEncoding, immediate: true}
 	// chunkFailureHTML 返回 text/html 反爬/错误页：立即剔除，不计窗口。
 	chunkFailureHTML = chunkSourceFailure{reason: chunkSourceReasonHTMLPage, immediate: true}
 	// chunkFailureConnect 建连 / 取响应头阶段失败（DNS / 连接 / TLS / 代理）：软失败，

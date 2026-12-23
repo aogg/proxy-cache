@@ -76,6 +76,9 @@ type sourceProbeOutcome struct {
 	err     error
 	bps     float64
 	elapsed time.Duration
+	// tier 准入档位（归一化合并 MVP；ok=true 时有意义：full=完整确认入池 / slow=初步
+	// 一致入慢层）。
+	tier string
 }
 
 // probeBpsLabel 把实测吞吐格式化为人类可读速率（日志字段；无样本输出 "-"）。
@@ -433,6 +436,11 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 	}
 	elapsed := time.Since(begin)
 	if got < need {
+		// 归一化合并 MVP：短读分级——≥16 字节已可完成表示识别，按档位准入而非一刀切
+		// 失败（含 4s 超时触发的情形：能识别、够档位就放行，慢源经既有 50% 规则进慢层）
+		if got >= chunkProbeTierIdentifyBytes {
+			return run.probeReprOutcome(src, res, start, got, elapsed)
+		}
 		if ctx.Err() != nil {
 			return sourceProbeOutcome{
 				reason:  chunkSourceReasonConnectFailure,
@@ -446,9 +454,83 @@ func (run *chunkDownloadRun) probeSource(parent context.Context, src *chunkSourc
 			err:     fmt.Errorf("预探测区间字节不足（已收 %d/%d 字节）", got, need),
 		}
 	}
+	// 归一化合并 MVP：表示识别 + 准入分级（读到这里说明探测区间字节已读齐，identity 源
+	// 恒为 full 档；编码源按 A 规则不入分片 lane）。结构化日志供测试取证。
+	repr, tier := run.probeIdentifyAndTier(src, res, start, got, elapsed, false)
+	if repr != reprIdentity {
+		return sourceProbeOutcome{
+			reason:  chunkSourceReasonNonIdentityEncoding,
+			err:     fmt.Errorf("源为传输编码表示（%s）：仅可整流参与，不入分片源池（不熔断）", repr.String()),
+			elapsed: elapsed,
+		}
+	}
+	if tier == probeTierIDOnly {
+		return sourceProbeOutcome{
+			reason:  chunkSourceReasonProbeTierLow,
+			err:     fmt.Errorf("预探测样本 %d 字节仅够表示识别（不足 %d 入池档），本层不入分片池", got, chunkProbeTierFullBytes),
+			elapsed: elapsed,
+		}
+	}
 	bps := 0.0
 	if elapsed > 0 {
 		bps = float64(need) / elapsed.Seconds()
 	}
-	return sourceProbeOutcome{ok: true, bps: bps, elapsed: elapsed}
+	return sourceProbeOutcome{ok: true, bps: bps, elapsed: elapsed, tier: tier}
+}
+
+// probeIdentifyAndTier 探测响应的表示识别 + 结构化日志 + 准入分级（归一化合并 MVP）：
+// 判定表主证=响应头 Content-Encoding(内容编码响应头)，佐证=探测首部魔数（起点=0 时
+// 可交叉验证；起点>0 属中段字节，传空样本＝完全信响应头）。返回 (表示, 准入档位)；
+// 档位 non_identity 表示编码源（A 规则剔除）。日志字段 candidate/header/magic/verdict/
+// tier/probe_bytes 供测试取证。
+func (run *chunkDownloadRun) probeIdentifyAndTier(src *chunkSource, res *probeResult, start, got int64, elapsed time.Duration, shortRead bool) (transportRepr, string) {
+	headSample := res.first
+	if start != 0 {
+		headSample = nil
+	}
+	repr := identifyTransportRepr(res.header.Get("Content-Encoding"), headSample)
+	tier := probeAdmissionTier(got)
+	verdictTier := tier
+	if repr != reprIdentity {
+		verdictTier = probeTierEncoded
+	}
+	args := run.labels.attrs(run.logSource, "rule", run.eff.Rule,
+		"candidate", truncate(src.cand.url, 300),
+		"header", res.header.Get("Content-Encoding"),
+		"magic", reprMagicLabel(headSample),
+		"verdict", repr.String(),
+		"tier", verdictTier, "probe_bytes", got)
+	if shortRead {
+		args = append(args, "short_read", true)
+	}
+	run.s.log.Info("源传输表示识别", args...)
+	return repr, tier
+}
+
+// probeReprOutcome 短读情形（got < need 且 ≥16 字节）的准入分级：≥32KB 完整确认（ok，
+// tier=full）、4KB~32KB 初步一致（ok，tier=slow，低 bps 经既有 50% 规则自然入慢层）、
+// 16B~4KB 仅完成表示识别（本层不入分片池）；编码源一律按 A 规则剔除（不熔断）。
+func (run *chunkDownloadRun) probeReprOutcome(src *chunkSource, res *probeResult, start, got int64, elapsed time.Duration) sourceProbeOutcome {
+	repr, tier := run.probeIdentifyAndTier(src, res, start, got, elapsed, true)
+	if repr != reprIdentity {
+		return sourceProbeOutcome{
+			reason:  chunkSourceReasonNonIdentityEncoding,
+			err:     fmt.Errorf("源为传输编码表示（%s）：仅可整流参与，不入分片源池（不熔断）", repr.String()),
+			elapsed: elapsed,
+		}
+	}
+	switch tier {
+	case probeTierFull, probeTierSlow:
+		bps := 0.0
+		if elapsed > 0 {
+			bps = float64(got) / elapsed.Seconds()
+		}
+		return sourceProbeOutcome{ok: true, bps: bps, elapsed: elapsed, tier: tier}
+	default:
+		return sourceProbeOutcome{
+			reason:  chunkSourceReasonProbeTierLow,
+			err:     fmt.Errorf("预探测样本 %d 字节仅够表示识别（不足 %d 入池档），本层不入分片池", got, chunkProbeTierFullBytes),
+			elapsed: elapsed,
+		}
+	}
 }

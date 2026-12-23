@@ -743,6 +743,17 @@ func (run *chunkDownloadRun) fetchTask(task *chunkTask, src *chunkSource, useWin
 					chunkFailureHTML)
 				return
 			}
+			// 归一化合并 MVP：声明非 identity 传输编码的源不参与分片（Range 语义作用在
+			// 编码域、中段分片无法独立解码，与 identity 偏移拼接必然错位）。公理下源是
+			// 正确的、只是表示不同：立即剔除本源（不熔断），reason 单独标注。
+			if repr := identifyTransportRepr(stream.res.header.Get("Content-Encoding"), nil); repr != reprIdentity {
+				run.detachTaskRes(task, stream.res)
+				stream.res.Close()
+				run.handleSourceTaskFailure(task, src,
+					fmt.Errorf("分片源为传输编码表示（%s）：不入分片 lane，仅整流备用（不熔断）", repr.String()),
+					chunkFailureNonIdentityEncoding)
+				return
+			}
 			// 区间完整性校验：必须 206，且 Content-Range 起点/终点/总长与请求完全一致。
 			// 胜者既有连接是**不带 Range 的完整 200 流**（已由探测管线/commit 校验过），
 			// 不适用分片响应校验——绝不能把它的 200 误判成「上游忽略 Range」而白白回退。
