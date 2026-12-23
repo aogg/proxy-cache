@@ -196,7 +196,7 @@ func normalizeBucketToIdentity(bucket *bodyBucket, repr transportRepr, dir strin
 	nb := newBodyBucket(dir)
 	n, cerr := io.CopyBuffer(nb, dec, make([]byte, streamChunkSize))
 	if cerr != nil {
-		_ = nb.Close()
+		nb.Close()
 		return nil, 0, cerr
 	}
 	return nb, n, nil
