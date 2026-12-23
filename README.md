@@ -74,8 +74,8 @@ cp config.example.yaml config.yaml
 # 2. 直接运行（配置路径也可用环境变量 PROXY_CACHE_CONFIG 指定）
 go run . -c config.yaml
 
-# 或编译后运行
-go build -o proxy-cache .
+# 或编译后运行（CGO_ENABLED=0 纯静态编译，产物可在 Alpine 等无 glibc 的精简环境直接运行）
+CGO_ENABLED=0 go build -o proxy-cache .
 ./proxy-cache -c config.yaml
 ```
 
