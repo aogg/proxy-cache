@@ -166,6 +166,9 @@ const (
 	chunkReasonShardTooSmall = "chunked_shard_too_small"
 	// chunkReasonNoWinnerCandidate 没有胜出候选 URL（防御分支）。
 	chunkReasonNoWinnerCandidate = "no_winner_candidate"
+	// chunkReasonNonIdentityEncoding 归一化直供（编码胜者）：多源升级与真分片接管一律
+	// 禁用（stream.go 归一化分支单独留痕，取值与 multiSourceReasonNonIdentityEncoding 对应）。
+	chunkReasonNonIdentityEncoding = "non_identity_encoding"
 	// multiSourceReasonChunkedTakeover 进入原因：本流由分片调度器接管，慢速升级与时间驱动
 	// 多源补充一律不启用（互斥；也用于「未补充多源并发」类的 reason 字段）。
 	multiSourceReasonChunkedTakeover = "chunked_mode_takeover"

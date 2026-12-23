@@ -188,8 +188,7 @@ func normalizeBucketToIdentity(bucket *bodyBucket, repr transportRepr, dir strin
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() { _ = src.Close() }()
-	dec, err := buildNormalizedReader(repr, nil, src)
+	dec, err := buildNormalizedReader(repr, nil, bytes.NewReader(src))
 	if err != nil {
 		return nil, 0, err
 	}

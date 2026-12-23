@@ -74,7 +74,7 @@ func TestNormalizationRoundTrip(t *testing.T) {
 		name string
 		ce   string
 		wire []byte
-	}{}{
+	}{
 		{"gzip 往返", "gzip", mustGzip(original)},
 		{"zstd 往返", "zstd", zstdCompress(t, original)},
 	} {
