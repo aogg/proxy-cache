@@ -334,7 +334,7 @@ func TestABPrefetchOwnerStealYieldsConflict(t *testing.T) {
 		var writeCalls atomic.Int32
 		handled, cerr := env.s.runPrefetchBlobChunkEngine(context.Background(), r, res, candidates,
 			env.key, target, digest, dockerLogInfo{image: env.name, digest: digest}, eff, ent,
-			func(p []byte) error { writeCalls.Add(1); return nil }, bOwner)
+			func(p []byte) error { writeCalls.Add(1); return nil }, bOwner, nil)
 		if !handled || !errors.Is(cerr, errABOwnerConflict) {
 			t.Fatalf("prefetch_b 应返回 handled=true/errABOwnerConflict，得到 handled=%v err=%v", handled, cerr)
 		}

@@ -627,6 +627,13 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			}
 			s.log.Info("真分片下载开始（Range 分片并发，按偏移有序合并）", startArgs...)
 			chunkRunRef = run
+			// 面板：挂上真分片引擎（多源分片 AB 总开关开启时才非 nil；进行中块的
+			// 「策略 / 在飞 / 最近事件」与收尾「分片 / 分表明细 / …」段的数据源，
+			// panel_chunk.go——总开关关闭时不挂，面板输出与旧版逐字节一致）。
+			if prog != nil {
+				mode, foldLimit := s.abTableOptions()
+				prog.attachChunkRun(run, mode, foldLimit)
+			}
 			cerr := run.merge(writeOut, func() bool { return clientErr != nil },
 				func(now time.Time, live int) {
 					// 与单源读循环同一节拍：到 progress-interval 输出一条进度（sources=当前

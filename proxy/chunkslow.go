@@ -349,8 +349,26 @@ func (run *chunkDownloadRun) handleSlowShard(task *chunkTask, src *chunkSource, 
 	}
 	shard, offset := 0, int64(0)
 	if task != nil {
-		shard = task.index
 		offset = task.start + task.received
+		// shard 键口径（审查 P1-1）：ab 引擎开启时 shardIndex 是真分片号；总开关关闭的
+		// 旧调度路径 shardIndex 恒 0，必须回退块号 task.index，否则 Warn 排障日志的
+		// shard 键从块号退化为恒 0。
+		if run.ab != nil {
+			shard = task.shardIndex
+		} else {
+			shard = task.index
+		}
+	}
+	// 面板观测：该片真实换源一次（switches 与 task.slowRequeues 1:1；switchHosts 记录
+	// 被换出的源，快照层拼「旧源→新源」轨迹）+ 事件「慢分片#N换源」。
+	if run.ab != nil && task != nil && task.shardIndex >= 0 && task.shardIndex < len(run.ab.shards) {
+		if sh := run.ab.shards[task.shardIndex]; sh != nil {
+			sh.switches++
+			if src != nil {
+				sh.switchHosts = append(sh.switchHosts, hostOf(src.cand.url))
+			}
+			run.notePanelEventLocked(now, "慢分片#%d换源", task.shardIndex)
+		}
 	}
 	run.mu.Unlock()
 
@@ -379,6 +397,8 @@ func (run *chunkDownloadRun) handleSlowShard(task *chunkTask, src *chunkSource, 
 	run.requeueTask(task)
 	if remove {
 		run.markSourceSlow(src)
+		// 面板观测：慢源剔除事件（首次剔除才记，与 Warn 日志同一口径）。
+		run.notePanelEvent(now, "剔除%s(slow_source)", hostOf(candURL))
 	}
 }
 

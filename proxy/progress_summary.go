@@ -124,6 +124,13 @@ type progressSummaryEntry struct {
 	// mergerBase 挂上合并器时已写给客户端的字节数（合并器内各源的 got 只统计挂上之后
 	// 的读取量，代理侧总进度 = mergerBase + Σgot）。
 	mergerBase int64
+	// chunkRun 真分片引擎运行态（多源分片 AB 总开关开启时由 attachChunkRun 挂上；
+	// 面板「策略/在飞/最近事件」与收尾「分片/分表明细/…」段的数据源，panel_chunk.go）。
+	chunkRun *chunkDownloadRun
+	// abTableMode / abFoldLimit 分表明细模式与折叠阈值（attachChunkRun 时由 Server 按
+	// 配置写入，只写一次；unregister 收尾快照的折叠参数）。
+	abTableMode string
+	abFoldLimit int
 	// recorder 候选尝试记录器（渲染轮询段用；nil = 无记录）。
 	recorder *panelRecorder
 	// result 收尾结果（空 = 进行中；由各下载流在成功/失败出口标记，见 finish）。
@@ -278,6 +285,14 @@ func (e *progressSummaryEntry) unregister() {
 		}
 		if b.Total = e.totalLength(); b.Total > 0 {
 			b.UpstreamBytes = b.Total
+		}
+		// AB 分片段收尾快照：收尾块在注销时取（merge 已完成、logCompletion 已落「完成」
+		// 事件，run 状态即终态）；ab==nil（总开关关闭）时不带该段——输出与旧版逐字节一致。
+		if run := e.chunkRunRef(); run != nil {
+			if ab := run.panelSnapshot(time.Now()); ab != nil {
+				applyABTableOptions(ab, e.abTableMode, e.abFoldLimit)
+				b.AB = ab
+			}
 		}
 		fb = &b
 	}

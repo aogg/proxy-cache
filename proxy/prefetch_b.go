@@ -28,9 +28,10 @@ var errPrefetchChunkWrite = errors.New("预取分片写入失败")
 // runPrefetchBlobChunkEngine 在预取 blob 首次响应已写好、剩余 body 待读时，尝试由
 // 统一分片引擎（B 级）接管。返回值 handled=true 表示已由引擎处理（err 为引擎结果）；
 // handled=false 表示不满足分片条件，调用方继续旧单流读循环。
+// prog 为预取执行方的活跃下载条目（面板挂接用；可为 nil——面板未启用时无条目）。
 func (s *Server) runPrefetchBlobChunkEngine(ctx context.Context, req *http.Request, res *probeResult, candidates []candidate,
 	key, target, digest string, labels dockerLogInfo, eff config.Options,
-	ent *prefetchStreamEntry, write func([]byte) error, bOwner *prefetchBOwner) (handled bool, err error) {
+	ent *prefetchStreamEntry, write func([]byte) error, bOwner *prefetchBOwner, prog *progressSummaryEntry) (handled bool, err error) {
 	if res == nil || req == nil || ent == nil || write == nil {
 		return false, nil
 	}
@@ -63,6 +64,12 @@ func (s *Server) runPrefetchBlobChunkEngine(ctx context.Context, req *http.Reque
 	if run.ab == nil {
 		// 总开关关闭/未启用新引擎：回落旧路径
 		return false, nil
+	}
+	// 面板：挂上真分片引擎（B 级预取路径；进行中块「策略 / 在飞 / 最近事件」与收尾
+	// 「分片 / 分表明细 / …」段的数据源，panel_chunk.go）。prog 可为 nil（无面板条目）。
+	if prog != nil {
+		mode, foldLimit := s.abTableOptions()
+		prog.attachChunkRun(run, mode, foldLimit)
 	}
 	// 把预取 blob 的独立任务 ctx（含超时/取消）作为 run 父上下文：与 manifest 请求断开
 	// 解耦，但超时能取消读/限速等待并释放票与归属。

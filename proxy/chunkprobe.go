@@ -331,6 +331,23 @@ func (run *chunkDownloadRun) finalizeProbeSelection() {
 		tierSummary = run.pool.tierSummaryLocked()
 	}
 	lanes := run.desired
+	// 面板观测：探测收敛事件（真实入池/剔除计数——非胜者源中探测通过且保留的计入池、
+	// 探测阶段失败剔除的计剔除；进行中「最近事件」与收尾「事件线」出处）。
+	probePassed, probeFailed := 0, 0
+	if run.pool != nil {
+		for _, s := range run.pool.sources {
+			if s == nil || s.isWinner {
+				continue
+			}
+			if s.removed {
+				probeFailed++
+			} else if s.probed {
+				probePassed++
+			}
+		}
+	}
+	// 事件措辞对齐修订版样例（审查 P2-3）：探测收敛(N入池/Y剔除)。
+	run.notePanelEventLocked(time.Now(), "探测收敛(%d入池/%d剔除)", probePassed, probeFailed)
 	run.mu.Unlock()
 	run.broadcast()
 	// 立即按排名放行：源池收敛前分片只能压在胜者源上，收敛完成后必须马上把快源的 lane

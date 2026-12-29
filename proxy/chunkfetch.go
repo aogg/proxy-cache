@@ -1305,6 +1305,21 @@ func (run *chunkDownloadRun) appendBlock(task *chunkTask, p []byte) error {
 			sh := run.ab.shards[task.shardIndex]
 			if sh != nil && appendedLen > 0 {
 				sh.received += appendedLen
+				// 面板观测：首字节时刻 / 主源与最终源 / 收满时刻（panel_chunk.go 快照的
+				// 速率分母与「主源(轨迹)」出处；全部真实事件时刻，无模拟值）。
+				if sh.firstRecvAt.IsZero() {
+					sh.firstRecvAt = now
+				}
+				if task.source != nil {
+					h := hostOf(task.source.cand.url)
+					if sh.mainHost == "" {
+						sh.mainHost = h
+					}
+					sh.curHost = h
+				}
+				if sh.doneAt.IsZero() && sh.length() > 0 && sh.received >= sh.length() {
+					sh.doneAt = now
+				}
 				if !sh.progressed {
 					sh.progressed = true
 					progressedChanged = true

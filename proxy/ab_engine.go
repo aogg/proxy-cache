@@ -1047,6 +1047,8 @@ func (run *chunkDownloadRun) pauseB() int {
 	}
 	run.ab.paused = true
 	run.ab.pauseReason = "a_preempt"
+	// 面板观测：A 抢占暂停 B 事件（真实抢占；事件线出处）。
+	run.notePanelEventLocked(time.Now(), "暂停B(被A抢占)")
 	pausedActive := run.active
 	offset := run.resumeOffsetLocked()
 	var closes []*probeResult

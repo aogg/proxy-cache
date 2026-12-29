@@ -1076,7 +1076,7 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 				}
 				prog.addBytes(len(p))
 				return nil
-			}, bOwner)
+			}, bOwner, prog)
 		if handled {
 			chunkHandled = true
 			if cerr != nil {

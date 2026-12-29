@@ -168,6 +168,11 @@ type DownloadBlock struct {
 	GapOff int64
 	// Result 收尾结果（空 = 下载进行中）：完成 / 客户端断开 / 全败 502 等。
 	Result string
+	// AB 多源分片 AB 引擎的面板快照（总开关 chunked-download-multi-source-ab 开启的
+	// 分片路径才非 nil；渲染「策略/在飞/最近事件」与收尾「策略/源池/分片/分表明细/分表
+	// 小计/事件线/闸门/账本/游标」段）。nil = 未启用：文本与 JSON 输出与旧版逐字节一致
+	//（默认零回归红线，见 panel_ab.go 文件头）。
+	AB *ABPanel
 }
 
 // SummaryBlock 面板末尾的总总结块数据。
@@ -243,6 +248,9 @@ func RenderDownload(b DownloadBlock) string {
 	if b.Result != "" {
 		sb.WriteString(panelLine("结果", b.Result))
 	}
+	// AB 分片段：总开关开启的分片路径才输出（策略/在飞/最近事件 或 策略/源池/分片/
+	// 分表明细/分表小计/事件线/闸门/账本）；nil 时零输出（默认零回归）。
+	renderABSection(&sb, b)
 	// 轮询段：先一行状态汇总，随后把**全部**候选尝试逐行列出（不折叠、不截断、每条带原因）。
 	if len(b.Polls) > 0 {
 		sb.WriteString(panelLine("轮询", pollSummaryText(b.Polls)))
@@ -268,6 +276,8 @@ func RenderDownload(b DownloadBlock) string {
 		sb.WriteString(panelLine("拼接", fmt.Sprintf("连续 [0 – %s] · 下一块 %s · 缺口 %s",
 			formatSize(b.Cursor), formatSize(b.Cursor), gapLabel(b.Gap))))
 	}
+	// AB 收尾块的「游标」行：轮询段之后补出（设计样例次序；AB==nil 时零输出）。
+	renderABCursorLine(&sb, b)
 	sb.WriteString(PanelSeparator)
 	return sb.String()
 }
@@ -338,6 +348,9 @@ type jsonDownloadJSON struct {
 	Alive          int          `json:"alive"`
 	Sources        int          `json:"sources"`
 	Result         string       `json:"result,omitempty"`
+	// AB 多源分片 AB 引擎扩展（只增字段：ab 键 omitempty，AB==nil 时不出现，
+	// 既有键名与结构完全不变，老消费者不受影响）。
+	AB *jsonAB `json:"ab,omitempty"`
 }
 
 type jsonPartial struct {
@@ -399,6 +412,8 @@ func JSONDownload(b DownloadBlock) string {
 		v.Chunks = append(v.Chunks, jsonChunk{N: c.N, Start: c.Start, End: c.End, Remote: c.Remote,
 			Got: c.Got, State: c.State, SpeedBPS: int64(c.SpeedBPS), Reason: c.Reason, At: c.At})
 	}
+	// AB 扩展：只增字段（ab 键在 AB==nil 时不出现，既有键名与结构完全不变）。
+	v.AB = abJSON(b.AB)
 	buf, err := json.Marshal(v)
 	if err != nil { // 防御：结构体只含基础类型，正常不可能失败
 		return ""

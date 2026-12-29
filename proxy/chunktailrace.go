@@ -450,6 +450,8 @@ func (run *chunkDownloadRun) tailRaceTask(task *chunkTask, mainSrc *chunkSource)
 
 	run.mu.Lock()
 	run.wsTailRaces++
+	// 面板观测：尾部竞速事件（真实块号与参与源数；事件线出处）。
+	run.notePanelEventLocked(time.Now(), "尾竞速#%d %d路", task.index, len(usable))
 	run.mu.Unlock()
 	run.s.log.Info("尾部竞速开始（多源并发拉取同一尾块，先通过校验者胜出）",
 		run.labels.attrs(run.logSource, "rule", run.eff.Rule,
@@ -625,6 +627,10 @@ func (run *chunkDownloadRun) commitTailRaceWinner(task *chunkTask, res *tailRace
 	if run.wsSparse != nil {
 		run.wsSparse.markDone(task.index, res.digest)
 	}
+	// 面板观测：尾部竞速真实胜出登记（run.mu 仍在持）——分片统计行
+	// 「尾部竞速 N 块（#块号 M 路胜出）」出处（审查 P2-3 对齐修订版样例）。
+	run.tailRaceWinBlock = task.index
+	run.tailRaceWinLanes = task.tailRaceSources
 	run.noteSourceDeliveredLocked(res.src)
 	if run.ws != nil && task.wsWorker > 0 {
 		run.ws.noteProgress(task.wsWorker, 1)

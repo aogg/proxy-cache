@@ -173,6 +173,9 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	}
 	shLen = sh.length()
 	sh.raced = true
+	// 面板观测：竞速已发起（raceAttempted 只置位不复位，与 raced 的「本次尝试」语义
+	// 区分，供分表明细「竞速」列与「分片」统计行的真实计数）。
+	sh.raceAttempted = true
 	backupN := ab.raceSources - 1
 	if backupN < 0 {
 		backupN = 0
@@ -623,6 +626,23 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 	// 记录落败字节（netRecv 已由 readRacePrefix 计入；这里只做观测汇总）
 	run.mu.Lock()
 	ab.raceLoserBytes += loserBytes
+	// 面板观测：真实胜方登记（raceWin 只在真有胜者时写；分表明细「竞速」列与
+	// 「分片」统计行的主胜/备胜计数出处）。
+	if run.ab != nil && sh != nil && winner != nil {
+		if winner.which > 0 {
+			// 备源胜出：胜出备源 host 不另存（审查 P2-2 删除写而不读的 raceBackupHost）——
+			// 随后 appendBlock 的首次写入会把备源登记为 mainHost/curHost，「主源(轨迹)」列
+			// 与分表小计分组键自然显示该备源。
+			sh.raceWin = "backup"
+			run.notePanelEventLocked(time.Now(), "竞速#%d 备源胜出", task.shardIndex)
+		} else {
+			sh.raceWin = "main"
+			run.notePanelEventLocked(time.Now(), "竞速#%d 主源胜", task.shardIndex)
+		}
+		if sh.mainHost == "" && winner.which == 0 && mainSrc != nil {
+			sh.mainHost = hostOf(mainSrc.cand.url)
+		}
+	}
 	run.mu.Unlock()
 
 	chosenSrc := mainSrc
@@ -644,6 +664,9 @@ func (run *chunkDownloadRun) raceShardTask(task *chunkTask, mainSrc *chunkSource
 				return true
 			}
 			task.res = chosenStream.res
+			// 面板观测：备源胜出后该片字节由备源交付——把 task.source 换成胜出备源，
+			// appendBlock 的「最终源」轨迹（sh.curHost）才不会错记成落败主源。
+			task.source = chosenSrc
 			run.mu.Unlock()
 		}
 	}

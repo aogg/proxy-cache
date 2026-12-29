@@ -128,6 +128,33 @@ func (e *progressSummaryEntry) attachMerger(m *slowMerger) {
 	e.panelMu.Unlock()
 }
 
+// attachChunkRun 挂上真分片引擎运行态（多源分片 AB 总开关开启时才有人调用；面板的
+// 「策略 / 在飞 / 最近事件」与收尾「分片 / 分表明细 / 分表小计 / 事件线 / 闸门 / 账本 /
+// 游标」段的数据源，见 panel_chunk.go 的 panelSnapshot——TODO(P0-8) 的落地）。
+// mode/foldLimit 为分表明细配置（chunked-download-panel-shard-table-mode / -fold-limit），
+// 由 Server 侧读好传入（entry 不持 Server 引用）。
+func (e *progressSummaryEntry) attachChunkRun(run *chunkDownloadRun, mode string, foldLimit int) {
+	if e == nil || run == nil || run.ab == nil {
+		// 总开关关闭的旧路径（run.ab==nil）不挂：面板块保持旧形态，输出逐字节一致。
+		return
+	}
+	e.panelMu.Lock()
+	e.chunkRun = run
+	e.abTableMode = mode
+	e.abFoldLimit = foldLimit
+	e.panelMu.Unlock()
+}
+
+// chunkRunRef 取挂上的分片引擎运行态（无则 nil；锁内读指针，快照在 run 自己的锁内做）。
+func (e *progressSummaryEntry) chunkRunRef() *chunkDownloadRun {
+	if e == nil {
+		return nil
+	}
+	e.panelMu.Lock()
+	defer e.panelMu.Unlock()
+	return e.chunkRun
+}
+
 // attachRecorder 挂上候选轮询记录器。
 func (e *progressSummaryEntry) attachRecorder(rec *panelRecorder) {
 	if e == nil || rec == nil {
@@ -331,12 +358,12 @@ func (s *Server) emitLogPanel(now time.Time, jsonMode bool) {
 
 // buildDownloadBlock 把一个活跃下载条目渲染成面板块，并做「本轮是否有变化」判定。
 //
-// TODO(P0-8 面板增列，本轮只做到日志)：真分片下载（chunkDownloadRun）目前没有像
-// slowMerger 那样的 panelSnapshot，因此面板的「分块远端」列看不到 chunked 模式的内部分片。
-// 后续可新增 chunkDownloadRun.panelSnapshot(now)（同 slowMerger.panelSnapshot 的签名：
-// 锁内复制、锁外格式化），把 net_recv/net_eff/冗余/账本 used/源 tier 一并挂到
-// logging.DownloadBlock（字段已在方案第七章定义）；本轮先把同口径数据打进日志
-// （「真分片下载自适应并发决策」与「真分片下载完成」两行）。
+// P0-8 已落地：真分片下载（chunkDownloadRun）经 attachChunkRun 挂到条目上后，进行中块
+// 在进度行之下新增「策略 / 在飞 / 最近事件」三行；快照走 chunkDownloadRun.panelSnapshot
+// （同 slowMerger.panelSnapshot 的约定：锁内复制、锁外格式化）。总开关
+// chunked-download-multi-source-ab 关闭时条目不带 chunkRun（attach 直接返回），面板块
+// 与旧版逐字节一致；同口径数据仍打进 slog（「真分片下载自适应并发决策」与
+// 「真分片下载完成」两行）。
 func (s *Server) buildDownloadBlock(e *progressSummaryEntry, now time.Time) (logging.DownloadBlock, bool) {
 	via, totalSrc, requestID, result, partial, merger, mergerBase, rec := e.panelState()
 	written := e.written.Load()
@@ -346,6 +373,17 @@ func (s *Server) buildDownloadBlock(e *progressSummaryEntry, now time.Time) (log
 	var alive, total, pruned int
 	chunkState := ""
 	singleHost := ""
+	// AB 分片段快照（总开关开启的分片路径才非 nil）：锁内拷贝在 panelSnapshot 内完成，
+	// 这里只做锁外的折叠与挂载。
+	var ab *logging.ABPanel
+	abFingerprint := ""
+	if run := e.chunkRunRef(); run != nil {
+		if ab = run.panelSnapshot(now); ab != nil {
+			mode, foldLimit := s.abTableOptions()
+			applyABTableOptions(ab, mode, foldLimit)
+			abFingerprint = ab.Fingerprint
+		}
+	}
 	if merger != nil {
 		chunks, cursor, gap, gapOff, alive, total, pruned, _ = merger.panelSnapshot(now)
 		var pulled int64
@@ -411,6 +449,16 @@ func (s *Server) buildDownloadBlock(e *progressSummaryEntry, now time.Time) (log
 		SingleSource: total <= 1, SourceHost: singleHost,
 		Cursor: cursor, Gap: gap, GapOff: gapOff,
 		Result: result,
+		AB:     ab,
+	}
+	if ab != nil {
+		// 真分片引擎挂载（审查 P1-2）：merger==nil 时上面 total<=1 → SingleSource=true、
+		// SourceHost=""，进行中块与收尾块都会渲染出自相矛盾的「分块 单源直连（无 Range）
+		// ← —」行——12 路多源分片显示「单源直连」直接误导排障。分片引擎的逐路明细已由
+		// AB 段（在飞 / 分表明细 / 游标）承载，这里归零旧分块段的单源标记（该标记只参与
+		// 文本渲染，不进 JSON）。
+		block.SingleSource = false
+		block.SourceHost = ""
 	}
 	if len(chunks) > 8 {
 		idle, eof := 0, 0
@@ -427,8 +475,9 @@ func (s *Server) buildDownloadBlock(e *progressSummaryEntry, now time.Time) (log
 		block.ChunkFoldedIdle = idle
 		block.ChunkFoldedEOF = eof
 	}
-	// 变化检测：字节数/代理侧/结果/候选新增/分块状态任一变化即视为「本轮有变化」
-	fingerprint := fmt.Sprintf("%d|%d|%s|%d|%s", written, upstream, result, len(polls), chunkState)
+	// 变化检测：字节数/代理侧/结果/候选新增/分块状态/AB 快照任一变化即视为「本轮有变化」
+	//（AB==nil 时指纹与旧版逐字符一致，不影响无变化静默判定）
+	fingerprint := fmt.Sprintf("%d|%d|%s|%d|%s|%s", written, upstream, result, len(polls), chunkState, abFingerprint)
 	e.panelMu.Lock()
 	changed := fingerprint != e.lastPanelFingerprint
 	e.lastPanelFingerprint = fingerprint

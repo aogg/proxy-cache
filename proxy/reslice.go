@@ -394,6 +394,8 @@ func (run *chunkDownloadRun) applyResliceLocked(dec resliceDecision, shardIdx in
 	ab.resliceCount++
 	ab.lastResliceAt = now
 	run.levelStatsDirty = true
+	// 面板观测：A 级卡顿再分片事件（真实次数与新片数；分片行/事件线出处）。
+	run.notePanelEventLocked(now, "再分片#%d 新片%d", sh.index, len(dec.NewShards))
 	run.cond.Broadcast()
 	// 被作废旧任务的连接在锁外关闭（幂等；不持 run.mu 调 Close）
 	for _, res := range closes {

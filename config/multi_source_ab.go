@@ -67,7 +67,34 @@ const (
 	DefaultChunkedDownloadAFloor = 16
 	// DefaultChunkedDownloadBMax B 级总票上限缺省值：24。
 	DefaultChunkedDownloadBMax = 24
+	// DefaultChunkedDownloadPanelShardTableMode 收尾块分表明细模式缺省值：sampled
+	//（片数 ≤ 折叠阈值逐行全列、超过折叠为代表行并提示；full=一律全列；off=不输出
+	// 明细表与小计、回退「落点」单行形态）。
+	DefaultChunkedDownloadPanelShardTableMode = ShardTableModeSampled
+	// DefaultChunkedDownloadPanelShardTableFoldLimit 分表明细折叠阈值缺省值：16。
+	// 取 16 的依据：常见层（如 dl#189 的 12 片）全列无折叠；277MB 大层（自动档可达
+	// 90+ 片）自动折叠，6 代表行 + 1 提示行 + 1 表头恰在「最多 8 行 + 折叠计数」上限内。
+	DefaultChunkedDownloadPanelShardTableFoldLimit = 16
 )
+
+// 分表明细模式枚举（chunked-download-panel-shard-table-mode 的合法取值）。
+const (
+	// ShardTableModeFull 无论片数多少一律逐行全列。
+	ShardTableModeFull = "full"
+	// ShardTableModeSampled 超过折叠阈值时折叠为代表行 + 提示（默认）。
+	ShardTableModeSampled = "sampled"
+	// ShardTableModeOff 不输出明细表与小计，回退「落点」单行形态。
+	ShardTableModeOff = "off"
+)
+
+// IsValidShardTableMode 校验分表明细模式取值。
+func IsValidShardTableMode(v string) bool {
+	switch v {
+	case ShardTableModeFull, ShardTableModeSampled, ShardTableModeOff:
+		return true
+	}
+	return false
+}
 
 // 新配置环境变量名（优先级 env > 规则级 > 全局 > 默认）。
 const (
@@ -97,6 +124,10 @@ const (
 	EnvChunkGlobalRateLimit = "PROXY_CACHE_CHUNK_GLOBAL_RATE_LIMIT"
 	// EnvChunkGlobalRateLimitBurst 进程级全局限速 burst 字节数。
 	EnvChunkGlobalRateLimitBurst = "PROXY_CACHE_CHUNK_GLOBAL_RATE_LIMIT_BURST"
+	// EnvChunkPanelShardTableMode 收尾块分表明细模式（full/sampled/off）。
+	EnvChunkPanelShardTableMode = "PROXY_CACHE_CHUNK_PANEL_SHARD_TABLE_MODE"
+	// EnvChunkPanelShardTableFoldLimit 分表明细折叠阈值（整数）。
+	EnvChunkPanelShardTableFoldLimit = "PROXY_CACHE_CHUNK_PANEL_SHARD_TABLE_FOLD_LIMIT"
 )
 
 // abEnvOverrides 新配置环境变量覆盖层（nil = 未设置）。
@@ -209,6 +240,24 @@ func (c *Config) parseProcessABEnv(getenv func(string) string) error {
 		}
 		b := Bytes(n)
 		c.ChunkedDownloadGlobalRateLimitBurst = &b
+	}
+	if v := trim(EnvChunkPanelShardTableMode); v != "" {
+		m := strings.ToLower(v)
+		if !IsValidShardTableMode(m) {
+			return fmt.Errorf("环境变量 %s=%q 非法：只支持 %s/%s/%s（默认 %s）",
+				EnvChunkPanelShardTableMode, v,
+				ShardTableModeFull, ShardTableModeSampled, ShardTableModeOff,
+				DefaultChunkedDownloadPanelShardTableMode)
+		}
+		c.ChunkedDownloadPanelShardTableMode = &m
+	}
+	if v := trim(EnvChunkPanelShardTableFoldLimit); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("环境变量 %s=%q 非法：必须是非负整数（默认 %d；0 = 不折叠全列）",
+				EnvChunkPanelShardTableFoldLimit, v, DefaultChunkedDownloadPanelShardTableFoldLimit)
+		}
+		c.ChunkedDownloadPanelShardTableFoldLimit = &n
 	}
 	return nil
 }
@@ -586,13 +635,39 @@ func (c *Config) GlobalChunkedDownloadBMax() int {
 	return *c.ChunkedDownloadBMax
 }
 
+// GlobalChunkedDownloadPanelShardTableMode 收尾块分表明细模式（默认 sampled）。
+// 大小写不敏感（yaml 的 FULL/off 等写法归一后生效，与 env 覆盖同口径）；
+// 非法值回落默认（防御性兜底——配置加载路径 validateABConfig 已快速失败，走不到这里）。
+func (c *Config) GlobalChunkedDownloadPanelShardTableMode() string {
+	if c.ChunkedDownloadPanelShardTableMode == nil {
+		return DefaultChunkedDownloadPanelShardTableMode
+	}
+	m := strings.ToLower(strings.TrimSpace(*c.ChunkedDownloadPanelShardTableMode))
+	if !IsValidShardTableMode(m) {
+		return DefaultChunkedDownloadPanelShardTableMode
+	}
+	return m
+}
+
+// GlobalChunkedDownloadPanelShardTableFoldLimit 分表明细折叠阈值（默认 16；0 = 不折叠全列）。
+func (c *Config) GlobalChunkedDownloadPanelShardTableFoldLimit() int {
+	if c.ChunkedDownloadPanelShardTableFoldLimit == nil || *c.ChunkedDownloadPanelShardTableFoldLimit < 0 {
+		return DefaultChunkedDownloadPanelShardTableFoldLimit
+	}
+	return *c.ChunkedDownloadPanelShardTableFoldLimit
+}
+
 // validateABConfig 校验 A/B 多源分片新配置（全局与规则级共用；where 为错误前缀）。
+// panelShardTableMode / panelShardTableFoldLimit 是进程级面板键（无规则级字段）：
+// 规则级调用传 nil, nil；校验口径与 env 覆盖层对称（mode 大小写不敏感、空串视为未配置；
+// 非法值快速失败，绝不静默回落默认——审查 P2-7）。
 func validateABConfig(where string,
 	gateBytes *Bytes, gateTimeout *Duration, raceRatio *float64, raceSources *int,
 	slowRatio, severeRatio *float64, avgSamples *int, avgWindow *Duration,
 	forecast *Duration, maxReslice *int, resliceInterval *Duration,
 	bGateRatio *float64, hysteresis *Duration, resumeTTL *Duration,
-	rateLimit, rateBurst *Bytes, aFloor, bMax *int) error {
+	rateLimit, rateBurst *Bytes, aFloor, bMax *int,
+	panelShardTableMode *string, panelShardTableFoldLimit *int) error {
 	key := func(k string) string {
 		if where != "" {
 			return where + " " + k
@@ -660,6 +735,25 @@ func validateABConfig(where string,
 	}
 	if bMax != nil && *bMax < 0 {
 		return fmt.Errorf("%s 不能为负数（默认 %d），当前为 %d", key("chunked-download-b-max-inflight"), DefaultChunkedDownloadBMax, *bMax)
+	}
+	// 收尾块分表明细模式（chunked-download-panel-shard-table-mode）：full/sampled/off，
+	// 大小写不敏感、空串视为未配置；非法值启动快速失败（与 env 覆盖同口径，审查 P2-7）。
+	if panelShardTableMode != nil {
+		switch strings.ToLower(strings.TrimSpace(*panelShardTableMode)) {
+		case "", ShardTableModeFull, ShardTableModeSampled, ShardTableModeOff:
+		default:
+			return fmt.Errorf("%s 只支持 %s/%s/%s（空 = 默认 %s），当前为 %q",
+				key("chunked-download-panel-shard-table-mode"),
+				ShardTableModeFull, ShardTableModeSampled, ShardTableModeOff,
+				DefaultChunkedDownloadPanelShardTableMode, *panelShardTableMode)
+		}
+	}
+	// 折叠阈值（chunked-download-panel-shard-table-fold-limit）：负数为配置错误；
+	// 0 = 不折叠全列（合法语义，不得当未配置）。
+	if panelShardTableFoldLimit != nil && *panelShardTableFoldLimit < 0 {
+		return fmt.Errorf("%s 不能为负数（默认 %d；0 = 不折叠全列），当前为 %d",
+			key("chunked-download-panel-shard-table-fold-limit"),
+			DefaultChunkedDownloadPanelShardTableFoldLimit, *panelShardTableFoldLimit)
 	}
 	return nil
 }

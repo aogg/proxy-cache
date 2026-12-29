@@ -1294,6 +1294,11 @@ type Config struct {
 	ChunkedDownloadBMax                 *int   `yaml:"chunked-download-b-max-inflight"`
 	ChunkedDownloadGlobalRateLimit      *Bytes `yaml:"chunked-download-global-rate-limit"`
 	ChunkedDownloadGlobalRateLimitBurst *Bytes `yaml:"chunked-download-global-rate-limit-burst"`
+	// 进程级（无规则级）：收尾块分表明细模式（full/sampled/off，默认 sampled）与折叠
+	// 阈值（默认 16，仅 sampled 生效；0 = 不折叠全列）。实现见 proxy/panel_chunk.go
+	//（多源分片 AB 层分片策略面板，总开关 chunked-download-multi-source-ab 开启时输出）。
+	ChunkedDownloadPanelShardTableMode      *string `yaml:"chunked-download-panel-shard-table-mode"`
+	ChunkedDownloadPanelShardTableFoldLimit *int    `yaml:"chunked-download-panel-shard-table-fold-limit"`
 	// DockerPrefetchEnabled docker 镜像 layer 异步预取开关（manifest 驱动，实现见 proxy
 	// 包 prefetch.go）：识别出「路径目标 GET /v2/<name>/manifests/<ref> 回源成功（HTTP 200
 	// 已写入缓存）且响应为单平台 image manifest」后，异步预取该镜像其余 layer blob 写入
@@ -1877,7 +1882,8 @@ func (c *Config) Validate() error {
 		c.ChunkedDownloadMaxReslice, c.ChunkedDownloadResliceMinInterval,
 		c.ChunkedDownloadBGateRatio, c.ChunkedDownloadBGateHysteresis, c.ChunkedDownloadBResumeTTL,
 		c.ChunkedDownloadGlobalRateLimit, c.ChunkedDownloadGlobalRateLimitBurst,
-		c.ChunkedDownloadAFloor, c.ChunkedDownloadBMax); err != nil {
+		c.ChunkedDownloadAFloor, c.ChunkedDownloadBMax,
+		c.ChunkedDownloadPanelShardTableMode, c.ChunkedDownloadPanelShardTableFoldLimit); err != nil {
 		return err
 	}
 	// docker 层预取并发数：必须为正整数（<=0 没有并发可用；关闭预取用
@@ -2082,7 +2088,7 @@ func (c *Config) Validate() error {
 			r.ChunkedDownloadVerifyBlockSize, r.ChunkedDownloadTailRaceBlocks); err != nil {
 			return err
 		}
-		// 规则级 A/B 多源分片新配置校验（进程级键无规则级）
+		// 规则级 A/B 多源分片新配置校验（进程级键无规则级：面板分表明细两键传 nil）
 		if err := validateABConfig(fmt.Sprintf("domain-rules[%d] (%s) 的", i, r.Label()),
 			r.ChunkedDownloadFirstRaceGateBytes, r.ChunkedDownloadFirstRaceGateTimeout,
 			r.ChunkedDownloadRaceStrategyARatio, r.ChunkedDownloadRaceSources,
@@ -2090,7 +2096,7 @@ func (c *Config) Validate() error {
 			r.ChunkedDownloadAvgSamples, r.ChunkedDownloadAvgWindow, r.ChunkedDownloadSlowForecast,
 			r.ChunkedDownloadMaxReslice, r.ChunkedDownloadResliceMinInterval,
 			r.ChunkedDownloadBGateRatio, r.ChunkedDownloadBGateHysteresis, r.ChunkedDownloadBResumeTTL,
-			nil, nil, nil, nil); err != nil {
+			nil, nil, nil, nil, nil, nil); err != nil {
 			return err
 		}
 	}

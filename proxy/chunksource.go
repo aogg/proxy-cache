@@ -164,6 +164,8 @@ type chunkSource struct {
 	removed bool
 	// removeReason 剔除原因（枚举见 chunkSourceReason*）。
 	removeReason string
+	// removedAt 首次剔除时刻（面板源池行「慢层→HH:MM:SS 剔除 …」的时间出处；run.mu 保护）。
+	removedAt time.Time
 	// rangeUnsupported 该源已被证实不支持 Range（200）；winner 源的既有连接仍可用于
 	// 回退单流，但不能再承担 Range 分片。
 	rangeUnsupported bool
@@ -639,6 +641,7 @@ func (run *chunkDownloadRun) markSourceBadLocked(src *chunkSource, reason string
 	src.removed = true
 	src.probing = false
 	src.removeReason = reason
+	src.removedAt = time.Now()
 	src.tier = chunkSourceTierBanned
 	if reason == chunkSourceReasonRangeUnsupported {
 		src.rangeUnsupported = true

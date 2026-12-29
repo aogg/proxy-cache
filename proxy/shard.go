@@ -36,6 +36,34 @@ type chunkShard struct {
 	resliced bool
 	// gen 网格代数（原计划 0；reslice 新片递增）。
 	gen int
+
+	// ---- 面板观测字段（run.mu 保护；真实事件发生时写入，panelSnapshot 锁内拷贝） ----
+	// raceAttempted 竞速策略A已发起（发起即置位，失败重试不复位——与 raced 的「本次尝试」
+	// 语义区分：面板要回答「这片竞速过没有、谁赢了」）。
+	raceAttempted bool
+	// raceWin 竞速胜方（真实胜出路径登记）："" 未定 / "main" 主源 / "backup" 备源。
+	// 备源胜出时胜出备源 host 不另存字段：appendBlock/首次写入会把备源登记为
+	// mainHost/curHost，「主源(轨迹)」列自然显示该备源（审查 P2-2：不留写而不读的死字段）。
+	raceWin string
+	// mainHost 片主源 host（首个占有/完成该片的源；分表明细「主源(轨迹)」与分表小计分组键）。
+	mainHost string
+	// curHost 最终交付该片的源 host（最后一个给该片写入字节的源；「主源(轨迹)」末跳）。
+	curHost string
+	// switches 慢分片看门狗换源次数（handleSlowShard 真实计数，1:1 对应 task.slowRequeues）。
+	switches int
+	// switchHosts 换出源 host 轨迹（按换源次序；「gh-proxy→1ms.run」的箭头左半）。
+	switchHosts []string
+	// stolen 该片被其它源 worker 窃取的块数（窃取领取时刻计数，与全局窃取次数严格 1:1，
+	// 保证分表明细逐片「被窃N」之和恒等于全局窃取次数）。
+	stolen int
+	// firstRecvAt 本片首个字节落缓冲时刻（速率分母起点）。
+	firstRecvAt time.Time
+	// doneAt 本片全部字节收满时刻（appendBlock 真实置位；速率分母终点）。
+	doneAt time.Time
+	// panelLastRecv / panelLastAt 面板区间速率基线（上次快照时的 received 与时刻；
+	// 仅 panelSnapshot 推进，语义同 slowMerger 源级 panelLastPos/panelLastAt）。
+	panelLastRecv int64
+	panelLastAt   time.Time
 }
 
 // length 分片字节数。
@@ -429,6 +457,10 @@ func (run *chunkDownloadRun) openFirstGateLocked(now time.Time, reason string) {
 	if !ab.firstGateStart.IsZero() {
 		ab.firstGateWaitedMs = now.Sub(ab.firstGateStart).Milliseconds()
 	}
+	// 面板观测：闸门放行事件（真实等待时长与阈值；进行中「最近事件」与收尾「事件线」
+	// 出处）。措辞对齐修订版样例（审查 P2-3）：闸门放行(秒/KB)。
+	run.notePanelEventLocked(now, "闸门放行(%.2fs/%dKB)",
+		float64(ab.firstGateWaitedMs)/1000, ab.firstGateBytes>>10)
 	if run.s != nil && run.s.log != nil {
 		run.s.log.Info("首片竞速放行（后续分片立即并发启动）",
 			run.labels.attrs(run.logSource, "rule", run.eff.Rule,

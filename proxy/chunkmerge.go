@@ -396,6 +396,22 @@ type chunkDownloadRun struct {
 	// abRaceStopped merge 收口开始后置位（run.mu 保护）：禁止再登记策略A竞速协程，
 	// 保证 Wait 不会与 Add 并发（WaitGroup misuse / data race）。
 	abRaceStopped bool
+	// ---- 面板快照状态（run.mu 保护；见 panel_chunk.go） ----
+	// panelEvents 面板事件环形缓冲（cap 256）：策略事件（闸门放行/竞速胜负/换源/剔除/
+	// 再分片/尾竞速/等级登记/完成）按发生顺序存最近 256 条——进行中块「最近事件」取末 2 条，
+	// 收尾「事件线」全量带折叠。ab==nil 时恒空（总开关关闭零开销）。
+	panelEvents []chunkPanelEvent
+	// panelEventsTotal 事件累计入队总数（含被环形缓冲挤出的最早事件）：收尾事件线的
+	// 「…省略 N 条」按真实总数计算，不因缓冲截断失真（审查 P2-1）。
+	panelEventsTotal int
+	// panelSteals 全局窃取次数（面板口径）：与逐片 shard.stolen 严格 1:1（同一计数点
+	// notePanelStealLocked），保证分表明细逐片「被窃N」之和恒等于本值。
+	panelSteals int
+	// tailRaceWinBlock / tailRaceWinLanes 尾部竞速真实胜出登记（commitTailRaceWinner
+	// 成功提交时写入，run.mu 保护）：分片统计行「尾部竞速 N 块（#块号 M 路胜出）」出处
+	// （审查 P2-3 措辞对齐修订版样例；lanes==0 = 尚无胜出记录）。
+	tailRaceWinBlock int
+	tailRaceWinLanes int
 }
 
 // newChunkDownloadRun 创建一次分片下载运行态：
@@ -1410,6 +1426,10 @@ func (run *chunkDownloadRun) merge(write func([]byte), clientGone func() bool, p
 			run.markABMergeDone()
 			return fmt.Errorf("A/B 分层初始化失败: %w", abErr)
 		}
+		// 面板观测：等级登记事件（真实等级；事件线首条，对应样例「等级A登记」）。
+		run.mu.Lock()
+		run.notePanelEventLocked(time.Now(), "等级%s登记", chunkLevelLabel(run.ab.level))
+		run.mu.Unlock()
 		defer func() {
 			// 先标记 merge 收尾禁止 finalize 窗口再登记 activeA，再执行清理（幂等）。
 			run.markABMergeDone()
@@ -1672,6 +1692,11 @@ func (run *chunkDownloadRun) settleWindow(now time.Time, logIt bool) {
 // 互不污染）；proc_net_* 是**进程级**累计值（netrecv.go，含其它并发下载/预取/竞速落败路），
 // 只适合看整体，绝不能当本层指标。
 func (run *chunkDownloadRun) logCompletion() {
+	// 面板观测：完成事件先落环形缓冲（收尾事件线的末条；此时 run 状态已终态，
+	// 面板收尾块的快照在 unregister 时进行，必然晚于本调用）。
+	run.mu.Lock()
+	run.notePanelEventLocked(time.Now(), "完成")
+	run.mu.Unlock()
 	run.mu.Lock()
 	usable, capacity, tierSummary := 0, 0, ""
 	slowActive := 0

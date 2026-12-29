@@ -659,6 +659,9 @@ func (run *chunkDownloadRun) wsClaimTaskLocked(workerID int, src *chunkSource) *
 				run.labels.attrs(run.logSource, "rule", run.eff.Rule,
 					"worker", workerID, "block", task.index,
 					"block_start", task.start, "block_end", task.end)...)
+			// 面板观测：窃取真实领取时刻计数（与 wsScheduler.steals++ 同点、严格 1:1；
+			// 分表明细逐片「被窃N」之和恒等于全局窃取次数，见 panel_chunk.go）。
+			run.notePanelStealLocked(task)
 		}
 		task.owned = true
 		task.state = chunkTaskRunning
