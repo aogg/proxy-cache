@@ -116,12 +116,18 @@ func run() error {
 	}
 	// 活跃下载周期进度汇总（客户端流式回源 / 搭车 / 续传 / 后台预取四类下载的全局视图，
 	// 见 proxy/progress_summary.go）：开关 log.progress-summary-enabled（默认开）与间隔
-	// log.progress-summary-interval（默认 3m，<=0 关闭）在内部判定；goroutine 随上方
-	// signal ctx 取消退出（与 cache.StartJanitor 同一生命周期模式，进程退出无泄漏）
+	// log.progress-summary-interval（默认 10s，<=0 关闭；env
+	// PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 覆盖 yaml）在内部判定；text 模式走本协程，
+	// 面板模式（LOG_TYPE=line|json）的「汇总」块由 StartLogPanel 内的独立节拍器按同一
+	// 配置输出；goroutine 随上方 signal ctx 取消退出（与 cache.StartJanitor 同一生命
+	// 周期模式，进程退出无泄漏）
 	srv.StartProgressSummary(ctx)
 	// 下载面板（LOG_TYPE=line|json，见 proxy/log_panel.go）：每个活跃 docker 下载一块
-	//（客户端进度 / 代理侧进度 / 轮询 / 分块远端 / 拼接），末尾总总结；text 模式不启动。
-	// 间隔 log.panel-interval（默认 30s，<=0 关闭）在内部判定，ctx 取消即退出。
+	//（客户端进度 / 代理侧进度 / 轮询 / 分块远端 / 拼接游标）+ 本周期结束的收尾块；
+	// 汇总块不在这里（1.6.0 解耦）——由 StartLogPanel 内的独立节拍器按
+	// log.progress-summary-interval（默认 10s，<=0 或 enabled=false 时无汇总块）输出；
+	// text 模式不启动。面板间隔 log.panel-interval（默认 10s，1.6.0 起从 30s 收紧；
+	// <=0 关闭；env PROXY_CACHE_LOG_PANEL_INTERVAL 覆盖 yaml）在内部判定，ctx 取消即退出。
 	srv.StartLogPanel(ctx)
 
 	httpSrv := &http.Server{

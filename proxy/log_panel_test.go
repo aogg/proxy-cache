@@ -91,8 +91,9 @@ func TestPanelRegistryFinishedBlock(t *testing.T) {
 	}
 }
 
-// TestEmitLogPanelClientVsProxy 端到端：面板一轮输出「每下载一块 + 汇总块」，
-// 客户端行与代理行数值不同（多源领先），分块行带远端 host；无变化时整轮静默。
+// TestEmitLogPanelClientVsProxy 端到端：面板一轮只输出「每下载一块」（1.6.0 解耦，
+// 汇总块归独立节拍器），客户端行与代理行数值不同（多源领先），分块行带远端 host；
+// 无变化时整轮静默；汇总块由 emitLogPanelSummary 输出且带活跃分布。
 func TestEmitLogPanelClientVsProxy(t *testing.T) {
 	s := panelTestServer(t)
 	reg := s.progressOrInit()
@@ -138,12 +139,14 @@ func TestEmitLogPanelClientVsProxy(t *testing.T) {
 		"分块    #1 [0B – 30.9MB]  ← docker.1panel.live",
 		"#3 [61.8MB – 92.7MB]  ← hk.gh-proxy.org",
 		"拼接    连续 [0 – 55.52MB]",
-		"=============== 汇总 ",
-		"活跃    1 个下载（client 0 · 搭车 0 · 续传 1 · 预取 0）",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("面板输出缺少 %q:\n%s", want, out)
 		}
+	}
+	// 解耦（1.6.0）：面板轮不再附带汇总块
+	if strings.Contains(out, "=============== 汇总") {
+		t.Fatalf("面板轮不应再输出汇总块（已解耦给独立节拍器）:\n%s", out)
 	}
 	// 客户端 55.5MB/340.2MB = 16%，代理侧 ≈148MB/340.2MB = 43%（两者必须不同）
 	if !strings.Contains(out, "客户端  ▕") || !strings.Contains(out, "16%") {
@@ -159,9 +162,27 @@ func TestEmitLogPanelClientVsProxy(t *testing.T) {
 	if buf.Len() != 0 {
 		t.Fatalf("本轮无变化应静默，实际输出:\n%s", buf.String())
 	}
+
+	// 汇总块独立节拍器：活跃分布由注册表的汇总快照（sumStarted 独立计数）驱动
+	buf.Reset()
+	s.emitLogPanelSummary(now.Add(2*time.Second), false)
+	summaryOut := buf.String()
+	t.Logf("汇总块真实渲染输出:\n%s", summaryOut)
+	for _, want := range []string{
+		"=============== 汇总 ",
+		"活跃    1 个下载（client 0 · 搭车 0 · 续传 1 · 预取 0）",
+		"吞吐",
+		"本轮    新登记 1 · 完成 0 · 失败 0 · 写缓存 +0B",
+	} {
+		if !strings.Contains(summaryOut, want) {
+			t.Fatalf("汇总块输出缺少 %q:\n%s", want, summaryOut)
+		}
+	}
+	prog.unregister()
 }
 
-// TestEmitLogPanelJSON json 模式：每块一行合法 JSON（download + summary）。
+// TestEmitLogPanelJSON json 模式：面板轮每块一行 JSON（download）；汇总行由独立节拍器
+// 输出（1.6.0 解耦：download 与 summary 各自按自己的间隔成行）。
 func TestEmitLogPanelJSON(t *testing.T) {
 	s := panelTestServer(t)
 	reg := s.progressOrInit()
@@ -174,9 +195,10 @@ func TestEmitLogPanelJSON(t *testing.T) {
 	s.SetPanelWriter(&buf)
 	s.emitLogPanel(now, true)
 
+	// 面板轮只输出 download 一行（1.6.0 解耦，汇总行归独立节拍器）
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("json 模式应输出 2 行（download + summary），实际 %d:\n%s", len(lines), buf.String())
+	if len(lines) != 1 {
+		t.Fatalf("json 模式面板轮应只输出 1 行（download），实际 %d:\n%s", len(lines), buf.String())
 	}
 	for i, line := range lines {
 		var m map[string]any
@@ -190,10 +212,19 @@ func TestEmitLogPanelJSON(t *testing.T) {
 	if !strings.Contains(lines[0], `"method":"GET"`) || !strings.Contains(lines[0], `"target":"/v2/foxhui/webai-2api/blobs/sha256:9f2c4a1e"`) {
 		t.Fatalf("download 行应同时带 method 与 target: %s", lines[0])
 	}
-	if !strings.Contains(lines[1], `"type":"summary"`) {
-		t.Fatalf("第二行应为 summary: %s", lines[1])
+	if strings.Contains(lines[0], `"type":"summary"`) {
+		t.Fatalf("面板轮不应输出 summary 行（已解耦）: %s", lines[0])
+	}
+
+	// 汇总块独立节拍器：单独输出一行 summary JSON
+	buf.Reset()
+	s.emitLogPanelSummary(now.Add(time.Second), true)
+	summaryLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(summaryLines) != 1 || !strings.Contains(summaryLines[0], `"type":"summary"`) {
+		t.Fatalf("汇总节拍应输出 1 行 summary JSON，实际 %d 行:\n%s", len(summaryLines), buf.String())
 	}
 	t.Logf("JSON 模式真实输出:\n%s", buf.String())
+	prog.unregister()
 }
 
 // //////////////////  轮询段全量输出（不折叠、不截断）  //////////////////////////////////////

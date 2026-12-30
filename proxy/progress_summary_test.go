@@ -11,9 +11,11 @@ package proxy
 //      ctx 取消后协程退出（其后注册的下载不再产生汇总日志）；空表整轮静默；
 //      enabled=false / interval<=0（含负数归一化）不启动；New 只预构建注册表不启动协程；
 //      StartProgressSummary 幂等（sync.Once：第二次调用不启动第二个协程）；
-//   3. 配置：log.progress-summary-enabled 默认 true、显式 false 关闭；interval 默认 3m、
-//      显式配置生效、负数 Validate 归一化为 0、显式 0 关闭；config.example.yaml 加载后
-//      两键为未显式配置（生效值 = 默认）；显式 YAML 两键可解析接线；
+//   3. 配置：log.progress-summary-enabled 默认 true、显式 false 关闭；interval 默认 10s
+//      （1.6.0 起）、显式配置生效、负数 Validate 归一化为 0、显式 0 关闭；
+//      config.example.yaml 加载后两键为未显式配置（生效值 = 默认）；显式 YAML 两键可
+//      解析接线；env 覆盖层（PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL）见
+//      ../config/progress_summary_env_test.go。
 //   4. 四个登记点冒烟：客户端流式回源 source=client、后台预取 source=prefetch、半截续传
 //      source=resume、搭车订阅 source=ridealong 在下载进行中均存在于注册表（image/digest/
 //      method/total 正确），下载结束即注销（不留幽灵条目）。
@@ -587,7 +589,7 @@ func TestProgressSummaryStartOnce(t *testing.T) {
 // //////////////////  3：配置  //////////////////////////////////////////////////////////////////////
 
 // TestProgressSummaryConfigSemantics 汇总配置生效值：
-//   - 默认（未配置）：enabled=true、interval=3m（DefaultProgressSummaryInterval）；
+//   - 默认（未配置）：enabled=true、interval=10s（DefaultProgressSummaryInterval，1.6.0 起）；
 //   - 显式 false 关闭、显式区间生效；
 //   - 负数 interval 经 Validate 归一化为显式 0（关闭，指针保留）、显式 0 关闭。
 func TestProgressSummaryConfigSemantics(t *testing.T) {
@@ -598,8 +600,8 @@ func TestProgressSummaryConfigSemantics(t *testing.T) {
 	if got := cfg.ProgressSummaryInterval(); got != config.DefaultProgressSummaryInterval {
 		t.Errorf("log.progress-summary-interval 未配置应默认 %s, got %s", config.DefaultProgressSummaryInterval, got)
 	}
-	if config.DefaultProgressSummaryInterval != 3*time.Minute {
-		t.Errorf("默认汇总间隔应为 3m, got %s", config.DefaultProgressSummaryInterval)
+	if config.DefaultProgressSummaryInterval != 10*time.Second {
+		t.Errorf("默认汇总间隔应为 10s（1.6.0 起，汇总块独立节拍）, got %s", config.DefaultProgressSummaryInterval)
 	}
 
 	// 显式配置生效
@@ -624,7 +626,7 @@ func TestProgressSummaryConfigSemantics(t *testing.T) {
 		t.Errorf("负数 interval 归一化后应为 0, got %s", got)
 	}
 	if cfg.Log.ProgressSummaryInterval == nil {
-		t.Error("归一化后应保留显式 0 指针（区分未配置的默认 3m）")
+		t.Error("归一化后应保留显式 0 指针（区分未配置的默认 10s）")
 	}
 
 	// 显式 0 = 关闭
@@ -639,7 +641,7 @@ func TestProgressSummaryConfigSemantics(t *testing.T) {
 }
 
 // TestExampleConfigProgressSummaryKeys config.example.yaml 能加载（既有 example_load_test
-// 机制）且两键以注释示例存在、未显式配置 → 生效值为默认（开启 + 3m）。从 proxy 包运行
+// 机制）且两键以注释示例存在、未显式配置 → 生效值为默认（开启 + 10s）。从 proxy 包运行
 // 时 go test 的 cwd 是本包目录，示例文件在上层目录。
 func TestExampleConfigProgressSummaryKeys(t *testing.T) {
 	raw, err := os.ReadFile("../config.example.yaml")
@@ -658,8 +660,8 @@ func TestExampleConfigProgressSummaryKeys(t *testing.T) {
 	if !cfg.ProgressSummaryEnabled() {
 		t.Error("示例文件未显式配置启用键，生效值应为默认 true")
 	}
-	if got := cfg.ProgressSummaryInterval(); got != 3*time.Minute {
-		t.Errorf("示例文件未显式配置间隔键，生效值应为默认 3m, got %s", got)
+	if got := cfg.ProgressSummaryInterval(); got != 10*time.Second {
+		t.Errorf("示例文件未显式配置间隔键，生效值应为默认 10s, got %s", got)
 	}
 	if cfg.Log.ProgressSummaryEnabled != nil || cfg.Log.ProgressSummaryInterval != nil {
 		t.Error("示例文件两键应为注释状态（解析后指针为 nil = 未显式配置）")

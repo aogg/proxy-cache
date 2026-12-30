@@ -40,15 +40,21 @@ const DefaultCacheTTL = 30 * time.Minute
 const DefaultProgressLogInterval = 10 * time.Second
 
 // DefaultProgressSummaryInterval 全局 log.progress-summary-interval 未配置时的默认活跃
-// 下载周期进度汇总间隔：每 3 分钟把当时全部活跃下载（客户端流式回源 / 搭车订阅 /
-// 半截续传 / 后台预取）的进度集中输出一次；无活跃下载时整轮静默。与单流
-// progress-interval（10s 节拍）分工不同，取 3 分钟避免汇总日志淹没单流进度。
-const DefaultProgressSummaryInterval = 3 * time.Minute
+// 下载周期进度汇总间隔：每 10 秒把当时全部活跃下载（客户端流式回源 / 搭车订阅 /
+// 半截续传 / 后台预取）的进度集中输出一次；无活跃下载时整轮静默。1.6.0 起 text 模式的
+// 周期汇总与面板模式（LOG_TYPE=line|json）的「汇总」块共用本间隔（汇总块已与面板循环
+// 解耦：面板循环只负责进行中块 / 收尾块 / 游标行，节奏仍由 panel-interval 控制）。
+// 可用环境变量 PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 覆盖（env > yaml，见
+// EnvProgressSummaryInterval）。
+const DefaultProgressSummaryInterval = 10 * time.Second
 
 // DefaultLogPanelInterval log.panel-interval 未配置时的面板输出间隔：LOG_TYPE=line/json
-// 下每 30s 输出一轮「每个活跃下载一块 + 末尾汇总」。比单流 progress-interval（10s）
-// 稀疏，因为面板是多行块（一个块约 1KB），10s 会让日志体积翻倍；排障时可临时调小。
-const DefaultLogPanelInterval = 30 * time.Second
+// 下每 10s 输出一轮「每个活跃下载一块 + 本周期结束的收尾块」（汇总块另走
+// progress-summary-interval 的独立节拍）。1.6.0 起默认从 30s 收紧到 10s：与单流
+// progress-interval（10s）同拍，面板轮只在指纹有变化时打印（无变化整轮静默），收尾块
+// 的最坏输出延迟也随间隔缩短到 10s 内；嫌吵可用 env / yaml 调大。可用环境变量
+// PROXY_CACHE_LOG_PANEL_INTERVAL 覆盖（env > yaml，见 EnvLogPanelInterval）。
+const DefaultLogPanelInterval = 10 * time.Second
 
 // 日志输出模式（log.type / 环境变量 LOG_TYPE）。
 const (
@@ -974,10 +980,12 @@ type LogConfig struct {
 	// 输出一次全局活跃下载视图，含客户端与异步预取两类下载）：nil（未配置）默认开启；
 	// 显式 false 关闭（关闭后不启动汇总 goroutine，不输出任何汇总日志）。
 	ProgressSummaryEnabled *bool `yaml:"progress-summary-enabled"`
-	// ProgressSummaryInterval 活跃下载周期进度汇总的输出间隔：nil（未配置）默认 3m
+	// ProgressSummaryInterval 活跃下载周期进度汇总的输出间隔：nil（未配置）默认 10s
 	//（DefaultProgressSummaryInterval）；显式 <=0 关闭周期汇总（负数归一化为 0，Validate
 	// 不报错，风格同 progress-interval）。与 progress-interval 的分工：前者是单条流的
-	// 10s 节拍，本项是全局活跃下载的 3 分钟汇总视图。
+	// 10s 节拍，本项是全局活跃下载的汇总视图（text 模式周期汇总与面板「汇总」块共用）。
+	// 环境变量 PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 优先于本项（env > yaml，见
+	// EnvProgressSummaryInterval 与 ApplyEnvOverrides）。
 	ProgressSummaryInterval *Duration `yaml:"progress-summary-interval"`
 	// Type 日志输出模式（环境变量 LOG_TYPE 优先于本项）：
 	//   - text（默认）：逐条结构化文本，与旧版逐字节一致；
@@ -986,7 +994,9 @@ type LogConfig struct {
 	//   - json：与 line 相同的数据，改为每块一行 JSON（JSONL），供 jq / 日志平台消费。
 	Type string `yaml:"type"`
 	// PanelInterval 下载面板的输出间隔（仅 type=line|json 生效）：nil（未配置）默认
-	// 30s（DefaultLogPanelInterval）；显式 <=0 关闭面板（负数归一化为 0，Validate 不报错）。
+	// 10s（DefaultLogPanelInterval，1.6.0 起从 30s 收紧）；显式 <=0 关闭面板（负数归一化
+	// 为 0，Validate 不报错）。环境变量 PROXY_CACHE_LOG_PANEL_INTERVAL 优先于本项
+	//（env > yaml，见 EnvLogPanelInterval 与 ApplyEnvOverrides）。
 	PanelInterval *Duration `yaml:"panel-interval"`
 }
 
@@ -1776,9 +1786,11 @@ func (c *Config) Validate() error {
 		v := Duration(0)
 		c.Log.ProgressInterval = &v
 	}
-	// log.progress-summary-interval：nil（未配置）默认 3m（生效值经
+	// log.progress-summary-interval：nil（未配置）默认 10s（生效值经
 	// ProgressSummaryInterval() 读取）；显式负数归一化为 0（关闭周期进度汇总，与
-	// log.progress-interval 同风格，Validate 不报错）
+	// log.progress-interval 同风格，Validate 不报错）。环境变量
+	// PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 已在 ApplyEnvOverrides（Validate 之前）
+	// 写回本字段，因此负数归一化同样作用于 env 值。
 	if c.Log.ProgressSummaryInterval != nil && c.Log.ProgressSummaryInterval.D() < 0 {
 		v := Duration(0)
 		c.Log.ProgressSummaryInterval = &v
@@ -1788,8 +1800,10 @@ func (c *Config) Validate() error {
 	if c.Log.Type == "" {
 		c.Log.Type = LogTypeText
 	}
-	// log.panel-interval：nil（未配置）默认 30s（生效值经 LogPanelInterval() 读取）；
-	// 显式负数归一化为 0（关闭面板，风格同 log.progress-interval，Validate 不报错）
+	// log.panel-interval：nil（未配置）默认 10s（生效值经 LogPanelInterval() 读取）；
+	// 显式负数归一化为 0（关闭面板，风格同 log.progress-interval，Validate 不报错）。
+	// 环境变量 PROXY_CACHE_LOG_PANEL_INTERVAL 已在 ApplyEnvOverrides（Validate 之前）
+	// 写回本字段，因此负数归一化同样作用于 env 值。
 	if c.Log.PanelInterval != nil && c.Log.PanelInterval.D() < 0 {
 		v := Duration(0)
 		c.Log.PanelInterval = &v
@@ -2981,8 +2995,9 @@ func (c *Config) ProgressSummaryEnabled() bool {
 }
 
 // ProgressSummaryInterval 返回活跃下载周期进度汇总的输出间隔生效值：
-// nil（未配置）= 缺省 3m（DefaultProgressSummaryInterval）；显式 <=0 = 0（关闭周期汇总）。
-// 方法内做 nil 防御，供未经过 Validate 的构造场景兜底。
+// nil（未配置）= 缺省 10s（DefaultProgressSummaryInterval）；显式 <=0 = 0（关闭周期汇总）。
+// 1.6.0 起同时是面板模式（LOG_TYPE=line|json）「汇总」块的独立节拍间隔（与面板循环
+// 解耦）。方法内做 nil 防御，供未经过 Validate 的构造场景兜底。
 func (c *Config) ProgressSummaryInterval() time.Duration {
 	if c.Log.ProgressSummaryInterval == nil {
 		return DefaultProgressSummaryInterval
@@ -2990,10 +3005,13 @@ func (c *Config) ProgressSummaryInterval() time.Duration {
 	return c.Log.ProgressSummaryInterval.D()
 }
 
-// 真分片下载的通用环境变量覆盖层（P0-6）的环境变量名。
+// 通用环境变量覆盖层的环境变量名（分片覆盖层 P0-6 + 管理令牌 + 汇总间隔 + 面板间隔）。
 //
 // 优先级：**env > 规则级 > 全局 > 默认**。除 PROXY_CACHE_CHUNK_MAX_INFLIGHT（进程级，
-// 无规则级，直接写回全局配置）外，其余全部在 ResolveOptions 末尾（规则合并之后）应用，
+// 无规则级，直接写回全局配置）、PROXY_CACHE_ADMIN_TOKEN、
+// PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 与 PROXY_CACHE_LOG_PANEL_INTERVAL（同为
+// 进程级/全局级，直接写回对应全局字段）外，
+// 其余全部在 ResolveOptions 末尾（规则合并之后）应用，
 // 因此规则级配置无法盖掉运维的救火动作。非法值在 Load 阶段直接报错（启动快速失败）。
 const (
 	// EnvAdminToken 管理命令令牌（覆盖 admin.token；非空才生效，环境变量优先于配置文件）。
@@ -3014,6 +3032,18 @@ const (
 	EnvChunkConcurrency = "PROXY_CACHE_CHUNK_CONCURRENCY"
 	// EnvChunkSources 分片来源模式（winner / multi）。
 	EnvChunkSources = "PROXY_CACHE_CHUNK_SOURCES"
+	// EnvProgressSummaryInterval 活跃下载周期进度汇总间隔（覆盖
+	// log.progress-summary-interval；1.6.0 起同时控制 text 模式周期汇总与面板模式
+	// 「汇总」块的独立节拍）。格式与 Duration 解析一致：10s / 1m / 1800（纯数字按秒）/
+	// 2d 均可；**env > yaml**（未设置时用 yaml，yaml 也未配置则默认 10s）；显式 0 或
+	// 负数 = 关闭周期汇总；非法字符串启动快速失败（见 ApplyEnvOverrides）。
+	EnvProgressSummaryInterval = "PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL"
+	// EnvLogPanelInterval 下载面板输出间隔（覆盖 log.panel-interval；仅 LOG_TYPE=line|json
+	// 生效）。格式与 Duration 解析一致：10s / 1m / 1800（纯数字按秒）/ 2d 均可；**env >
+	// yaml**（未设置时用 yaml，yaml 也未配置则默认 10s）；显式 0 或负数 = 关闭面板；
+	// 非法字符串启动快速失败（见 ApplyEnvOverrides）。与
+	// PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 各管各的节拍，互不影响。
+	EnvLogPanelInterval = "PROXY_CACHE_LOG_PANEL_INTERVAL"
 )
 
 // chunkEnvOverrides 解析后的环境变量覆盖层（nil 字段 = 未设置该 env，不覆盖）。
@@ -3133,12 +3163,17 @@ func parseChunkEnvOverrides(getenv func(string) string) (chunkEnvOverrides, erro
 	return ov, nil
 }
 
-// ApplyEnvOverrides 应用环境变量覆盖层（LOG_TYPE + 分片相关 8 个 env），
-// 环境变量优先于配置文件。在 Load 末尾调用一次；未设置时零改动。
+// ApplyEnvOverrides 应用环境变量覆盖层（LOG_TYPE + 管理令牌 + 汇总间隔 + 面板间隔 +
+// 分片相关 8 个 env），环境变量优先于配置文件。在 Load 末尾调用一次；未设置时零改动。
 // 非法值返回错误（启动快速失败），绝不静默忽略。
 //
 // 生效层级说明（写清楚避免歧义）：
 //   - LOG_TYPE 直接写回 Log.Type；
+//   - PROXY_CACHE_ADMIN_TOKEN 直接写回 Admin.Token；
+//   - PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 直接写回 Log.ProgressSummaryInterval
+//     （env > yaml；0 或负数 = 关闭周期汇总，负数随后被 Validate 归一化为 0）；
+//   - PROXY_CACHE_LOG_PANEL_INTERVAL 直接写回 Log.PanelInterval（env > yaml；0 或
+//     负数 = 关闭面板，负数随后被 Validate 归一化为 0）；
 //   - PROXY_CACHE_CHUNK_MAX_INFLIGHT 是**进程级**配置、无规则级，直接写回
 //     ChunkedDownloadMaxInflight（随后由 main 调用 proxy.ConfigureChunkQuota 生效）；
 //   - 其余 6 个 env 存进 envOverrides，由 ResolveOptions 末尾在规则合并**之后**应用，
@@ -3150,6 +3185,40 @@ func (c *Config) ApplyEnvOverrides() error {
 	// 管理令牌环境变量覆盖：空值/纯空白按未设置处理（避免容器空环境变量覆盖配置文件令牌）
 	if v := strings.TrimSpace(os.Getenv(EnvAdminToken)); v != "" {
 		c.Admin.Token = v
+	}
+	// 活跃下载周期进度汇总间隔覆盖（1.6.0，优先级 **env > yaml**）：这里直接写回
+	// Log.ProgressSummaryInterval——ApplyEnvOverrides 在 Load 内先于 Validate 执行，
+	// 因此 env 永远盖过 yaml 同名键（未设置时零改动，yaml 配置或默认 10s 生效）；
+	// 随后 Validate 的「负数归一化为 0」同样作用于 env 值。非法值在此报错（启动快速
+	// 失败），绝不静默忽略。
+	if v := strings.TrimSpace(os.Getenv(EnvProgressSummaryInterval)); v != "" {
+		d, perr := ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("环境变量 %s=%q 非法：%v（支持 10s / 1m / 1800（纯数字按秒）/ 2d 等写法；0 或负数 = 关闭周期汇总）",
+				EnvProgressSummaryInterval, v, perr)
+		}
+		if d < 0 {
+			d = 0 // 与 yaml「显式负数归一化为 0（关闭）」同口径
+		}
+		iv := Duration(d)
+		c.Log.ProgressSummaryInterval = &iv
+	}
+	// 下载面板输出间隔覆盖（1.6.0，优先级 **env > yaml**）：与上方汇总间隔同款写法，
+	// 直接写回 Log.PanelInterval——ApplyEnvOverrides 在 Load 内先于 Validate 执行，
+	// 因此 env 永远盖过 yaml 同名键（未设置时零改动，yaml 配置或默认 10s 生效）；
+	// 随后 Validate 的「负数归一化为 0（关闭面板）」同样作用于 env 值。非法值在此报错
+	//（启动快速失败），绝不静默忽略。
+	if v := strings.TrimSpace(os.Getenv(EnvLogPanelInterval)); v != "" {
+		d, perr := ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("环境变量 %s=%q 非法：%v（支持 10s / 1m / 1800（纯数字按秒）/ 2d 等写法；0 或负数 = 关闭面板）",
+				EnvLogPanelInterval, v, perr)
+		}
+		if d < 0 {
+			d = 0 // 与 yaml「显式负数归一化为 0（关闭）」同口径
+		}
+		iv := Duration(d)
+		c.Log.PanelInterval = &iv
 	}
 	ov, err := parseChunkEnvOverrides(os.Getenv)
 	if err != nil {
@@ -3229,8 +3298,9 @@ func (c *Config) LogType() string {
 	}
 }
 
-// LogPanelInterval 返回下载面板输出间隔生效值：nil（未配置）= 缺省 30s
-// （DefaultLogPanelInterval）；显式 <=0 = 0（关闭面板）。方法内做 nil 防御。
+// LogPanelInterval 返回下载面板输出间隔生效值：nil（未配置）= 缺省 10s
+// （DefaultLogPanelInterval，1.6.0 起从 30s 收紧）；显式 <=0 = 0（关闭面板）。方法内做
+// nil 防御。
 func (c *Config) LogPanelInterval() time.Duration {
 	if c.Log.PanelInterval == nil {
 		return DefaultLogPanelInterval

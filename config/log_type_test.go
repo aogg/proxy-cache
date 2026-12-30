@@ -22,7 +22,7 @@ func TestLogTypeEnvOverride(t *testing.T) {
 	}
 }
 
-// TestLogTypeDefaults 未配置 = text（零回归），未配置面板间隔 = 30s。
+// TestLogTypeDefaults 未配置 = text（零回归），未配置面板间隔 = 10s（1.6.0 行为变更：原 30s）。
 func TestLogTypeDefaults(t *testing.T) {
 	cfg := Default()
 	if err := cfg.Validate(); err != nil {
@@ -36,6 +36,10 @@ func TestLogTypeDefaults(t *testing.T) {
 	}
 	if got := cfg.LogPanelInterval(); got != DefaultLogPanelInterval {
 		t.Fatalf("默认面板间隔 = %s, want %s", got, DefaultLogPanelInterval)
+	}
+	// 默认值收紧红线（1.6.0）：面板间隔与汇总间隔都应为 10s，防止有人悄悄改回去
+	if DefaultLogPanelInterval != 10*time.Second {
+		t.Fatalf("DefaultLogPanelInterval 应为 10s（1.6.0 收紧），实际 %s", DefaultLogPanelInterval)
 	}
 }
 

@@ -1,5 +1,6 @@
 // progress_summary.go —— 活跃下载周期进度汇总：把「当前正在下载的流」集中成一个
-// Server 级全局视图，按 log.progress-summary-interval（默认 3m）周期输出一次汇总头 +
+// Server 级全局视图，按 log.progress-summary-interval（默认 10s；env
+// PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL 可覆盖，0 或负数关闭）周期输出一次汇总头 +
 // 每个活跃下载一条进度（source / image / digest / method / bytes / total / percent /
 // speed / elapsed）。
 //
@@ -14,7 +15,7 @@
 //
 // 可见性：一轮汇总 = 一条汇总头（active 活跃数 + started 本轮新登记数）+ 每个活跃下载
 // 一条进度。只要「本轮有下载登记」或「tick 时仍有活跃下载」就输出（哪怕下载在 tick 前
-// 已结束，也留一条 started 统计，避免 3 分钟窗口内短下载完全看不到）；两者都没有（没有
+// 已结束，也留一条 started 统计，避免周期窗口内短下载完全看不到）；两者都没有（没有
 // 被访问）才整轮静默，一条日志都不输出。
 //
 // 注册表语义（progressRegistry）：
@@ -30,6 +31,10 @@
 // 生命周期：定时 goroutine 由 main.go 调 StartProgressSummary(ctx) 启动（参照
 // cache.StartJanitor 的 ctx 模式，ctx 来自 signal.NotifyContext），ctx 取消即退出，
 // 无泄漏；New 里不启动。log.progress-summary-enabled=false 或间隔<=0 时不启动。
+// 1.6.0 起 text 模式走本文件的周期汇总，面板模式（LOG_TYPE=line|json）的「汇总」块
+// 由 log_panel.go 的独立汇总节拍器（logPanelSummaryLoop）按同一配置输出——两种模式
+// 统一口径（同一 yaml 键、同一 env、同一默认值），注册表为两者各自维护独立的计数与
+// 收尾聚合（见 sumStarted / sumDone 等字段）。
 //
 // 日志级别：Info（与单流进度日志同级，运维默认可见）；汇总头一条 + 每活跃下载一条，
 // 键序与既有进度日志习惯一致（source 首位、bytes 为原始字节数、speed/elapsed 为人类
@@ -63,9 +68,23 @@ type progressRegistry struct {
 	// nextID 自增下载 ID：输出按 ID 升序排序，保证同一轮汇总的日志顺序稳定。
 	nextID uint64
 	// started 自上次汇总以来新登记的下载数（含在 tick 前就结束的短下载）：tick 时随
-	// 快照一起取走并清零，是「本轮有访问」的判据——没有它，3 分钟窗口内完成的下载在
-	// tick 时已注销，汇总会整轮静默，用户看不到任何周期输出。
+	// 快照一起取走并清零，是「本轮有访问」的判据——没有它，周期窗口内完成的下载在
+	// tick 时已注销，汇总会整轮静默，用户看不到任何周期输出。1.6.0 面板模式下由
+	// 面板轮（panelSnapshot）消费（指纹门控用），text 模式由 snapshotTick 消费。
 	started uint64
+	// sumStarted 汇总节拍器（面板模式 logPanelSummaryLoop，见 log_panel.go）专用的新
+	// 登记计数：与面板轮的 started 独立取走清零——1.6.0 解耦后两个消费者节奏不同
+	//（面板轮按 panel-interval、汇总节拍按 progress-summary-interval），互不挤占；
+	// text 模式没有汇总节拍器，本计数只增不减（每次登记 +8 字节量级，无实际增长压力）。
+	sumStarted uint64
+	// sumDone / sumFailed / sumCacheWritten 汇总节拍器专用的收尾聚合：注销带结果时
+	// 累计（完成/已完成计入 sumDone 并累计写缓存字节，其余计入 sumFailed），汇总快照
+	// 取走即清零。与 finishedBlocks（面板轮逐块输出后丢弃）互补：面板轮和汇总节拍
+	// 各看各的，互不丢数据。汇总节拍器关闭（enabled=false 或间隔<=0）时无人消费，
+	// 计数只增不减（每次收尾 +16 字节量级，无实际增长压力）。
+	sumDone         int
+	sumFailed       int
+	sumCacheWritten int64
 	// m 活跃下载条目表（登记即入表，注销即删除）。
 	m map[uint64]*progressSummaryEntry
 	// panelEnabled 面板模式（LOG_TYPE=line|json 且面板间隔>0）：开启时注销会把带结果的
@@ -141,6 +160,14 @@ type progressSummaryEntry struct {
 		upstream int64
 		at       time.Time
 	}
+	// summaryPrev 上次汇总节拍快照的字节数与时刻（汇总块速率基线，1.6.0 解耦新增）：
+	// 与面板 panelPrev 独立推进——汇总节拍器按自己的间隔算区间速率，不干扰面板轮的
+	// 速率窗口与指纹门控。同受 panelMu 保护。
+	summaryPrev struct {
+		written  int64
+		upstream int64
+		at       time.Time
+	}
 	// lastPanelFingerprint 上次已输出的面板指纹（变化检测：无变化整轮跳过）。
 	lastPanelFingerprint string
 }
@@ -196,6 +223,7 @@ func (r *progressRegistry) register(source, image, digest, method, target string
 	ent.lastWritten = initial
 	r.m[ent.id] = ent
 	r.started++
+	r.sumStarted++ // 汇总节拍器的独立计数（与面板轮的 started 各取各的，见字段注释）
 	r.mu.Unlock()
 	return ent
 }
@@ -211,7 +239,7 @@ func (r *progressRegistry) snapshot(now time.Time) []progressSummaryRow {
 //   - 无活跃下载且本轮没有任何登记（started==0）→ (nil, 0)，调用方静默跳过整轮；
 //   - 有活跃下载 → 返回全部活跃行 + started（可能为 0，长下载跨多轮）；
 //   - 无活跃下载但 started>0 → (nil, started)，调用方仍输出一条汇总头统计本轮活动，
-//     保证 3 分钟窗口内完成的短下载（含 HIT 回放）不会完全没有周期输出。
+//     保证汇总窗口内完成的短下载（含 HIT 回放）不会完全没有周期输出。
 //
 // 全部字段读取与基线推进都在锁内完成，锁外只做格式化。
 func (r *progressRegistry) snapshotTick(now time.Time) ([]progressSummaryRow, uint64) {
@@ -243,6 +271,38 @@ func (r *progressRegistry) snapshotTick(now time.Time) ([]progressSummaryRow, ui
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].id < rows[j].id })
 	return rows, started
+}
+
+// panelSummarySnapshot 汇总节拍器（面板模式 logPanelSummaryLoop，1.6.0 解耦）一轮的
+// 注册表快照：
+//   - active：活跃下载的轻量块（只填汇总需要的字段，按 id 升序）——不走 buildDownloadBlock，
+//     那会推进面板速率基线与指纹，破坏面板轮的门控语义；
+//   - started：自上次汇总节拍以来的新登记数（sumStarted，取走即清零）；
+//   - done / failed / cacheWritten：自上次汇总节拍以来的收尾聚合（注销带结果时累计，
+//     取走即清零）。
+//
+// 与 panelSnapshot（面板轮用）互不干扰：两个消费者各自的计数与收尾聚合独立取走清零，
+// 谁也不会抢走对方的数据。全部读取在注册表锁内完成，锁外只做格式化。
+func (r *progressRegistry) panelSummarySnapshot(now time.Time) (active []logging.DownloadBlock, started uint64, done, failed int, cacheWritten int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	started = r.sumStarted
+	r.sumStarted = 0
+	done, failed, cacheWritten = r.sumDone, r.sumFailed, r.sumCacheWritten
+	r.sumDone, r.sumFailed, r.sumCacheWritten = 0, 0, 0
+	if len(r.m) == 0 {
+		return nil, started, done, failed, cacheWritten
+	}
+	ids := make([]uint64, 0, len(r.m))
+	for id := range r.m {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	active = make([]logging.DownloadBlock, 0, len(ids))
+	for _, id := range ids {
+		active = append(active, r.m[id].summaryBlock(now))
+	}
+	return active, started, done, failed, cacheWritten
 }
 
 // addBytes 累加已下载字节数（写循环每块调用一次；原子累加，不加注册表锁）。
@@ -302,6 +362,15 @@ func (e *progressSummaryEntry) unregister() {
 			e.reg.finishedBlocks = e.reg.finishedBlocks[1:]
 		}
 		e.reg.finishedBlocks = append(e.reg.finishedBlocks, *fb)
+		// 汇总节拍器的收尾聚合（1.6.0 解耦新增）：面板轮只负责把收尾块逐块输出，
+		// 「本轮完成/失败/写缓存」改由汇总块按自己的节拍统计——口径与
+		// buildPanelSummary 一致（完成/已完成计入完成数并累计写缓存字节，其余计失败）。
+		if finishedResultDone(fb.Result) {
+			e.reg.sumDone++
+			e.reg.sumCacheWritten += fb.ClientBytes
+		} else {
+			e.reg.sumFailed++
+		}
 	}
 	delete(e.reg.m, e.id)
 	e.reg.mu.Unlock()
@@ -337,7 +406,7 @@ func (s *Server) StartProgressSummary(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background() // 防御：与 cache.Manager 的 nil ctx 兜底同风格
 	}
-	// 未经过 Validate 的构造场景兜底：cfg 为 nil 时按默认值（开启 + 3m）处理
+	// 未经过 Validate 的构造场景兜底：cfg 为 nil 时按默认值（开启 + 10s）处理
 	enabled, interval := true, config.DefaultProgressSummaryInterval
 	if s.cfg != nil {
 		enabled, interval = s.cfg.ProgressSummaryEnabled(), s.cfg.ProgressSummaryInterval()
@@ -365,7 +434,7 @@ func (s *Server) progressSummaryLoop(ctx context.Context, interval time.Duration
 // emitProgressSummary 输出一轮活跃下载进度汇总：先一条汇总头（active 活跃数 + started
 // 本轮新登记数 + 各来源活跃数量），再每个活跃下载一条进度。tick 时没有活跃下载、且本轮
 // 也没有任何下载登记（没有被访问）时整轮静默；只有短下载落在窗口内时仍输出汇总头，
-// 让运维在 3 分钟周期里稳定看到「本轮有下载」的统计。
+// 让运维在汇总周期里稳定看到「本轮有下载」的统计。
 // 只读快照、不持注册表锁写日志（见文件头并发说明）。
 func (s *Server) emitProgressSummary(now time.Time, interval time.Duration) {
 	if s.panelActive() {

@@ -4,9 +4,15 @@
 //   - progress_summary.go 维护 Server 级活跃下载注册表（entry：id/source/image/digest/
 //     bytes/total/elapsed），text 模式每 progress-summary-interval 输出一条汇总 + 每下载
 //     一条进度；
-//   - 本文件只服务 LOG_TYPE=line|json：每 log.panel-interval（默认 30s）把**每个活跃
-//     docker 下载**渲染成一个多行块（客户端进度 / 代理侧进度 / 轮询 / 分块远端 / 拼接
-//     游标），末尾追加一个总总结块；json 模式改为每块一行 JSON（JSONL）。
+//   - 本文件只服务 LOG_TYPE=line|json：面板循环每 log.panel-interval（默认 10s，1.6.0
+//     起从 30s 收紧；env PROXY_CACHE_LOG_PANEL_INTERVAL 可覆盖）把
+//     **每个活跃 docker 下载**渲染成一个多行块（客户端进度 / 代理侧进度 / 轮询 / 分块
+//     远端 / 拼接游标），并输出本周期结束的收尾块；json 模式改为每块一行 JSON（JSONL）；
+//   - 汇总块（1.6.0 起与面板循环解耦）：由本文件的独立汇总节拍器（logPanelSummaryLoop）
+//     每 log.progress-summary-interval（默认 10s，env PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL
+//     可覆盖，与 text 模式周期汇总共用同一配置口径）输出一个总总结块。面板循环只负责
+//     进行中块、收尾块与游标行，两个节拍互不等待——面板轮指纹无变化静默时，汇总块照常
+//     按自己的节奏输出（反之亦然）。
 //
 // 关键数据来源：
 //   - 客户端字节 = entry.written（既有热路径原子累加，写客户端与累积缓冲同源）；
@@ -183,6 +189,59 @@ func (e *progressSummaryEntry) panelState() (via, totalSrc, requestID, result st
 	return e.via, e.totalSrc, e.requestID, e.result, e.partial, e.merger, e.mergerBase, e.recorder
 }
 
+// summaryBlock 汇总节拍器用的轻量块（1.6.0 解耦新增）：只填汇总块需要的字段（来源 /
+// 进度 / 速率 / 总长），刻意不走 buildDownloadBlock——那会推进面板速率基线（panelPrev）
+// 与指纹（lastPanelFingerprint），两个节拍共用会把面板轮的速率窗口与门控语义搅乱。
+// 速率用条目自己的汇总基线 summaryPrev（区间 = 两次汇总节拍之间），与面板速率互不影响。
+// total 在注册表锁内读取（调用方 panelSummarySnapshot 持锁），其余字段锁内取、merger
+// 纯读快照锁外调（不推进合并器面板基线，见 slowMerger.pulledBytes）。
+func (e *progressSummaryEntry) summaryBlock(now time.Time) logging.DownloadBlock {
+	written := e.written.Load()
+	// total 直接读字段：调用方 panelSummarySnapshot 已持注册表锁（sync.Mutex 不可重入，
+	// 这里绝不能再走 totalLength / reg.mu.Lock，否则自锁死锁）
+	total := e.total
+	e.panelMu.Lock()
+	merger, mergerBase, result := e.merger, e.mergerBase, e.result
+	e.panelMu.Unlock()
+	upstream := written
+	if merger != nil {
+		upstream = mergerBase + merger.pulledBytes()
+	}
+	e.panelMu.Lock()
+	prev := e.summaryPrev
+	dt := now.Sub(prev.at).Seconds()
+	clientBPS, upstreamBPS := 0.0, 0.0
+	if prev.at.IsZero() {
+		// 首轮没有上一帧基线：用「自下载开始」当窗口，与面板首轮口径一致
+		if el := now.Sub(e.startedAt).Seconds(); el > 0 {
+			clientBPS = float64(written) / el
+			upstreamBPS = float64(upstream) / el
+		}
+	} else if dt > 0 {
+		clientBPS = float64(written-prev.written) / dt
+		upstreamBPS = float64(upstream-prev.upstream) / dt
+		if clientBPS < 0 {
+			clientBPS = 0
+		}
+		if upstreamBPS < 0 {
+			upstreamBPS = 0
+		}
+	}
+	e.summaryPrev = struct {
+		written  int64
+		upstream int64
+		at       time.Time
+	}{written: written, upstream: upstream, at: now}
+	e.panelMu.Unlock()
+	return logging.DownloadBlock{
+		ID: e.id, Mode: e.source, Total: total,
+		ClientBytes: written, UpstreamBytes: upstream,
+		SpeedBPS: clientBPS, UpstreamSpeedBPS: upstreamBPS,
+		// Result 原样带上（通常为空）：已 finish 未注销的瞬间与旧口径一致（不进明细行）
+		Result: result,
+	}
+}
+
 // //////////////////  条目面板方法  end  ////////////////////////////////////////////////////
 
 // //////////////////  合并器快照（分块段数据源）  start  ////////////////////////////////////////
@@ -264,13 +323,32 @@ func (m *slowMerger) allSourcesDeadLocked() bool {
 	return true
 }
 
+// pulledBytes 纯读快照：合并器内各源已读取的字节数之和（Σ(readPos-start)，截负为 0）。
+// 与 panelSnapshot 不同，本方法**不推进任何速率基线**——汇总块独立节拍器（summaryBlock）
+// 用它统计代理侧进度，绝不干扰面板轮 buildDownloadBlock 的分块速率窗口（1.6.0 解耦）。
+func (m *slowMerger) pulledBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var pulled int64
+	for _, src := range m.sources {
+		got := src.readPos - src.start
+		if got > 0 {
+			pulled += got
+		}
+	}
+	return pulled
+}
+
 // //////////////////  合并器快照  end  ////////////////////////////////////////////////////////
 
 // //////////////////  面板循环与渲染  start  //////////////////////////////////////////////////
 
 // StartLogPanel 启动下载面板协程（main.go 在启动期调用）：
 // 仅 LOG_TYPE=line|json 且 log.panel-interval>0 时启动，随 ctx 取消退出（无泄漏）。
-// 幂等：重复调用只启动一个协程。
+// 幂等：重复调用只启动一次（面板循环 + 汇总块独立节拍器都挂同一个 sync.Once）。
 func (s *Server) StartLogPanel(ctx context.Context) {
 	if s.cfg == nil || !s.cfg.LogPanelEnabled() {
 		return
@@ -281,7 +359,17 @@ func (s *Server) StartLogPanel(ctx context.Context) {
 	s.panelOnce.Do(func() {
 		reg := s.progressOrInit()
 		reg.panelEnabled.Store(true)
-		go s.logPanelLoop(ctx, s.cfg.LogPanelInterval(), s.cfg.LogType() == config.LogTypeJSON)
+		jsonMode := s.cfg.LogType() == config.LogTypeJSON
+		go s.logPanelLoop(ctx, s.cfg.LogPanelInterval(), jsonMode)
+		// 汇总块独立节拍器（1.6.0 解耦）：与 text 模式周期汇总共用同一配置——间隔
+		// log.progress-summary-interval（默认 10s，env PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL
+		// 覆盖 yaml），enabled=false 或间隔 <=0 时不启动（面板只剩进行中块/收尾块/游标行，
+		// 不再有汇总块）。随同一 ctx 取消退出。
+		if s.cfg.ProgressSummaryEnabled() {
+			if interval := s.cfg.ProgressSummaryInterval(); interval > 0 {
+				go s.logPanelSummaryLoop(ctx, interval, jsonMode)
+			}
+		}
 	})
 }
 
@@ -315,7 +403,25 @@ func (s *Server) logPanelLoop(ctx context.Context, interval time.Duration, jsonM
 	}
 }
 
-// emitLogPanel 输出一轮面板：每个活跃下载一块 + 一个汇总块；本轮无变化则整轮静默。
+// logPanelSummaryLoop 汇总块独立节拍循环（1.6.0，与面板循环解耦）：每 interval 输出
+// 一个汇总块（line 文本 / json 单行）；随 ctx 取消退出（与 logPanelLoop 同生命周期）。
+func (s *Server) logPanelSummaryLoop(ctx context.Context, interval time.Duration, jsonMode bool) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.emitLogPanelSummary(now, jsonMode)
+		}
+	}
+}
+
+// emitLogPanel 输出一轮面板：每个活跃下载一块 + 本周期结束的收尾块（含游标行）。
+// 1.6.0 起汇总块不再附带在本循环里——它由独立的汇总节拍器 emitLogPanelSummary 按
+// log.progress-summary-interval（默认 10s）输出，两个节拍互不等待；本轮指纹无变化
+// 则整轮静默（节奏与门控语义与 1.5.0 一致）。
 func (s *Server) emitLogPanel(now time.Time, jsonMode bool) {
 	reg := s.progressOrInit()
 	entries, started, finishedBlocks := reg.panelSnapshot(now)
@@ -336,7 +442,6 @@ func (s *Server) emitLogPanel(now time.Time, jsonMode bool) {
 	if !changed {
 		return
 	}
-	summary := buildPanelSummary(now, started, blocks, finishedBlocks)
 	out := s.panelWriter()
 	for _, b := range blocks {
 		if jsonMode {
@@ -347,6 +452,18 @@ func (s *Server) emitLogPanel(now time.Time, jsonMode bool) {
 		}
 		fmt.Fprintln(out, logging.RenderDownload(b))
 	}
+}
+
+// emitLogPanelSummary 输出一个汇总块（汇总块独立节拍器，1.6.0 解耦）：活跃分布 / 吞吐 /
+// 明细 / 本轮新登记与收尾统计。空闲不空转：没有活跃下载、且自上轮以来也没有新登记或
+// 收尾（完成/失败）时整轮静默，一行都不输出。
+func (s *Server) emitLogPanelSummary(now time.Time, jsonMode bool) {
+	active, started, done, failed, cacheWritten := s.progressOrInit().panelSummarySnapshot(now)
+	if len(active) == 0 && started == 0 && done == 0 && failed == 0 {
+		return
+	}
+	summary := buildPanelSummary(now, active, started, done, failed, cacheWritten)
+	out := s.panelWriter()
 	if jsonMode {
 		if line := logging.JSONSummary(summary); line != "" {
 			fmt.Fprintln(out, line)
@@ -492,11 +609,20 @@ func (e *progressSummaryEntry) totalLength() int64 {
 	return e.total
 }
 
+// finishedResultDone 收尾结果是否计入「完成」（收尾统计与汇总块共用的单一口径）：
+// 「完成」「已完成」算完成，其余（失败 / 客户端断开 / 上游错误等）算失败。
+func finishedResultDone(result string) bool {
+	return result == "完成" || result == "已完成"
+}
+
 // buildPanelSummary 组装汇总块：活跃数按来源分布、吞吐、本轮新登记/完成/失败、缓存写入。
-func buildPanelSummary(now time.Time, started uint64, blocks []logging.DownloadBlock, finished []logging.DownloadBlock) logging.SummaryBlock {
+// 1.6.0 解耦后由汇总节拍器调用：active 为活跃下载的轻量块（summaryBlock，只填汇总需要
+// 的字段）；started 为自上轮以来新登记数；done / failed / cacheWritten 为自上轮以来的
+// 收尾聚合（注册表在注销时累计，见 progressRegistry 的 sum* 字段）。
+func buildPanelSummary(now time.Time, active []logging.DownloadBlock, started uint64, done, failed int, cacheWritten int64) logging.SummaryBlock {
 	sum := logging.SummaryBlock{Time: now, New: int(started)}
 	var clientBPS, prefetchBPS float64
-	for _, b := range blocks {
+	for _, b := range active {
 		switch b.Mode {
 		case dockerLogSourceClient:
 			sum.Client++
@@ -515,14 +641,7 @@ func buildPanelSummary(now time.Time, started uint64, blocks []logging.DownloadB
 			sum.Details = append(sum.Details, fmt.Sprintf("dl#%d %s %d%%", b.ID, b.Mode, percentOfInt(b.UpstreamBytes, b.Total)))
 		}
 	}
-	for _, b := range finished {
-		if b.Result == "完成" || b.Result == "已完成" {
-			sum.Done++
-			sum.CacheWritten += b.ClientBytes
-			continue
-		}
-		sum.Failed++
-	}
+	sum.Done, sum.Failed, sum.CacheWritten = done, failed, cacheWritten
 	sum.ClientBPS, sum.PrefetchBPS = clientBPS, prefetchBPS
 	sum.TotalBPS = clientBPS + prefetchBPS
 	sum.Active = sum.Client + sum.Ridealong + sum.Resume + sum.Prefetch
