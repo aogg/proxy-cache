@@ -26,7 +26,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -85,31 +84,14 @@ func countTmpPattern(t *testing.T, dir, prefix string) int {
 	return n
 }
 
-// waitFlightDoLimitGoroutines 轮询等待至少 want 个 goroutine 位于 flightGroup.DoLimit
-// （执行方 + 等待方），用 runtime.Stack 精确同步「等待方已加入单飞」。
-func waitFlightDoLimitGoroutines(t *testing.T, want int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		buf := make([]byte, 1<<20)
-		n := runtime.Stack(buf, true)
-		stack := string(buf[:n])
-		if c := strings.Count(stack, "flightGroup).DoLimit"); c >= want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("等待 %d 个 goroutine 进入 flightGroup.DoLimit 超时；当前栈:\n%s", want, stack)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
-// TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches 验证客户端主路径大 body
+// TestClientMainPathSpoolStaleReleasesTempAndRidealongCompletes 验证客户端主路径大 body
 // 流式落盘（.tmp-spool-*）遇删除代际失效：
 //   - finalize 返回 stale 后立即删除 .tmp-spool-* 临时文件（即使 clean-interval=0）；
-//   - 单飞等待方拿到被释放（空 body）条目后自行回源，不尝试读已释放临时文件；
+//   - 同 blob 第二请求在在途层共享上线后直接搭上 leader 那一路（subscribe 前缀+实时
+//     增量拼出完整内容，绝不读已释放的 .tmp-spool-*，也不再开第二路自回源——等待方
+//     stale 空 entry 自回源路径由 streaming_semantics_test.go 的非 blob 场景继续回归）；
 //   - 两个客户端都收到完整内容，且不产生正式缓存。
-func TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches(t *testing.T) {
+func TestClientMainPathSpoolStaleReleasesTempAndRidealongCompletes(t *testing.T) {
 	fx := newResumeFixture(t, nil)
 	// 后台清理关闭：排除 Clean 定时器清理 .tmp 干扰「立即删除」断言。
 	fx.s.cfg.Cache.CleanInterval = config.Duration(0)
@@ -141,14 +123,18 @@ func TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches(t *testing.T) {
 	// 等待大 body 落盘临时文件出现（此时上游被 armHold 阻塞，主请求未收尾）。
 	spoolPath := waitForTmpPattern(t, cacheDir, ".tmp-spool-", 5*time.Second)
 
-	// 启动同 key 单飞等待方，并等待其进入 flight.DoLimit（执行方也仍在其中）。
+	// 启动同 blob 第二请求：leader 的在途层条目在候选扫描前已登记（blob MISS 主路径
+	// shareHub 置位），本请求经搭车检查直搭 leader 那一路（订阅前缀 + 实时增量拼完整
+	// 内容），不再进单飞等待。
 	waiterDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		w := httptest.NewRecorder()
 		fx.s.ServeHTTP(w, prefetchBlobTestRequest(name, digest))
 		waiterDone <- w
 	}()
-	waitFlightDoLimitGoroutines(t, 2, 5*time.Second)
+	// 等待搭车订阅成立（waiter 已挂上 leader 在途流，此后等前缀/增量）。
+	rideEnt := hubWaitEntry(t, fx.s, key, 5*time.Second)
+	hubWaitSubCount(t, rideEnt, 1, 5*time.Second)
 
 	// 下载期间删除该 key（推进代际，使两个请求的写令牌都失效）。
 	delOutcome := actualDisk.DeleteKey(key)
@@ -166,7 +152,7 @@ func TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches(t *testing.T) {
 	select {
 	case waiterRec = <-waiterDone:
 	case <-time.After(10 * time.Second):
-		t.Fatal("单飞等待方 10s 内未结束")
+		t.Fatal("搭车请求 10s 内未结束")
 	}
 
 	if leaderRec.Code != http.StatusOK {
@@ -179,12 +165,12 @@ func TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches(t *testing.T) {
 		t.Errorf("waiter Code = %d, want 200", waiterRec.Code)
 	}
 	if !bytes.Equal(waiterRec.Body.Bytes(), content) {
-		t.Errorf("waiter body 长度 = %d, want %d（等待方应自行回源收到完整内容）",
+		t.Errorf("waiter body 长度 = %d, want %d（搭车方应拼出完整内容，绝不读已释放临时文件）",
 			waiterRec.Body.Len(), len(content))
 	}
-	// 上游应为 2 路（执行方 + 等待方自行回源），而非 1 路空响应/更多重下。
-	if n := fx.reg.rec.calls(digest); n != 2 {
-		t.Errorf("上游业务回源次数 = %d, want 2（leader 1 + waiter 自行回源 1）", n)
+	// 上游应仅 1 路（leader；waiter 搭车共享同一在途流，不再自行回源开第二路）。
+	if n := fx.reg.rec.calls(digest); n != 1 {
+		t.Errorf("上游业务回源次数 = %d, want 1（leader 1 路，waiter 搭车共享）", n)
 	}
 	// 不产生正式缓存。
 	if _, serr := os.Stat(actualDisk.FilePath(key)); !errors.Is(serr, fs.ErrNotExist) {
@@ -201,8 +187,8 @@ func TestClientMainPathSpoolStaleReleasesTempAndWaiterRefetches(t *testing.T) {
 	if !strings.Contains(logs, "缓存写入因删除失效") {
 		t.Errorf("应留痕「缓存写入因删除失效」日志，实际:\n%s", logs)
 	}
-	if got := strings.Count(logs, "缓存写入因删除失效，已放弃落盘"); got < 2 {
-		t.Errorf("leader 与 waiter 两条 stale 收尾应各留痕一次（got %d），实际:\n%s", got, logs)
+	if got := strings.Count(logs, "缓存写入因删除失效，已放弃落盘"); got != 1 {
+		t.Errorf("仅 leader 一条 stale 收尾留痕（waiter 搭车共享同一在途流，无第二路 stale 收尾；got %d），实际:\n%s", got, logs)
 	}
 	if strings.Contains(logs, "level=ERROR") {
 		t.Errorf("stale 收尾不应记录 Error 日志，实际:\n%s", logs)

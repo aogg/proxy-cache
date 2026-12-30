@@ -28,7 +28,7 @@ import (
 )
 
 // Version 服务版本号（当前值以 AGENTS.md 维护说明为准，不在此写死旧版本；可在构建时通过 -ldflags "-X proxy-cache/proxy.Version=<版本>" 注入覆盖）。
-var Version = "1.5.0"
+var Version = "1.7.0"
 
 // hopByHopHeaders 逐跳头，不应在上游与客户端之间透传。
 var hopByHopHeaders = []string{
@@ -828,11 +828,13 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// //////////////////  查缓存：命中直接回放  end  ////////////////////////////////////////////////
 
 	// //////////////////  在途预取层搭车检查  start  //////////////////////////////////////////////
-	// 该 blob 正被预取流式下载时直接搭车（拼接已落盘前缀 + 实时增量回放，X-Cache: PREFETCH），
-	// 不进下方 flight 等待——flightWaitLimit（10s）撑不住大 layer 的完整下载窗口，超限即
-	// 自行回源 = 第二路完整下载且从 0 开始（见 prefetch_hub.go）；已 commit 后的订阅超时/
-	// 失败在内部终止本次响应（docker 对该层以 Range 断点续传重试，206 透传不写缓存兜底
-	// 「不从 0 重新下载」）。未命中 hub（无预取 / 条目不存在）则行为与旧版完全一致。
+	// 该 blob 正被任一在途下载（预取 / 半截续传 / 普通客户端流式回源执行方——三类执行方
+	// 登记同一注册表，条目带 origin 来源标注）流式下载时直接搭车（拼接已落盘前缀 +
+	// 实时增量回放，X-Cache: PREFETCH），不进下方 flight 等待——flightWaitLimit（10s）
+	// 撑不住大 layer 的完整下载窗口，超限后虽有「登记撞条目转搭车」兜底（见下方单飞段
+	// 与 prefetch_hub.go），首查直搭仍是零等待的最快路径；已 commit 后的订阅超时/失败
+	// 在内部终止本次响应（docker 对该层以 Range 断点续传重试，206 透传不写缓存兜底
+	// 「不从 0 重新下载」）。未命中 hub（无在途条目）则行为与旧版完全一致。
 	// 进入本检查的请求必然是缓存可读（非 BYPASS）的无 Range 完整 GET——HEAD / 206 续传 /
 	// no-cache 已被上方分支分流，天然不搭车。
 	if streaming && s.tryServeFromPrefetchHub(w, r, key, target, eff, disk, start) {
@@ -857,9 +859,15 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	// 单飞 key 仍为缓存 key 输入串的 sha256：同一入站域名下同一目标必然命中同一规则/目录，
 	// 必然落同一缓存实例（路径目标的 key 输入含入站 Host，跨入站域名天然不共享单飞）。
 	// 流式回源（路径目标）的等待方有常量上限（flightWaitLimit=10s）：大 blob 回源可持续
-	// 几十秒到几分钟，等待方超限后自行走候选回源（cache.Set 临时文件+rename 原子替换
-	// 保证并发写缓存不互相污染），避免被首个执行方吊死到超过 docker 响应头超时；
-	// 完整 URL 目标（web）保持无限期等待（行为不变）。
+	// 几十秒到几分钟，避免被首个执行方吊死到超过 docker 响应头超时；完整 URL 目标（web）
+	// 保持无限期等待（行为不变）。
+	// 已知取舍的现状更新（在途层共享上线后，见 prefetch_hub.go 与 stream.go「在途层共享」）：
+	// blob 主路径的执行方（无论客户端/预取/续传）在候选扫描前就登记 hub，等待方超限自救
+	// 的候选回源会在在途层登记时撞上执行方条目而**转搭车**——上游始终只有一路下载，
+	// 「超限即 N 路从 0 重复下载」的旧代价不复存在；flight 等待窗口本体保留（等待方拿
+	// 执行方完整条目回放仍是最快路径），10s 上限只在极小竞态窗口触达。非 blob 目标
+	//（manifest / web 完整 URL）不参与在途层共享，超限后自行回源的旧语义保持不变
+	//（cache.Set 临时文件+rename 原子替换保证并发写缓存不互相污染）。
 	waitLimit := time.Duration(0)
 	if streaming {
 		waitLimit = flightWaitLimit
@@ -869,8 +877,12 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 			// 流式执行方：响应已在本次调用内 commit 并边读边写给客户端，
 			// EOF 后 finalize 写缓存，完整 Entry 返回给等待方；
 			// commit 后失败用 errStreamingCommitted 标记（响应头已固化，不得再 502）；
-			// partial sink：blob 流式下载中断/失败时保留半截前缀（partial_resume.go）
-			ent, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+			// partial sink：blob 流式下载中断/失败时保留半截前缀（partial_resume.go），
+			// shareHub 置位：blob 目标时本路登记在途层共享（客户端执行方，同 blob 的并发
+			// 请求全部搭这一路；登记撞上已有在途条目时本调用直接转搭车，返回 (nil,true,nil)
+			// handled 信号——flight 广播 nil entry，等待方按下方「无可回放 body」自救，
+			// 自救调用同样会转搭车，见各自救分支）
+			ent, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk, shareHub: true})
 			if ferr != nil && committed {
 				// 用 %w 串联两级标记：errStreamingCommitted（响应已固化，绝不能 502）
 				// 与 ferr 自带的 errStreamingTruncated（未声明长度时需中止连接，见
@@ -889,10 +901,12 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 	switch {
 	case errors.Is(err, errFlightWaitTimeout):
 		// 等待同 key 单飞回源超限：自行走候选回源（不注册单飞，流式透传 + EOF 写缓存；
-		// partial sink：blob 半截保留同执行方路径）
+		// partial sink：blob 半截保留同执行方路径；shareHub 置位——自救调用在在途层登记
+		// 时撞上执行方那一路的条目即转搭车，上游仍只有一路下载，不再退化为第二路完整
+		// 下载；搭不上（条目已终态移除）按既有路径干净回源）
 		s.log.Warn("等待同 key 单飞回源超限，自行走候选回源",
 			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key, "wait", waitLimit.String(), "target", truncate(target, 300))...)
-		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk, shareHub: true})
 		streamingError(ferr, committed)
 	case errors.Is(err, errStreamingCommitted):
 		if executed {
@@ -909,7 +923,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		s.log.Warn("单飞执行方 commit 后失败，等待方自行走候选回源（本调用未写出任何字节）",
 			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
 				"target", truncate(target, 300), "err", err)...)
-		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk, shareHub: true})
 		streamingError(ferr, committed)
 	case err != nil:
 		// 流式执行方/等待方共享到候选全败错误：最后失败为上游明确 4xx 时透传，但**只对
@@ -930,7 +944,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, target string
 		// 释放 / 写缓存失败 / 内容为空）：绝不回放毒字节或空 body，自行流式回源
 		s.log.Warn("单飞等待方拿到的条目无可回放 body（执行方内容未入库），自行流式回源",
 			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key, "target", truncate(target, 300))...)
-		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk})
+		_, committed, ferr := s.fetchViaCandidatesStreaming(w, r, target, eff, "MISS", finalize, start, partialSink{key: key, disk: disk, shareHub: true})
 		streamingError(ferr, committed)
 	default:
 		s.serveEntry(w, r, e, "MISS", eff, start)

@@ -60,6 +60,9 @@ func hubBlobContent(seed byte, size int) []byte {
 //     预取失败广播场景——先失败移除、客户端再降级原回源的确定性时序）；
 //   - hold2[digest]：首路写出首块后阻塞，放行后立即断连（快照已就绪、订阅者已 commit
 //     的失败广播场景——终止本次搭车响应的确定性时序）。
+//   - holdCont[digest]：首路写出首块后阻塞，放行后继续按 chunk 正常发完剩余内容
+//     （区别于 hold2 的放行断连）——供「执行方长时间在途、等待方超限自救转搭车」与
+//     「预取撞上客户端执行方在途」等共享时序的确定性观察。
 //   - 每次进入 blob 处理即经 rec 计数（与 fakeManifestRegistry 同一记录器，断言口径一致）。
 type hubUpstream struct {
 	*fakeManifestRegistry
@@ -69,6 +72,7 @@ type hubUpstream struct {
 	delay     time.Duration            // 块间隔（首块不延迟：探测即取走）
 	hold1     map[string]chan struct{} // digest -> 首路「响应头前阻塞」闸门
 	hold2     map[string]chan struct{} // digest -> 首路「首块后阻塞」闸门
+	holdCont  map[string]chan struct{} // digest -> 首路「首块后阻塞、放行后续传发完」闸门
 }
 
 // newHubUpstream 构建慢速分块假上游。
@@ -78,6 +82,7 @@ func newHubUpstream() *hubUpstream {
 		content:              make(map[string][]byte),
 		hold1:                make(map[string]chan struct{}),
 		hold2:                make(map[string]chan struct{}),
+		holdCont:             make(map[string]chan struct{}),
 	}
 }
 
@@ -113,6 +118,15 @@ func (u *hubUpstream) armHold2(digest string) chan struct{} {
 	return c
 }
 
+// armHoldCont 布防首路「首块后阻塞、放行后继续发完」闸门并返回通道（测试 close 放行）。
+func (u *hubUpstream) armHoldCont(digest string) chan struct{} {
+	c := make(chan struct{})
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.holdCont[digest] = c
+	return c
+}
+
 // ServeHTTP 按 manifest / blob 分流。
 func (u *hubUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.URL.Path, "/blobs/") {
@@ -142,6 +156,7 @@ func (u *hubUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	body := u.content[digest]
 	hold1, hold2 := u.hold1[digest], u.hold2[digest]
+	holdCont := u.holdCont[digest]
 	chunk, delay := u.chunkSize, u.delay
 	u.mu.Unlock()
 	if len(body) == 0 {
@@ -170,7 +185,14 @@ func (u *hubUpstream) serveBlob(w http.ResponseWriter, r *http.Request) {
 		<-hold2
 		panic(http.ErrAbortHandler) // 放行后断连：已 commit 订阅者收到 failed 广播
 	}
-	for off := 0; off < len(body); off += chunk {
+	startOff := 0
+	if nth == 1 && holdCont != nil {
+		_, _ = w.Write(body[:chunk]) // 首块先行（快照就绪、执行方仍在途可搭车）
+		hubFlush(w)
+		<-holdCont // 放行后从第二块继续（首块已发，绝不重复——重复字节会污染全部共享断言）
+		startOff = chunk
+	}
+	for off := startOff; off < len(body); off += chunk {
 		end := off + chunk
 		if end > len(body) {
 			end = len(body)

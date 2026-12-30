@@ -217,7 +217,10 @@ func TestCacheHitLargeBlobDoesNotBufferBody(t *testing.T) {
 }
 
 // assertNoCacheTempFiles 断言缓存目录里没有 .tmp- 残留（流式写缓存与落盘累积缓冲
-// 用完必须清理：Commit/Abort 或缓存写入成功后删除临时来源）。
+// 用完必须清理：Commit/Abort 或缓存写入成功后删除临时来源）。例外：.tmp-prefetch-
+// 前缀是在途层共享（prefetch_hub）执行方的滞留临时文件——完成收尾按 hub linger 语义
+// 滞留 1 分钟（已订阅搭车方可能仍在读磁盘前缀），到期由定时器删除并清理，不属
+// 「用完未清理」残留。
 func assertNoCacheTempFiles(t *testing.T, dir string) {
 	t.Helper()
 	des, err := os.ReadDir(dir)
@@ -225,7 +228,7 @@ func assertNoCacheTempFiles(t *testing.T, dir string) {
 		t.Fatalf("读取缓存目录失败: %v", err)
 	}
 	for _, de := range des {
-		if strings.HasPrefix(de.Name(), ".tmp-") {
+		if strings.HasPrefix(de.Name(), ".tmp-") && !strings.HasPrefix(de.Name(), prefetchTmpPattern[:len(prefetchTmpPattern)-1]) {
 			t.Errorf("缓存目录不应残留临时文件: %s", de.Name())
 		}
 	}

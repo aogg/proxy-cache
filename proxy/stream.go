@@ -5,6 +5,15 @@
 // 返回给单飞等待方。blob 的流式下载中断/失败时把已下载前缀保留为半截文件供下次
 // 无感续传（partial_resume.go，仅注入 partial 上下文的缓存可读主路径启用）。
 //
+// 在途层共享（本客户端成为执行方时的广播职责）：blob 缓存可读主路径（shareHub 置位的
+// partial sink，见 handleGet 的 MISS 流式调用点）在进入候选扫描之前就把本路下载登记进
+// prefetch_hub（registerClient 原子登记；登记时发现同 key 已有在途条目则本调用立即转
+// 搭车 tryServeFromPrefetchHub、不再自建下载），此后逐块「写共享临时文件 → 广播增量给
+// 搭车订阅者 → 写累积缓冲与客户端」——同一 blob 的并发客户端请求（flight 等待方超限
+// 自救等）全部搭上这一路，上游始终只有一路下载（与预取/续传执行方同一套 hub 机制，
+// 见 prefetch_hub.go）。共享链路失败只影响搭车订阅者（failed 广播降级），本路客户端
+// 响应与缓存写入完全不受影响。
+//
 // 客户端断开即停（断开终止）：commit 后写响应体失败（docker 已断开）立即终止上游读取
 // 与 slowMerger 多源合并流（逐路关闭全部上游源），blob 缓存可读主路径经 captureStreamPartial
 // 保留半截（进度不回退，下次无 Range 完整 GET 从断点无感续传），并返回 errClientDisconnected
@@ -45,6 +54,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -146,12 +156,110 @@ func streamSpoolDir(sink *partialSink, eff config.Options) string {
 // 与既有测试的 7 参调用不受影响）：仅「缓存可读的客户端主路径」注入——注入后，blob
 // （/v2/<name>/blobs/<digest>）流式下载中断/失败时把已下载前缀保留为半截文件（进度不
 // 回退，见 captureStreamPartial）；BYPASS（Range / no-cache / 关缓存）不注入，维持既有
-// 「失败即丢弃」行为完全不变。
+// 「失败即丢弃」行为完全不变。sink.shareHub 置位（仅 handleGet 的 MISS 流式调用点）
+// 且为 blob 目标时，本调用还承担「在途层共享执行方」职责：候选扫描前登记 prefetch_hub
+//（已有在途条目则本调用转搭车并返回 handled 信号 (nil, true, nil)——committed=true 且
+// entry/err 均 nil 表示响应已由搭车路径完整处理，调用方直接返回）、下载期间写共享临时
+// 文件并逐块广播增量（见 prefetch_hub.go 与文件头「在途层共享」）；shareHub 未置位
+// （BYPASS / 续传内部降级等）行为与旧版完全一致。
 func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Request, target string, eff config.Options, cacheStatus string, finalize func(*cache.Entry), start time.Time, partial ...partialSink) (entry *cache.Entry, committed bool, err error) {
 	// docker 日志统一标签：客户端主路径全部日志统一 source=client，/v2/ 目标按需解析
 	// image/digest/ref（纯字符串 split；非 docker 请求 attrs 原样透传既有键，日志零变化）
 	labels := parseDockerLogInfo(target)
 	sink := partialSinkOf(partial)
+
+	// //////////////////  在途层共享登记（客户端执行方）  start  ///////////////////////////////
+	// 仅 blob 缓存可读主路径参与（shareHub 置位 + 有 finalize 写缓存回调 + sink 磁盘可用
+	// + blob 目标）：BYPASS / web 完整 URL / 续传内部降级等调用 sink.shareHub 缺省 false，
+	// 行为与旧版完全一致。
+	// 登记必须在候选扫描之前：搭车窗口要覆盖扫描/竞速期（最长 blobCandidateScanBudget），
+	// 否则扫描期间到达的并发请求查 hub 不可见，会退化成 flight 等待 10s 后各自回源。
+	// 登记时撞上同 key 已有在途条目（另一客户端/预取/续传那一路）→ 本调用立即转搭车
+	//（tryServeFromPrefetchHub 内部订阅、拼接前缀与实时增量、处理各类终止），返回
+	// handled 信号 (nil, true, nil)：committed=true 让调用方跳过 502 / 回放等出口
+	//（streamingError(nil, true) 与执行方出口对 nil entry 均 no-op），err=nil 不触发
+	// 任何错误分支——调用方无需感知「本调用其实是搭车方」。
+	hubOn := false
+	var hubEnt *prefetchStreamEntry
+	if len(partial) > 0 && partial[0].shareHub && finalize != nil &&
+		sink != nil && sink.disk != nil && labels.digest != "" {
+		ent, handled := s.registerClientStreamingHub(w, r, sink.key, target, labels.digest, eff, sink.disk, start)
+		if handled {
+			// 已由搭车路径完整处理：committed=true 让调用方跳过 502 / 回放等出口
+			//（streamingError(nil, true) 与执行方出口对 nil entry 均 no-op），err=nil
+			// 不触发任何错误分支——调用方无需感知「本调用其实是搭车方」
+			return nil, true, nil
+		}
+		hubEnt = ent // nil = 登记重试耗尽放弃共享：走无共享的既有路径（行为与旧版一致）
+	}
+	if hubEnt != nil {
+		// 共享临时文件（与预取同款 .tmp- 前缀，落在缓存目录、残留由 cache.Clean 兜底）：
+		// 客户端执行方的 accum 是「先内存后落盘」的累积缓冲，搭车订阅者读不了内存段，
+		// 必须另落一份磁盘前缀供订阅者回放（EOF 后既有 finalize 照常从 accum 构造条目
+		// 写缓存，本文件只服务搭车回放，创建失败仅放弃共享、不影响本路响应）
+		tmp, terr := os.CreateTemp(sink.disk.Dir(), prefetchTmpPattern)
+		if terr != nil {
+			werr := fmt.Errorf("创建在途共享临时文件失败: %w", terr)
+			s.log.Warn("在途层共享临时文件创建失败，放弃共享（本路响应与缓存写入不受影响）",
+				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", sink.key, "err", werr)...)
+			hubEnt.finishFailed(werr) // 广播 failed（此时应尚无订阅者），条目移除
+			hubEnt = nil
+		} else {
+			hubOn = true
+			hubEnt.attachFile(tmp, tmp.Name())
+		}
+	}
+	// hubEmit 在途层广播一块（写共享临时文件 + 广播增量给搭车订阅者）：先于 accum/客户端
+	// 写调用，维持 hub 的「先落盘后推进 written」契约（订阅者读前缀时数据一定已完整落盘，
+	// 见 prefetch_hub.go 的 writeBroadcast）。写临时文件失败只终止共享链路（搭车订阅者
+	// 收到 failed 广播降级），本路响应继续——客户端执行方的响应正确性由 accum/客户端写
+	// 路径保证，与预取执行方「写失败 = 整路失败」的语义刻意不同（客户端连接在途，不能
+	// 因共享链路的次生故障放弃既定响应）。
+	hubEmit := func(p []byte) {
+		if !hubOn {
+			return
+		}
+		if err := hubEnt.writeBroadcast(p); err != nil {
+			hubOn = false
+			hubEnt.finishFailed(err) // 幂等：已终态时无操作
+			s.log.Warn("在途层共享写临时文件失败，已广播搭车订阅者降级（本路响应继续，不受影响）",
+				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", sink.key, "err", err)...)
+		}
+	}
+	// hubFail 共享链路的失败收场（各失败出口显式调用，cause 精确留痕）；hubFinishDone
+	// EOF 成功收场（finalize 写缓存完成后调用，条目 done 后搭车订阅者收完缓冲内增量
+	// 即为完整 body，与预取收尾同一语义）。两者幂等（hubOn 单次翻闸）。
+	hubFail := func(cause error) {
+		if hubOn {
+			hubOn = false
+			hubEnt.finishFailed(cause)
+		}
+	}
+	hubFinishDone := func() {
+		if hubOn {
+			hubOn = false
+			hubEnt.finishDone()
+		}
+	}
+	// panic 防护与兜底收尾（一个 defer 双职责，仅共享链路存活时注册）：panic 时置
+	// failed 后 re-panic（与 prefetchBlobStreaming 同款理由——running 条目滞留 hub 会
+	// 泄漏，后续请求会搭上一条永不推进的死流）；正常 return 时若未走显式收尾
+	//（hubFinishDone / hubFail）也按失败收场——running 条目绝不滞留 hub。
+	if hubOn {
+		defer func() {
+			if rec := recover(); rec != nil {
+				hubOn = false
+				hubEnt.finishFailed(fmt.Errorf("客户端流式回源 panic: %v", rec))
+				panic(rec)
+			}
+			if hubOn {
+				hubOn = false
+				hubEnt.finishFailed(errors.New("客户端流式回源未走显式收尾即退出"))
+			}
+		}()
+	}
+	// //////////////////  在途层共享登记（客户端执行方）  end  /////////////////////////////////
+
 	candidates := ExpandCandidates(eff.URLRedirect, NewRequestVars(r, target), eff)
 	if len(candidates) == 0 {
 		// 防御分支：handleProxy 已拦截「路径目标未配置 url-redirect」，流式路径绝不直连
@@ -256,6 +364,12 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	// //////////////////  传输表示识别与归一化直供  end  ///////////////////////////////////////
 
 	source := res.url
+	// 响应头快照 = 客户端执行方的搭车 commit 点（与预取/续传执行方同款）：搭车订阅者
+	// 由此拿到 Content-Length / Content-Type / Docker-Content-Digest 等响应头（res.header
+	// 构建后只读，直接共享引用；归一化改写已完成，快照与实际写给客户端的头一致）
+	if hubOn {
+		hubEnt.setSnapshot(res.status, res.header, source)
+	}
 	s.commitStreamingHeader(w, res, cacheStatus, source)
 	committed = true
 	// 进度日志的时间基线自 commit（写出响应头）起算：循环前的 writeFirst 已计入 total，
@@ -469,6 +583,10 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		// 候选成败结算：客户端主动断开不算该源的失败（也不是它的成功），保持
 		// 「被取消 / 客户端断开不计失败」的既有口径（见 probeResult.settleAbandoned）
 		res.settleAbandoned()
+		// 在途层共享失败广播：本路执行方断开即停，搭车订阅者据此终止/降级（各自按既有
+		// 链路 Range 续传重试或自行回源）；半截保留照旧（下方 captureStreamPartialFrom），
+		// 搭车订阅者降级后从半截续传（tryServeBlobResume）或干净回源，不悬挂不死锁
+		hubFail(clientErr)
 		kept := s.captureStreamPartialFrom(sink, r, target, accum, source)
 		if prog != nil {
 			prog.finish("客户端断开")
@@ -495,6 +613,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 	// 置 clientOK=false 并标记 clientErr——断开即停，读循环检测到 clientErr 立即终止上游
 	// 读取（单源循环与多源合并共用；多源场景同时逐路关闭全部上游源，见 abortAll）
 	writeOut := func(p []byte) {
+		hubEmit(p) // 在途层共享：逐块先落盘广播（含多源合并/真分片路径交付的全部字节）
 		total += len(p)
 		accum.Write(p)
 		prog.addBytes(len(p))         // 活跃下载周期汇总累加（与 total 同源，含客户端已断开后仍在写缓存的块）
@@ -530,6 +649,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 		if len(res.first) == 0 {
 			return
 		}
+		hubEmit(res.first) // 在途层共享：首块先落盘广播（先于 accum/客户端，见 hubEmit 契约）
 		total += len(res.first)
 		accum.Write(res.first)
 		prog.addBytes(len(res.first))
@@ -661,6 +781,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				res.Close()
 				// 候选成败结算：上游交付失败记该源一次失败（头快身断的源必须能降级）
 				res.settleFailed()
+				hubFail(cerr) // 在途层共享失败广播（搭车订阅者终止/降级，本路响应照常截断收尾）
 				s.captureStreamPartialFrom(sink, r, target, accum, source)
 				if prog != nil {
 					prog.finish("失败")
@@ -803,6 +924,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 				res.Close()
 				// 候选成败结算：这次候选没把 body 交完 = 该源失败（「头快身断」必须降级）
 				res.settleFailed()
+				hubFail(rerr) // 在途层共享失败广播（搭车订阅者终止/降级，本路响应照常截断收尾）
 				s.captureStreamPartialFrom(sink, r, target, accum, source)
 				if prog != nil {
 					prog.finish("失败")
@@ -853,6 +975,7 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			// 合并出的已送前缀）、终止本次响应、不写缓存
 			// 候选成败结算：胜者候选这一路没把内容交完 = 该源失败（与单源读失败同一口径）
 			res.settleFailed()
+			hubFail(merr) // 在途层共享失败广播（搭车订阅者终止/降级，本路响应照常截断收尾）
 			s.captureStreamPartialFrom(sink, r, target, accum, source)
 			if prog != nil {
 				prog.finish("失败")
@@ -897,6 +1020,11 @@ func (s *Server) fetchViaCandidatesStreaming(w http.ResponseWriter, r *http.Requ
 			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "candidate", truncate(source, 300),
 				"bytes", total, "status", res.status)...)
 	}
+	// 在途层共享 EOF 成功收场：缓存写入已完成（搭车条目 done 后滞留一分钟的兜底窗口内，
+	// 并发 MISS 经 servePrefetchHubDoneHit 直接走缓存 HIT；缓存意外缺失时兜底出口返回
+	// false 让调用方走既有回源）。搭车订阅者收完 channel 缓冲内的最后增量即完整 body，
+	// 与执行方写给客户端的内容逐字节一致（同一 writeOut 拆分的两路）。
+	hubFinishDone()
 
 	if prog != nil {
 		prog.finish("完成") // 面板收尾块/汇总完成计数

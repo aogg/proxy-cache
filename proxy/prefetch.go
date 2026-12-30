@@ -413,6 +413,17 @@ func (s *Server) prefetchOneBlob(ctx context.Context, r *http.Request, name, dig
 		s.log.Debug("预取 B 级正常让路跳过（A 接管/门禁关闭/取消，不计失败）",
 			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest,
 				"key", blobKey, "err", err)...)
+	case errors.Is(err, errPrefetchWaitedInflightDone):
+		// 等待在途下载（hub 条目）完成：缓存已由在途那一路（客户端/预取/续传执行方）
+		// 原子写盘，本路绝不开第二路下载（见 prefetchBlobStreaming 的等待逻辑）
+		s.log.Info("预取等待同 blob 在途下载完成（缓存由该路写入，未开第二路）",
+			dockerLogAttrs(dockerLogSourcePrefetch, name, "rule", eff.Rule, "digest", digest,
+				"key", blobKey, "bytes", func() int64 {
+					if e != nil {
+						return e.BodySize()
+					}
+					return 0
+				}(), "file", disk.FilePath(blobKey))...)
 	case errors.Is(err, errFlightWaitTimeout):
 		// 等待客户端在途回源超限：客户端执行方会自行写缓存，预取让路即可
 		s.log.Debug("预取等待同 blob 单飞回源超限，交由客户端既有回源填缓存",

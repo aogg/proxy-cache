@@ -198,12 +198,19 @@ func parseDockerBlobNameDigest(target string) (name, digest string, ok bool) {
 
 // partialSink 流式回源失败时的 blob 半截保留上下文：fetchViaCandidatesStreaming 以可选
 // variadic 注入（既有调用方与既有测试的 7 参调用完全不受影响），仅「缓存可读的客户端
-// 主路径」注入——BYPASS（Range / no-cache / 关缓存）不注入，维持既有行为。
+// 主路径」注入——BYPASS（Range / no-cache / 关缓存）不注入，维持既有行为。shareHub
+// 追加标注「本调用是 handleGet 的 MISS 主路径」：置位且 blob 目标时还会登记在途层共享
+//（客户端执行方职责，见 stream.go 文件头「在途层共享」）；BYPASS 与续传执行方内部
+// 降级等调用缺省 false（后者条目已由 registerResume 登记，再登记会互相顶替），共享与
+// 半截行为都与旧版一致。
 type partialSink struct {
 	// key blob 缓存键（半截文件定位）。
 	key string
 	// disk 生效缓存实例（半截文件所在目录；nil = 不保留）。
 	disk *cache.Cache
+	// shareHub 本调用为缓存可读 MISS 主路径：blob 目标时登记在途层共享（客户端执行方）。
+	// 仅 handleGet 的 MISS 流式调用点置位。
+	shareHub bool
 }
 
 // partialSinkOf 取出可选 variadic 中的首个 sink（无则 nil）。

@@ -1,11 +1,13 @@
-// prefetch_hub.go —— docker 预取 blob 的在途流共享（hub）+ 磁盘前缀拼接搭车：
-// 预取把 blob 流式下载写缓存临时文件时，逐块广播增量给订阅者；客户端 blob GET 缓存
-// MISS 撞上「还在预取下载中」的层时，不再进 flight 等待（flightWaitLimit 10s 撑不住
-// 大 layer 几十秒到几分钟的下载窗口，超限即自行回源 = 第二路完整下载且从 0 开始），
-// 而是搭上预取那一路：响应用预取的响应头快照，body = 已落盘磁盘前缀（从 0 读临时
-// 文件）+ 订阅增量 channel 的实时后续——上游只有预取一路下载，已下载部分直接复用。
+// prefetch_hub.go —— docker blob 在途流共享（hub）+ 磁盘前缀拼接搭车：
+// 任一执行方（后台预取 / blob 半截续传 / 普通客户端流式回源，条目 origin 字段区分）
+// 把 blob 流式下载写缓存临时文件时，逐块广播增量给订阅者；客户端 blob GET 缓存 MISS
+// 撞上「还在下载中」的同 blob 在途条目时，不再进 flight 等待（flightWaitLimit 10s 撑
+// 不住大 layer 几十秒到几分钟的下载窗口，超限即自行回源 = 第二路完整下载且从 0 开始），
+// 而是搭上在途那一路：响应用执行方的响应头快照，body = 已落盘磁盘前缀（从 0 读临时
+// 文件）+ 订阅增量 channel 的实时后续——上游只有执行方一路下载，已下载部分直接复用。
 //
-// 生命周期：预取开始下载时登记（条目存在 = 在途）→ EOF 原子写缓存（cache.Set 临时
+// 生命周期：执行方开始下载时登记（条目存在 = 在途；客户端流式回源执行方的登记入口见
+// stream.go「在途层共享」与下方 registerClient）→ EOF 原子写缓存（cache.Set 临时
 // 文件 + rename 语义由 finalizeFetchEntry 复用）后置 done 并关闭订阅（条目滞留一小段
 // 时间供并发 MISS 兜底检出「done → 直接 HIT」，到期移除）→ 失败置 failed 广播后移除。
 //
@@ -90,6 +92,17 @@ const prefetchHubSubBuffer = 256
 // 「查缓存在前、写盘在后」的极小竞态窗口兜底）；到期由定时器移除并清理临时文件，防泄漏。
 const prefetchHubDoneLinger = time.Minute
 
+// prefetchHubWaitPollInterval 预取等待在途条目终态的轮询间隔（waitTerminal 用）：等待
+// 仅在 flight 窗口外的极小竞态触发，100ms 轮询对预取任务的时序精度毫无影响，却能把
+// 终态感知延迟压在毫秒级到百毫秒级（远小于任何上游下载时长）。
+const prefetchHubWaitPollInterval = 100 * time.Millisecond
+
+// prefetchHubWaitRunningMax waitTerminal 的兜底等待上限（调用方 ctx 无 deadline 时的
+// 防御值）：正常路径预取任务 ctx 自带 prefetchTaskTimeout（5 分钟）deadline，本上限
+// 只防「无 deadline 的调用方 + 在途执行方异常滞留」把预取 goroutine 无限吊死——超限
+// 返回 running，调用方按超时走既有自行下载路径，绝不悬挂。
+const prefetchHubWaitRunningMax = 2 * time.Minute
+
 // prefetchTmpPattern 预取自管 body 临时文件的创建模板（缓存目录内，.tmp- 前缀与缓存
 // 写入临时文件一致——进程崩溃残留由 cache.Clean 后台清理兜底）。
 const prefetchTmpPattern = ".tmp-prefetch-*"
@@ -99,6 +112,11 @@ var errPrefetchEntryStale = errors.New("预取缓存写入因删除失效，未�
 
 // errPrefetchEntryNotCached 预取内容未写入缓存（未过成功判据 / 防毒守卫拒绝 / 写盘失败）。
 var errPrefetchEntryNotCached = errors.New("预取内容未写入缓存")
+
+// errPrefetchWaitedInflightDone 预取未自行下载、等待同 blob 在途下载（hub 条目）完成后
+// 共享其缓存结果的哨兵（errors.Is 判定）：**不是失败**——完整 Entry 已随返回值携带
+//（缓存条目，直接可回放），上层据此按「完成」分流日志而非走失败降级。
+var errPrefetchWaitedInflightDone = errors.New("预取等待同 blob 在途下载完成（未开第二路）")
 
 // prefetchStreamState 在途流条目状态：running = 预取流式下载中（可搭车）；
 // done = 完整落盘且缓存已写；failed = 预取失败（已广播并移除）；
@@ -169,6 +187,12 @@ type prefetchStreamEntry struct {
 	// 半截文件本体（written 预置为半截前缀长度，订阅者据此读半截前缀），hub 的临时文件
 	// 清理必须跳过——半截文件的保留/删除归续传逻辑与 cache.Clean 管理，绝不由 hub 删除。
 	resume bool
+	// origin 条目执行方来源（构造后只读）：client = 普通客户端流式回源执行方
+	//（fetchViaCandidatesStreaming 登记的 blob 主路径，见 stream.go）；
+	// prefetch = 后台预取（register）；resume = 半截续传（registerResume）。仅供日志
+	// 区分在途条目的执行方链路（logSourceOf / 广播摘除等写侧事件留痕），不影响任何
+	// 搭车行为——三类条目的订阅 / 前缀回放 / 增量广播 / 终态广播机制完全一致。
+	origin string
 	// prefixReady 磁盘前缀是否已通过上游内容级抽样校验、可安全回放给搭车订阅者：
 	// 预取条目恒 true（前缀来自当次上游流）；续传条目在校验通过前为 false，搭车方
 	// 必须等 prefixGate 放行后才读半截文件（校验失败终止且不得输出任何前缀字节）。
@@ -178,6 +202,13 @@ type prefetchStreamEntry struct {
 	prefixGate chan struct{}
 	// prefixGateOnce 保证 prefixGate 只 close 一次。
 	prefixGateOnce sync.Once
+	// attachGate 临时文件登记闸门：attachFile 登记 tmpPath 后 close（close-once）。执行方
+	// 登记条目（register*）与登记临时文件（attachFile）是同 goroutine 的相邻语句，但并发
+	// 搭车方可能在两语句之间的极小窗口完成 subscribe——读磁盘前缀前必须等本闸门放行
+	//（tmpPath 尚空时 os.Open("") 必然失败，搭车响应会被误终止成 0 字节）。
+	attachGate chan struct{}
+	// attachGateOnce 保证 attachGate 只 close 一次。
+	attachGateOnce sync.Once
 }
 
 // prefetchStreamSub 一个搭车订阅者：独立增量 channel + 消费过慢摘除标记。
@@ -219,8 +250,10 @@ func (h *prefetchStreamHub) register(key, rule, image, digest string, log *slog.
 		log:         log,
 		subs:        make(map[*prefetchStreamSub]struct{}),
 		changed:     make(chan struct{}),
+		origin:      dockerLogSourcePrefetch,
 		prefixReady: true, // 预取前缀来自当次上游流，无需抽样校验闸门
 		prefixGate:  make(chan struct{}),
+		attachGate:  make(chan struct{}),
 	}
 	ent.closePrefixGate() // 预取条目初始即可回放前缀（闸门打开；走 close-once 防止终态重复关闭）
 	h.mu.Lock()
@@ -247,14 +280,100 @@ func (h *prefetchStreamHub) registerResume(key, rule, image, digest string, pref
 		log:        log,
 		subs:       make(map[*prefetchStreamSub]struct{}),
 		changed:    make(chan struct{}),
+		origin:     dockerLogSourceResume,
 		resume:     true,
 		written:    prefix,
 		prefixGate: make(chan struct{}), // 前缀未校验：搭车方必须等闸门放行后才读盘
+		attachGate: make(chan struct{}),
 	}
 	h.mu.Lock()
 	h.m[key] = ent
 	h.mu.Unlock()
 	return ent
+}
+
+// registerClient 原子登记「普通客户端流式回源」在途条目（blob 缓存 MISS 主路径的
+// 客户端执行方在进入候选扫描之前调用，见 stream.go）：与预取条目同一注册表/同一搭车
+// 机制（lookup / subscribe / writeBroadcast / setSnapshot / finishDone / finishFailed
+// 全复用），差异仅登记语义——返回 existing=true 表示登记时同 key 已有 running 条目
+//（另一客户端/预取/续传那一路正在下载），本调用绝不能登记覆盖（否则会顶掉在途执行方
+// 的广播链路、变成第二路下载），调用方必须转为搭车方（tryServeFromPrefetchHub）；
+// existing=false 表示本调用登记成功、成为执行方。该「查不到 → 登记 → 若已被占 → 转搭车」
+// 的判定在 h.mu 一把锁内完成，是「N 个客户端同时到达且 hub 为空时有且只有一个执行方」
+// 的原子性保证。同 key 的 done 滞留条目被直接覆盖（与 register 同语义：其 linger 定时器
+// 的 removeIf 指针比对不会误删新条目）。prefixReady 与预取条目同款恒 true（前缀来自
+// 当次上游流，无需抽样校验闸门）。image 为镜像仓库名（日志统一标签，登记时传入）。
+func (h *prefetchStreamHub) registerClient(key, rule, image, digest string, log *slog.Logger) (*prefetchStreamEntry, bool) {
+	h.mu.Lock()
+	if cur, ok := h.m[key]; ok {
+		h.mu.Unlock()
+		// running 条目 = 在途执行方存在：绝不覆盖，调用方转为搭车方。stateOf 持条目自身
+		// 锁（与 h.mu 无锁序交叉——hub 全部路径都是两锁独立持有，见各收尾方法的解锁顺序），
+		// 放在 h.mu 之外查询以维持既有锁序风格
+		if cur.stateOf() == prefetchStreamRunning {
+			return cur, true
+		}
+		// done 滞留条目：缓存此刻已写盘，调用方随后会经 tryServeFromPrefetchHub 的 done
+		// 兜底直接走 HIT（正常不会走到覆盖登记）；防御性覆盖登记兜住「done 条目已被
+		// 并发 lookup 移除」等窗口。解锁-重锁窗口内的并发覆盖（两个登记成功并存）与
+		// registerResume 同款取舍：两路内容同源、写缓存原子替换，仅浪费一路带宽不产生
+		// 错误数据，属极小竞态窗口而非错误
+		h.mu.Lock()
+	}
+	ent := &prefetchStreamEntry{
+		key:         key,
+		rule:        rule,
+		image:       image,
+		digest:      digest,
+		hub:         h,
+		log:         log,
+		subs:        make(map[*prefetchStreamSub]struct{}),
+		changed:     make(chan struct{}),
+		origin:      dockerLogSourceClient,
+		prefixReady: true, // 客户端执行方前缀来自当次上游流，无需抽样校验闸门
+		prefixGate:  make(chan struct{}),
+		attachGate:  make(chan struct{}),
+	}
+	ent.closePrefixGate() // 同预取：初始即可回放前缀（close-once 防止终态重复关闭）
+	h.m[key] = ent
+	h.mu.Unlock()
+	return ent, false
+}
+
+// registerClientStreamingHub 客户端流式回源（fetchViaCandidatesStreaming 的 blob 缓存可
+// 读主路径）的在途层登记入口：候选扫描前调用（搭车窗口覆盖扫描/竞速期）。返回值二选一：
+//   - handled=true：本次请求已被搭车路径完整处理（登记时撞上同 key 在途条目 → 转搭车
+//     tryServeFromPrefetchHub，订阅、拼接前缀与实时增量、各类终止都在其内部），ent 为
+//     nil，调用方直接返回 handled 信号 (nil, true, nil)；
+//   - handled=false：ent 非 nil 表示登记成功、调用方成为执行方（承担写临时文件与广播
+//     增量职责）；ent 为 nil 表示登记重试耗尽放弃共享，调用方走无共享的既有回源路径
+//     （客户端照常拿到本路响应，绝不能当搭车已处理）。
+//
+// 「查不到 → 登记 → 已被占 → 转搭车 → 搭不上重试」的循环是 N 路并发的收敛闸口：转搭车
+// 返回 false 的唯一情形是条目恰好翻到终态（failed 移除 / done 但缓存缺失），此时下一轮
+// registerClient 必然登记成功（条目已不在注册表）；上限 3 轮防极端翻转载竞态下的活锁，
+// 耗尽后放弃共享按既有路径回源（正确性无碍，仅少一次搭车机会）。
+func (s *Server) registerClientStreamingHub(w http.ResponseWriter, r *http.Request, key, target, digest string, eff config.Options, disk *cache.Cache, start time.Time) (ent *prefetchStreamEntry, handled bool) {
+	labels := parseDockerLogInfo(target)
+	hub := s.prefetchHubOrInit()
+	for attempt := 0; attempt < 3; attempt++ {
+		ent, existing := hub.registerClient(key, eff.Rule, labels.image, digest, s.log)
+		if !existing {
+			s.log.Info("客户端 blob 流式回源登记在途层（同 blob 后续请求直接搭车，不再各自回源）",
+				labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
+					"digest", digest, "target", truncate(target, 300))...)
+			return ent, false
+		}
+		s.log.Info("撞上同 blob 在途下载，本请求转搭车（上游始终只有已有那一路下载）",
+			labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key,
+				"digest", digest, "attempt", attempt+1)...)
+		if s.tryServeFromPrefetchHub(w, r, key, target, eff, disk, start) {
+			return nil, true // 搭车路径已完整处理本次响应（含已 commit 后的各类终止）
+		}
+	}
+	s.log.Debug("在途层登记重试耗尽（同 key 条目状态高频翻转的极端竞态），放弃共享按既有路径回源",
+		labels.attrs(dockerLogSourceClient, "rule", eff.Rule, "key", key, "target", truncate(target, 300))...)
+	return nil, false
 }
 
 // lookup 返回 key 对应的条目：running（可搭车）或 done 滞留条目（取出即移除，调用方
@@ -323,12 +442,47 @@ func (e *prefetchStreamEntry) snapshot() (status int, header http.Header, source
 }
 
 // attachFile 登记预取 body 临时文件（创建成功后调用，先于 selectCandidate——竞速期间
-// 搭车者即可读前缀）。
+// 搭车者即可读前缀），并打开 attachGate 唤醒等待文件登记的搭车订阅者（见 waitAttach）。
 func (e *prefetchStreamEntry) attachFile(f *os.File, path string) {
 	e.mu.Lock()
 	e.tmpFile = f
 	e.tmpPath = path
 	e.mu.Unlock()
+	e.attachGateOnce.Do(func() { close(e.attachGate) })
+}
+
+// waitAttach 等待临时文件登记就绪（tmpPath 非空）：搭车方在「执行方 register* 成功、
+// attachFile 尚未执行」的极小窗口内完成订阅时，必须先等本闸门再读磁盘前缀——否则
+// os.Open("") 失败会把一次本可完整搭车的响应误终止成 0 字节。返回 ok=false 表示条目已
+// 终态（文件不会再登记；failed 收尾已清理）或等待超时/客户端取消（搭车方按读前缀失败
+// 终止，客户端将以 Range 续传重试）。ctx 取消立即唤醒，不创建后台 goroutine，无泄漏。
+func (e *prefetchStreamEntry) waitAttach(ctx context.Context, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		e.mu.Lock()
+		attached := e.tmpPath != ""
+		st := e.state
+		gate := e.attachGate
+		e.mu.Unlock()
+		if attached {
+			return true
+		}
+		if st != prefetchStreamRunning {
+			return false // 终态（failed 已清理文件 / done 滞留后文件仍在但本查询未拿到）
+		}
+		select {
+		case <-gate:
+			// 闸门打开：回到循环重查 tmpPath（attachFile 已执行）
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 // tmpPathOf 读取临时文件路径。
@@ -535,6 +689,10 @@ func (e *prefetchStreamEntry) finishDone() {
 	}
 	e.mu.Unlock()
 	e.closePrefixGate()
+	// 同步打开临时文件登记闸门：执行方可能在 attachFile 之前就收场（如 CreateTemp
+	// 失败走 finishFailed），等待中的搭车订阅者靠本闸门立即唤醒并按终态/空路径终止，
+	// 不必白等到活性超时
+	e.attachGateOnce.Do(func() { close(e.attachGate) })
 	e.notifyChanged()
 	e.hub.linger(e.key, e)
 }
@@ -557,6 +715,10 @@ func (e *prefetchStreamEntry) finishFailed(err error) {
 	}
 	e.mu.Unlock()
 	e.closePrefixGate()
+	// 同步打开临时文件登记闸门：执行方可能在 attachFile 之前就收场（如 CreateTemp
+	// 失败走 finishFailed），等待中的搭车订阅者靠本闸门立即唤醒并按终态/空路径终止，
+	// 不必白等到活性超时
+	e.attachGateOnce.Do(func() { close(e.attachGate) })
 	e.notifyChanged()
 	e.hub.removeIf(e.key, e)
 	e.cleanupFile()
@@ -585,6 +747,10 @@ func (e *prefetchStreamEntry) finishStale() {
 	}
 	e.mu.Unlock()
 	e.closePrefixGate()
+	// 同步打开临时文件登记闸门：执行方可能在 attachFile 之前就收场（如 CreateTemp
+	// 失败走 finishFailed），等待中的搭车订阅者靠本闸门立即唤醒并按终态/空路径终止，
+	// 不必白等到活性超时
+	e.attachGateOnce.Do(func() { close(e.attachGate) })
 	e.notifyChanged()
 	e.hub.removeIf(e.key, e)
 	if cleanupNow {
@@ -606,9 +772,9 @@ func (e *prefetchStreamEntry) cleanupFile() {
 			return
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			// 仅预取条目会走到这里（续传条目上方已跳过）：source=prefetch
-			e.log.Debug("删除预取临时文件失败（残留由缓存后台清理兜底）",
-				dockerLogAttrs(dockerLogSourcePrefetch, e.image, "file", path, "err", err)...)
+			// 按登记来源标注（客户端/预取条目会走到这里；续传条目上方已跳过）
+			e.log.Debug("删除在途下载临时文件失败（残留由缓存后台清理兜底）",
+				dockerLogAttrs(e.logSourceOf(), e.image, "file", path, "err", err)...)
 		}
 	})
 }
@@ -754,7 +920,17 @@ func (s *Server) tryServeFromPrefetchHub(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 读磁盘前缀（0..prefixLen）：预取写者按「先写文件后推进字节数」推进，读到的字节
-	// 一定是已完整写入的；文件极小竞态窗口（订阅后预取即失败清理）按已 commit 终止处理
+	// 一定是已完整写入的。执行方登记条目（register*）与登记临时文件（attachFile）是同
+	// goroutine 的相邻语句，但搭车方可能在两语句间的极小窗口完成订阅——先等文件登记
+	// 闸门（waitAttach）再打开，否则 os.Open("") 会把一次本可完整搭车的响应误终止成
+	// 0 字节；条目终态/超时按「读前缀失败」终止（客户端以 Range 续传重试）。
+	if ent.tmpPathOf() == "" && !ent.waitAttach(r.Context(), prefetchHubIdleTimeout) {
+		s.log.Warn("搭车等待执行方临时文件登记超时/失败，终止本次响应（客户端将以 Range 续传重试）",
+			labels.attrs(dockerLogSourceRidealong, "rule", eff.Rule, "key", key,
+				"prefix_bytes", prefixLen)...)
+		return true
+	}
+	// 文件极小竞态窗口（订阅后预取即失败清理）按已 commit 终止处理
 	f, err := os.Open(ent.tmpPathOf())
 	if err != nil {
 		s.log.Warn("搭车读磁盘前缀失败，终止本次响应（客户端将以 Range 续传重试）",
@@ -955,6 +1131,41 @@ func (s *Server) prefetchBlobStreaming(ctx context.Context, req *http.Request, k
 	labels := parseDockerLogInfo(target)
 	labels = labels.withTarget(req, target)
 	hub := s.prefetchHubOrInit()
+	// //////////////////  在途条目等待（预取撞上已有下载，不开第二路）  start  ///////////////////
+	// 正常路径「预取撞上客户端在途」由 flight 合并兜住（进得来说明 flight 已无同 key 条目），
+	// 但客户端的「flight 超限自救」路径不注册 flight——它刚登记的 hub 条目只有这里能看见。
+	// 发现在途条目即等待其终态：done（缓存已由该路原子写盘）直接返回缓存条目（哨兵错误
+	// errPrefetchWaitedInflightDone 区分「未自行下载就完成」，上层按完成分流日志）；
+	// failed / stale / 等待超时 / 缓存意外缺失按既有路径自行继续下载（在途那一路失败后
+	// 本路照常补齐）。降级顺序明确：先等（受任务 ctx 与兜底上限约束，绝不悬挂）、后下，
+	// 不存在「hub 等待 + flight 等待」叠加阻塞——flight 等待发生在进入本函数之前且已结束。
+	if cur := hub.lookup(key); cur != nil && cur.stateOf() == prefetchStreamRunning {
+		waitCap := prefetchHubWaitRunningMax
+		if d, ok := ctx.Deadline(); ok {
+			if rem := time.Until(d); rem > 0 && rem < waitCap {
+				waitCap = rem // 有任务 deadline（prefetchTaskTimeout）时以剩余预算为上限
+			}
+		}
+		s.log.Info("预取发现 blob 已有在途下载，等待其完成（不开第二路）",
+			dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule, "key", key,
+				"digest", digest, "wait", waitCap.String())...)
+		st, _ := cur.waitTerminal(ctx, waitCap)
+		if st == prefetchStreamDone {
+			if e, oerr := disk.Open(key); oerr == nil {
+				return e, errPrefetchWaitedInflightDone
+			}
+			// 缓存意外缺失（写盘失败 / 被并发删除）：done 却无缓存可共享，继续自行下载
+			s.log.Warn("预取等待的在途下载已完成但缓存缺失，改自行回源",
+				dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
+					"key", key, "digest", digest)...)
+		} else {
+			// failed / stale / 超时：在途那一路失败或未定局，按既有路径自行继续
+			s.log.Info("预取等待的在途下载未成功落盘，改自行回源",
+				dockerLogAttrs(dockerLogSourcePrefetch, labels.image, "rule", eff.Rule,
+					"key", key, "digest", digest, "state", int(st))...)
+		}
+	}
+	// //////////////////  在途条目等待（预取撞上已有下载，不开第二路）  end  /////////////////////
 	// 半截删除身份令牌：在下载开始前抓取当前半截身份，成功后/摘要不符时只清理这份
 	// 半截，绝不误删下载期间其它源并发保存的新半截（见 partDeleteToken / safeRemovePart）。
 	partTok := capturePartDeleteToken(disk, key)
@@ -1270,12 +1481,46 @@ func (e *prefetchStreamEntry) subscriberCount() int {
 	return len(e.subs)
 }
 
-// logSourceOf 返回条目所属链路的日志来源：续传条目（resume=true）归 resume，预取条目
-// 归 prefetch——写侧 hub 事件（广播摘除订阅者 / 临时文件清理）由写者（预取/续传执行方）
-// 触发，按写者来源标注；搭车侧的日志由搭车调用点统一标 ridealong（见 tryServeFromPrefetchHub）。
+// waitTerminal 轮询等待条目进入终态，返回终态与最终错误（running 时 err 为 nil）。
+// 预取撞上「客户端/续传执行方已在途」的竞态窗口时用它等待在途那一路收场（见
+// prefetchBlobStreaming）——不订阅、不搭车（预取只关心缓存最终是否写盘），等待期间
+// 条目的 failed/done 广播照常发生（搭车订阅者不受影响）。用轮询而非 changed 通道等待：
+// changed 是 close-once 广播，响应头快照就绪（setSnapshot）就已把它消费关闭，终态无法
+// 再次唤醒；而该等待仅在 flight 窗口外的极小竞态触发，100ms 轮询的状态读取成本
+//（单 mutex 读）远低于引入第二套终态广播通道的复杂度。ctx 取消（预取任务超时）与
+// timeout 兜底立即返回（可能仍为 running，调用方按超时自行继续既有路径）。
+func (e *prefetchStreamEntry) waitTerminal(ctx context.Context, timeout time.Duration) (prefetchStreamState, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		st, err := e.terminal()
+		if st != prefetchStreamRunning {
+			return st, err
+		}
+		select {
+		case <-ctx.Done():
+			return e.terminal() // 任务取消/超时：返回当前状态（可能仍 running）
+		case <-timer.C:
+			return e.terminal() // 兜底上限到：返回当前状态（可能仍 running）
+		case <-time.After(prefetchHubWaitPollInterval):
+			// 轮询间隔后重查终态
+		}
+	}
+}
+
+// logSourceOf 返回条目所属链路的日志来源：按登记时的执行方来源标注（origin）——
+// 续传条目归 resume、预取条目归 prefetch、客户端流式回源条目归 client。写侧 hub 事件
+//（广播摘除订阅者 / 临时文件清理）由写者（客户端/预取/续传执行方）触发，按写者来源
+// 标注；搭车侧的日志由搭车调用点统一标 ridealong（见 tryServeFromPrefetchHub）。
 func (e *prefetchStreamEntry) logSourceOf() string {
 	if e.resume {
 		return dockerLogSourceResume
+	}
+	if e.origin == dockerLogSourceClient {
+		return dockerLogSourceClient
 	}
 	return dockerLogSourcePrefetch
 }
