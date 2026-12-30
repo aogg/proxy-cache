@@ -203,7 +203,7 @@ docker run -d --name proxy-cache \
 | `log.level` | string | `info` | 日志级别：`debug` / `info` / `warn` / `error`（大小写不敏感，非法值启动时直接报错），详见下文「日志」 |
 | `log.progress-interval` | duration | `10s` | 流式透传进度日志的输出间隔：GET 路径目标流式回源（docker pull 大 blob）期间每隔该间隔输出一条「流式透传进度」日志（已传字节数/上游声明大小与百分比/区间速率/自 commit 起耗时/客户端是否仍在接收），上游停滞无新数据期间自然不输出；整条流在该间隔内完成则一条进度日志都不出（最终日志已有）。`<=0` 关闭进度日志 |
 | `log.progress-summary-enabled` | bool | `true` | **活跃下载周期进度汇总开关**：开启时每 `log.progress-summary-interval` 输出一轮全局汇总（客户端流式回源 / 缓存回放 / 搭车订阅 / 半截续传 / 后台预取的进度集中输出），本轮没有任何下载登记时静默。显式 `false` 关闭 |
-| `log.progress-summary-interval` | duration | `3m` | **活跃下载周期进度汇总的输出间隔**：与 `log.progress-interval`（单条流的 10s 节拍）分工不同，本项是全局活跃下载视图（含异步预取下载），取 3 分钟避免汇总日志淹没单流进度。`<=0` 关闭周期汇总。详见下文「[活跃下载周期汇总](#活跃下载周期汇总)」 |
+| `log.progress-summary-interval` | duration | `10s` | **活跃下载周期进度汇总的输出间隔**：与 `log.progress-interval`（单条流自己的节拍）分工不同，本项是全局活跃下载视图（含异步预取下载）。text 模式的周期汇总与面板模式（`LOG_TYPE=line|json`）「汇总」块的独立节拍共用本项（汇总块已与 `log.panel-interval` 面板循环解耦）。环境变量 `PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL` 优先于本项（env > yaml；支持 `10s`/`1m`/`1800`（纯数字按秒）/`2d` 写法；`0` 或负数 = 关闭；非法值启动报错）。`<=0` 关闭周期汇总。详见下文「[活跃下载周期汇总](#活跃下载周期汇总)」 |
 | `domain-rules` | list | 空 | 域名/URL 规则列表，自上而下第一条命中生效 |
 | `allow-list` | string[] | 空 | 允许列表（正则）。非空时为白名单模式 |
 | `deny-list` | string[] | 空 | 拒绝列表（正则）。命中即返回 403 |
@@ -997,7 +997,7 @@ docker 客户端并发下载 layer 受限（daemon 默认 `max-concurrent-downlo
 - **未过期缓存命中 → 跳过**：已有缓存的 blob 不重复下载
 - **预取在途集合去重**：同一 blob 的预取只排队一次（多个客户端同时拉同一镜像 / 预取被重复触发时防重复排队）
 - **singleflight 合并**：预取下载与客户端 blob 请求共用同一缓存键的 singleflight——客户端正在下载某 blob 时预取不另起第二路下载（等待并共享其结果）；客户端在预取登记在途流共享（hub）之前的极小窗口期撞上预取，同样经 singleflight 合并
-- **在途流共享（hub）**：预取执行方为流式下载——边读上游边写缓存临时文件并逐块广播增量；客户端请求撞上还在下载中的层时直接**搭车**（见下节「[在途预取层搭车](#在途预取层搭车)」），上游对该 blob 始终只有一路下载
+- **在途流共享（hub）**：任一执行方（预取 / 半截续传 / 普通客户端流式回源）为流式下载——边读上游边写缓存临时文件并逐块广播增量；客户端请求撞上还在下载中的层时直接**搭车**（见下节「[在途预取层搭车](#在途预取层搭车)」），上游对该 blob 始终只有一路下载
 
 **回源路径复用**：预取 blob 的下载与客户端请求**完全相同的回源链路**——候选轮询（round-robin 起始下标共用）、候选级超时覆盖、`http-proxy`、insecure TLS、docker 401 匿名 token dance、成功判据与缓存写入全复用；**只写缓存、不产生客户端响应**。预取那一路不叠加 slowdownload 慢速升级与时间驱动的多源并发补充（上游速率由预取一路决定，过慢时靠搭车订阅超时降级 + 客户端 Range 重试兜底）——但解析 manifest 时**与预取开关无关地**把每个 layer 的 `digest → size` 记进进程内索引，供「blob 流式回源无 `Content-Length`」时的 `knownTotal` 兜底（见「[时间驱动的多源并发补充](#时间驱动的多源并发补充blob-concurrency-interval)」）。
 
@@ -1007,15 +1007,16 @@ docker 客户端并发下载 layer 受限（daemon 默认 `max-concurrent-downlo
 
 ### 在途预取层搭车
 
-上一节预取解决了「客户端没请求的层提前下载」，但有个缺口：某层（blob）**还在预取下载中**时客户端请求到它，旧版要进 singleflight 等待——等待上限只有 10s（大 layer 下载几十秒到几分钟），超限后客户端**自行回源 = 第二路完整下载**，既重复下载、又从 0 开始。**在途流共享（hub）+ 磁盘前缀拼接搭车**补上这个缺口：
+上一节预取解决了「客户端没请求的层提前下载」，但有个缺口：某层（blob）**还在预取下载中**时客户端请求到它，旧版要进 singleflight 等待——等待上限只有 10s（大 layer 下载几十秒到几分钟），超限后客户端**自行回源 = 第二路完整下载**，既重复下载、又从 0 开始。**在途流共享（hub）+ 磁盘前缀拼接搭车**补上这个缺口；该机制现已覆盖**全部执行方**——后台预取 / blob 半截续传 / 普通客户端流式回源（任一路在途下载的并发 blob GET 都直接搭车），且 flight 等待方 10s 超限后的自救回源会在在途层登记时撞上既有条目**转搭车**（不再产生第二路完整下载，「超限即 N 路从 0 重复下载」的旧代价不复存在；flight 等待窗口本体保留——执行方快速完成时等待方仍经 flight 拿完整条目回放，是最快路径；非 blob 目标不参与在途层共享，超限后自行回源的旧语义保持不变）：
 
-- **搭车机制**：预取/续传开始流式下载时在 Server 级注册表登记（blob 缓存键 → 在途条目）；客户端 blob GET 缓存 MISS 后、进 singleflight 等待之前先查该注册表——命中在途条目即搭车：响应头照抄执行方那一路的响应头快照（`Content-Length` / `Docker-Content-Digest` / `Content-Type` / `X-Proxy-Upstream`），`X-Cache: PREFETCH`，body = 已落盘磁盘前缀（从 0 读临时/半截文件）+ 订阅增量 channel 的实时后续。已下载的部分直接复用，客户端不从 0 重新发起网络下载，上游对该 blob 始终**只有执行方一路下载**。
+- **搭车机制**：**任一执行方**（预取 / 半截续传 / 普通客户端流式回源；客户端执行方经 registerClient 原子登记——查不到条目则登记成功成为执行方、撞上在途条目则本请求立即转搭车，N 路并发有且只有一个执行方）开始流式下载时在 Server 级注册表登记（blob 缓存键 → 在途条目）；其余 blob GET 缓存 MISS 后、进 singleflight 等待之前先查该注册表——命中在途条目即搭车：响应头照抄执行方那一路的响应头快照（`Content-Length` / `Docker-Content-Digest` / `Content-Type` / `X-Proxy-Upstream`），`X-Cache: PREFETCH`，body = 已落盘磁盘前缀（从 0 读临时/半截文件）+ 订阅增量 channel 的实时后续。已下载的部分直接复用，客户端不从 0 重新发起网络下载，上游对该 blob 始终**只有执行方一路下载**。
 - **立即响应（首字节时序）**：执行方的响应头快照在候选扫描/竞速完成前**不会就绪**（blob 扫描预算 60s 起步，而 docker 客户端等响应头约 30s 就超时断开），因此搭车对「快照未就绪」的在途条目**立即合成响应头 commit，不再阻塞等快照**（2026-11 现场「docker pull 一行进度都没有」的直接卡点之一）——合成头与续传执行方同一构造（`Content-Type: application/octet-stream` + `Docker-Content-Digest`，总长取 manifest 索引、未知则 chunked 不谎报），commit 后读盘回放前缀并随广播收增量——**续传条目的前缀受校验闸门约束**：预取路径前缀来自同一次在途下载可直接回放；续传路径前缀必须等扫描阶段通过高风险毒前缀抽样检测后才放行回放，校验通过前只 commit 响应头、客户端读到 0 字节，校验失败终止且绝不输出毒前缀（见「[blob 半截保留与无感续传](#blob-半截保留与无感续传)」）。
 - **多客户端同时搭车**：各自独立订阅（独立增量 channel、逐订阅者独立拷贝广播块），互不阻塞；客户端读速快于预取下载速度时 reader 天然阻塞等增量（背压）。
 - **边界**：仅无 Range 的完整 GET 搭车——HEAD 走原路径；带 Range（206 断点续传）/ `no-cache` / 关缓存等 BYPASS 请求不搭车。docker 客户端搭车被断后重试会用 Range 断点续传，既有「206 透传不写缓存」机制自然兜底「不从 0 下载」（重试命中已写盘的前缀缓存则直接 HIT）。
 - **活性与降级**：搭车**不再有「等响应头快照」的阻塞窗口**（快照未就绪即合成头先 commit，见上）；订阅等待下一段增量仍有活性超时（常规 30s，与 docker 客户端等响应头的约 30s 超时同量级；快照未就绪的早响应阶段取与执行方同源的候选扫描总预算——执行方扫描期间不广播增量，不能因「扫描还没结束」掐断已 commit 的搭车响应）——已 commit 的搭车在增量停滞超时后终止本次响应并记日志（docker 对该层以 Range 续传重试）；订阅时尚未 commit（极小竞态窗口）则维持旧降级（放弃搭车走既有原回源路径，singleflight、流式透传、慢速升级等特性全保留）。搭车路径不叠加 slowdownload 慢速升级多源并发续传：上游速率由执行方那一路决定，过慢时靠订阅超时降级 + 客户端 Range 重试兜底。
 - **预取任务超时兜底**：预取任务 5 分钟独立超时到期（经候选 `http-timeout` 预算传导）时该路下载失败，广播 failed 给全部搭车订阅者后移除条目（订阅者同上降级/终止）。
-- **开关**：随 `docker-prefetch-enabled` 一同生效——关闭预取即无在途条目，搭车自然不生效，无新增配置项。
+- **执行方失败兜底**：任一执行方那一路失败（读上游中断 / 客户端断开 / 写共享临时文件失败）即广播 failed 并移除条目——搭车订阅者优雅终止（已 commit 的截断前缀响应，绝不自行开第二路完整下载），执行方半截保留（进度不回退），后续请求从断点续传或干净回源补齐完整内容（等待方必有数据兜底收敛路径，绝不饿死）；running 条目绝不滞留（panic / 未显式收尾由 defer 兜底置 failed）。
+- **开关**：不再依赖 `docker-prefetch-enabled`——关闭预取后普通客户端流式回源与半截续传执行方的在途条目照常登记、并发请求照常搭车；无任何在途条目时搭车自然不触发，无新增配置项。
 
 ### blob 半截保留与无感续传
 
@@ -1157,7 +1158,7 @@ grep 时按键名原文匹配即可（括号在 grep 基本正则里不是特殊
 
 ### 多行下载面板（LOG_TYPE=line / json）
 
-逐条日志在 docker pull 排障时有两个痛点：每行 70% 是恒定前缀（时间/级别/source/image/digest/rule 每 10s 重打一遍），以及「客户端进度」与「代理侧（多源并发/异步预取）进度」分不出来。面板模式把它们合成「一个下载一块」的多行快照：`LOG_TYPE=line`（环境变量优先于配置 `log.type`），或配置 `log.type: line` / `log.type: json`；轮询节拍 `log.panel-interval`（默认 30s，`<=0` 关闭）。
+逐条日志在 docker pull 排障时有两个痛点：每行 70% 是恒定前缀（时间/级别/source/image/digest/rule 每 10s 重打一遍），以及「客户端进度」与「代理侧（多源并发/异步预取）进度」分不出来。面板模式把它们合成「一个下载一块」的多行快照：`LOG_TYPE=line`（环境变量优先于配置 `log.type`），或配置 `log.type: line` / `log.type: json`；轮询节拍 `log.panel-interval`（默认 **10s**，1.6.0 起从 30s 收紧，与单流进度同拍；面板轮只在指纹有变化时打印，无变化整轮静默，收尾块最坏延迟也随之缩短到 10s 内；`<=0` 关闭；环境变量 `PROXY_CACHE_LOG_PANEL_INTERVAL` 优先于本项，支持 `10s`/`1m`/`1800`（纯数字按秒）/`2d` 写法，`0` 或负数 = 关闭，非法值启动报错）。
 
 ```text
 =============== 下载 dl#3 · resume ===============
@@ -1188,7 +1189,7 @@ grep 时按键名原文匹配即可（括号在 grep 基本正则里不是特殊
   - 已取消 → `其他候选胜出（#N host 已命中）` / `候选扫描总预算 1m10s（70 秒）到期` / `客户端断开或请求结束`；
   - 未放行 → `扫描在轮到本候选前结束：<上面三种之一>`（扫描结束时还没轮到的候选也补一条，不会凭空消失）。
   收尾块（带「结果」行的那块）同样带全部候选尝试，下载结束后仍可回看谁试过、谁为什么失败/取消。`json` 模式的 `polls[]` 每条同步带独立 `reason` 键。
-- **汇总块**：每轮末尾一条，列活跃数（按 source 分布）、吞吐、本轮新登记/完成/失败、缓存写入量。
+- **汇总块**：按 `log.progress-summary-interval` 由独立节拍器输出（与面板轮解耦、互不等待；面板轮因指纹无变化静默时，汇总块照常按自己的节奏出现），列活跃数（按 source 分布）、吞吐、汇总窗口内新登记/完成/失败、缓存写入量。
 - **json 模式**：同一批数据每块一行 JSON（`{"type":"download",...}` / `{"type":"summary",...}`），数值保持原始字节，便于 `jq` 聚合。
 - **兼容**：`line|json` 模式替换掉「流式透传进度 / 活跃下载进度 / 活跃下载进度汇总」三条逐条进度；HIT、断开、502、写缓存等事件仍逐条输出。`text`（默认）与旧版逐字节一致，现有 grep 习惯不受影响。
 
@@ -1236,15 +1237,15 @@ grep '未补充多源并发' proxy-cache.log
 
 ### 活跃下载周期汇总
 
-除单条流自己的 10s 进度节拍（`log.progress-interval`，见上文「流式透传进度」）外，服务还维护一份 **Server 级活跃下载注册表**，按 `log.progress-summary-interval`（默认 **3m**；开关 `log.progress-summary-enabled` 默认开）把该周期内的下载集中输出一次——docker 场景下可直接看到「正在下载哪些镜像层、各到几成」，无需逐条翻单流进度日志。
+除单条流自己的 10s 进度节拍（`log.progress-interval`，见上文「流式透传进度」）外，服务还维护一份 **Server 级活跃下载注册表**，按 `log.progress-summary-interval`（默认 **10s**；开关 `log.progress-summary-enabled` 默认开；环境变量 `PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL` 可覆盖）把该周期内的下载集中输出一次——docker 场景下可直接看到「正在下载哪些镜像层、各到几成」，无需逐条翻单流进度日志。面板模式（`LOG_TYPE=line|json`）下的「汇总」块也走同一配置：它由独立节拍器输出（与 `log.panel-interval` 的面板循环解耦，互不等待）。
 
 - **覆盖范围（按 `source` 区分）**：`client`（客户端流式回源 `stream.go`，以及缓存命中 / 单飞等待 / BYPASS / 区间回放这类**本地回放** `serveEntry`、`serveEntryBlobRange`）、`ridealong`（客户端搭车在途预取/续传层，`X-Cache: PREFETCH`）、`resume`（blob 半截续传执行方与续传完成后的整体/区间回放，`X-Cache: RESUME`）、`prefetch`（后台异步预取，manifest 驱动的 layer 下载）。前三类是**客户端下载**（由 docker 请求驱动），`prefetch` 是**异步下载**——两者在 `source` 上天然区分，这也是「docker 客户端下载进度」与「异步下载进度」各自 grep 的依据。
-- **可见性（本轮有访问就一定有输出）**：汇总头每轮带 `active`（tick 时仍在进行的下载数）与 `started`（自上次 tick 以来新登记的下载数）。只要 `active>0` 或 `started>0` 就输出一轮：活跃下载逐条给进度；即使在 3 分钟窗口内已经结束的短下载（含缓存命中回放），也会通过 `started` 体现在汇总头里，不会出现「确实在下载、但周期日志里什么都没有」。只有本轮既没有活跃下载、也没有任何新登记（没有被访问）时才整轮静默。
+- **可见性（本轮有访问就一定有输出）**：汇总头每轮带 `active`（tick 时仍在进行的下载数）与 `started`（自上次 tick 以来新登记的下载数）。只要 `active>0` 或 `started>0` 就输出一轮：活跃下载逐条给进度；即使在汇总窗口内已经结束的短下载（含缓存命中回放），也会通过 `started` 体现在汇总头里，不会出现「确实在下载、但周期日志里什么都没有」。只有本轮既没有活跃下载、也没有任何新登记（没有被访问）时才整轮静默。
 - **无幽灵条目**：每个下载在结束、断开、失败时都立即注销条目（`defer`），`started` 只是窗口内登记计数，不保留已完成条目，长期运行不增长内存。
 - **输出格式**：一轮汇总 = 一条汇总头 + 每个活跃下载一条进度（`info` 级，与单流进度日志同级）：
 
 ```
-time(时间)=... level(级别)=INFO msg(消息)=活跃下载进度汇总 active(活跃下载数)=3 started(新登记数)=5 client(客户端)=1 ridealong(搭车数)=0 resume(续传数)=0 prefetch(预取数)=2 interval(汇总间隔)=3m0s
+time(时间)=... level(级别)=INFO msg(消息)=活跃下载进度汇总 active(活跃下载数)=3 started(新登记数)=5 client(客户端)=1 ridealong(搭车数)=0 resume(续传数)=0 prefetch(预取数)=2 interval(汇总间隔)=10s
 time(时间)=... level(级别)=INFO msg(消息)=活跃下载进度 source(来源)=client image(镜像)=foxhui/webai-2api digest(摘要)=sha256:... method(请求方法)=GET bytes(字节数)=125829120 total(总长)=524288000 percent(进度百分比)=24 speed(速率)=13.2MB/s elapsed(已耗时)=45.3s
 time(时间)=... level(级别)=INFO msg(消息)=活跃下载进度 source(来源)=prefetch image(镜像)=foxhui/webai-2api digest(摘要)=sha256:... method(请求方法)=GET bytes(字节数)=83886080 total(总长)=209715200 percent(进度百分比)=40 speed(速率)=8.4MB/s elapsed(已耗时)=21.0s
 ```
@@ -1267,8 +1268,8 @@ grep 'msg(消息)=活跃下载进度' proxy-cache.log | grep 'source(来源)=pre
 grep 'msg(消息)=活跃下载进度' proxy-cache.log | grep 'image(镜像)=foxhui/webai-2api'
 ```
 
-- **与单流进度的分工**：`log.progress-interval`（默认 10s）是**每条流自己的节拍**，只覆盖该请求自身的回源/续传流；`log.progress-summary-interval`（默认 3m）是**全局活跃视图**，把客户端下载与异步预取下载放在一起看，两者互不影响、可分别关闭。
-- **关闭方式**：`log.progress-summary-enabled: false` 或 `log.progress-summary-interval: 0`（任一即不启动汇总 goroutine；单流 `log.progress-interval` 进度日志不受影响）。
+- **与单流进度的分工**：`log.progress-interval`（默认 10s）是**每条流自己的节拍**，只覆盖该请求自身的回源/续传流；`log.progress-summary-interval`（默认 10s）是**全局活跃视图**，把客户端下载与异步预取下载放在一起看，两者互不影响、可分别关闭。
+- **关闭方式**：`log.progress-summary-enabled: false` 或 `log.progress-summary-interval: 0`（任一即不启动汇总 goroutine；单流 `log.progress-interval` 进度日志不受影响）；环境变量 `PROXY_CACHE_PROGRESS_SUMMARY_INTERVAL=0`（或负数）等效关闭，非法值启动时直接报错。
 
 ### 排障指引
 
